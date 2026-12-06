@@ -1,0 +1,933 @@
+"use strict";
+
+const nativeStates = new Map();
+const savedNativeDrafts = new Map();
+const widgetContext = "Register it in the existing widget system in personal/public/widgets.js.";
+function widgetTurnPrompt(description) {
+  const text = String(description || "").trim().slice(0, 4000);
+  return `Build a widget: ${text}. ${widgetContext}`;
+}
+const terminalStatuses = new Set(["completed", "failed", "cancelled"]);
+const nativeLabels = {
+  recovering: "Restoring the last turn…",
+  queued: "Queued…",
+  running: "Working…",
+  approval: "Waiting for approval.",
+  cancelling: "Stopping…",
+  completed: "Turn finished.",
+  failed: "Turn failed.",
+  cancelled: "Turn stopped.",
+};
+let nativeView;
+let runtimeSelection = 0;
+let nativeMode = "chat-workbench";
+const runtimeChoices = {};
+const modelChoices = { "chat-workbench": "", "files-view": "" };
+window.retainManualNativeRoute = (surface, preset) => {
+  runtimeChoices[surface] = preset.runtimeId;
+  modelChoices[surface] = preset.model || "";
+};
+let runtimeOptions = [];
+let registryBusy = false;
+let planModels = [];
+let planAccountId = null;
+let planModelsLoad = 0;
+
+const nativeAttachments = window.Attachments.create({
+  form: element("native-form"),
+  textarea: element("native-question"),
+  chips: element("native-chips"),
+  picker: element("native-attach"),
+  input: element("native-files"),
+});
+
+function nativeOption(value, label) {
+  const option = document.createElement("option");
+  option.value = value;
+  option.textContent = label;
+  return option;
+}
+
+function renderNativeProviderControls() {
+  const runtime = element("native-runtime");
+  const model = element("native-plan-model");
+  const preset = window.activeCorePreset?.(nativeMode);
+  const options = runtimeOptions.map(({ id, name, available, aliasFor }) => {
+    const label = aliasFor ? `${name} (runtime default)` : name;
+    const option = nativeOption(id, available === false ? `${label} (unavailable)` : label);
+    option.disabled = available === false;
+    return option;
+  });
+  runtime.replaceChildren(...(options.length ? options : [nativeOption("", "No CLI available")]));
+  let selectedRuntime = runtimeChoices[nativeMode];
+  if (!selectedRuntime) {
+    try {
+      selectedRuntime = sessionStorage.getItem(`control-room.runtime.${nativeMode}`);
+    } catch {
+      // Keep the selection in this page.
+    }
+  }
+  const workbenchDefault = nativeMode === "chat-workbench" && runtimeOptions.find(
+    (cli) => cli.id === "oh-my-pi" && cli.family === "oh-my-pi" && cli.available !== false
+  );
+  const firstAvailable = workbenchDefault?.id || runtimeOptions.find(({ available }) => available !== false)?.id;
+  if (preset && !runtimeOptions.some(({ id }) => id === preset.runtimeId)) {
+    runtime.append(nativeOption(preset.runtimeId, "Preset runtime unavailable"));
+  }
+  runtime.value = preset?.runtimeId || (runtimeOptions.some(({ id }) => id === selectedRuntime) ? selectedRuntime : firstAvailable || "");
+  runtime.disabled = !firstAvailable;
+  model.replaceChildren(nativeOption("", "Runtime default"),
+    ...planModels.map(({id, name}) => nativeOption(id, `${name} · Using ChatGPT plan`)));
+  const selectedModel = preset ? preset.model : modelChoices[nativeMode];
+  model.value = planModels.some(({ id }) => id === selectedModel) ? selectedModel : "";
+  element("native-plan-control").hidden = runtime.value !== "codex" || !planModels.length;
+}
+
+function renderRuntimeRegistry() {
+  const rows = runtimeOptions.filter(({ aliasFor }) => !aliasFor).map(({ name, available, source }) => {
+    const row = document.createElement("li");
+    const kind = source === "discovered" ? "Installed" : source === "custom" ? "Custom"
+      : source === "configured" ? "Configured" : "";
+    row.textContent = [name, available === false ? "Unavailable" : kind].filter(Boolean).join(" · ");
+    return row;
+  });
+  element("runtime-list").replaceChildren(...rows);
+}
+
+async function loadNativeRuntimes(body, { refresh = false } = {}) {
+  if (registryBusy) return;
+  registryBusy = true;
+  element("runtime-rescan").disabled = true;
+  element("runtime-add").disabled = true;
+  show("runtime-settings-status", body ? "Adding runtime…" : "Checking installed CLIs…");
+  show("runtime-settings-error");
+  try {
+    const { runtimes } = await request(refresh && !body ? "/api/ide-runtimes?refresh=1" : "/api/ide-runtimes", { body });
+    runtimeOptions = runtimes;
+    await window.revalidateMemoryDestinationGrants();
+    renderRuntimeRegistry();
+    document.dispatchEvent(new CustomEvent("core-catalog-change"));
+    renderNativeProviderControls();
+    changeNativeScope();
+    if (body) {
+      element("runtime-register").reset();
+      show("runtime-settings-status", `Added ${body.name}.`);
+    } else {
+      show("runtime-settings-status", runtimeOptions.some(({ available }) => available !== false)
+        ? "" : "No available CLI runtime found.");
+    }
+  } catch (error) {
+    show("runtime-settings-status");
+    show("runtime-settings-error", error.message);
+  } finally {
+    registryBusy = false;
+    element("runtime-rescan").disabled = false;
+    element("runtime-add").disabled = false;
+  }
+}
+
+async function loadNativePlanModels(event) {
+  const load = ++planModelsLoad;
+  const accountId = event.detail.state === "connected" && event.detail.planUsage
+    ? event.detail.account?.id || null : null;
+  if (accountId !== planAccountId) {
+    planAccountId = accountId;
+    planModels = [];
+    document.dispatchEvent(new CustomEvent("core-catalog-change"));
+    renderNativeProviderControls();
+    changeNativeScope();
+  }
+  if (!accountId) return;
+  try {
+    const { models } = await request("/api/chatgpt-auth/models");
+    if (load !== planModelsLoad) return;
+    planModels = Array.isArray(models) ? models.filter(({ id, name }) =>
+      typeof id === "string" && typeof name === "string") : [];
+    show("native-runtime-error");
+  } catch (error) {
+    if (load !== planModelsLoad) return;
+    planModels = [];
+    show("native-runtime-error", error.message);
+  }
+  document.dispatchEvent(new CustomEvent("core-catalog-change"));
+  renderNativeProviderControls();
+  changeNativeScope();
+}
+
+function newConversationState() {
+  return {
+    conversationId: null,
+    sessionId: null,
+    cursor: 0,
+    status: "",
+    error: "",
+    capture: "",
+    draft: "",
+    turns: [],
+    events: [],
+    approvals: new Map(),
+  };
+}
+
+function nativeStorageKey(key) {
+  return `control-room.codex.${key}`;
+}
+
+function savedNativeState(key) {
+  const state = newConversationState();
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(nativeStorageKey(key)));
+    const isId = (value) => typeof value === "string" && /^[0-9a-f]{32}$/.test(value);
+    if (isId(saved?.conversationId)) {
+      state.conversationId = saved.conversationId;
+      state.needsTranscript = true;
+      if (isId(saved.sessionId)) {
+        state.sessionId = saved.sessionId;
+        state.status = "recovering";
+        state.turns.push({ answer: "" });
+      }
+    }
+  } catch {
+    // A fresh tab can start a conversation when storage is unavailable.
+  }
+  return state;
+}
+
+function storeNativeState(key, state) {
+  try {
+    const name = nativeStorageKey(key);
+    if (state.conversationId) {
+      const { conversationId, sessionId } = state;
+      sessionStorage.setItem(name, JSON.stringify({ conversationId, sessionId }));
+    } else {
+      sessionStorage.removeItem(name);
+    }
+  } catch {
+    // The current page can still keep the active conversation in memory.
+  }
+}
+
+function changeNativeScope() {
+  element("native-editor-context").hidden = nativeMode !== "files-view";
+  element("native-context-kind").value = "none";
+  show("native-history-error");
+  nativeView?.controller.abort();
+  clearTimeout(nativeView?.timer);
+  nativeView = null;
+  if (!activeView || activeView.readOnly || (nativeMode === "files-view" && !workspaceView)) {
+    const message = activeView?.readOnly
+      ? "Choose a mind with a writable memory store to start a conversation."
+      : !activeView ? "Choose a mind to start a conversation."
+        : "Choose a workspace for the IDE agent.";
+    show("native-scope", message);
+    element("native-scope").removeAttribute("title");
+    element("native-runtime-control").hidden = true;
+    element("native-plan-control").hidden = true;
+    element("native-configured-model").hidden = true;
+    element("native-panel").hidden = true;
+    element("native-question").value = "";
+    for (const id of ["native-history", "native-approvals", "native-activity"]) element(id).replaceChildren();
+    show("native-status");
+    show("native-error");
+    show("native-capture");
+    return;
+  }
+
+  const workspace = nativeMode === "files-view" ? workspaceView : null;
+  const workspaceId = workspace?.id ?? null;
+  const runtimeId = element("native-runtime").value;
+  const preset = window.activeCorePreset?.(nativeMode);
+  const model = runtimeId === "codex" ? (preset ? preset.model || "" : element("native-plan-model").value) : "";
+  const selectedPlanModel = planModels.find(({ id }) => id === model);
+  const modelAvailable = !model || Boolean(selectedPlanModel &&
+    (!preset?.effort || selectedPlanModel.reasoningEfforts?.includes(preset.effort)));
+  const binding = [activeView.id, workspaceId];
+  if (runtimeId !== "codex" || model) binding.push(runtimeId, model, model ? planAccountId : null);
+  if (preset?.effort) binding.push(preset.effort);
+  if (preset) binding.push(preset.id);
+  const key = JSON.stringify(binding);
+  if (!nativeStates.has(key)) nativeStates.set(key, savedNativeState(key));
+  const runtime = runtimeOptions.find(({ id }) => id === runtimeId);
+  nativeView = {
+    key, base: `${activeView.base}/native`, workspaceId, runtimeId, model,
+    available: Boolean(runtime && runtime.available !== false && modelAvailable),
+    presetId: preset?.id, effort: preset?.effort || null,
+    identityId: activeView.identity?.id || null, mindName: mindDisplayName(), controller: new AbortController(),
+  };
+  const scopeLabel = `${workspace?.name || "No workspace"}${model ? " · Using ChatGPT plan" : ""}`;
+  show("native-scope", scopeLabel);
+  element("native-scope").title = scopeLabel;
+  element("native-runtime-control").hidden = false;
+  const configuredModel = !model && runtime?.model;
+  element("native-configured-model").hidden = !configuredModel;
+  show("native-configured-model", configuredModel || "");
+  element("native-plan-control").hidden = runtimeId !== "codex" || !planModels.length;
+  const composerLabel = `Message to ${mindDisplayName()}`;
+  show("native-question-label", composerLabel);
+  element("native-question").placeholder = composerLabel;
+  element("native-panel").hidden = false;
+  renderNativeScope();
+  nativeView.historyTask = loadNativeHistory(nativeView);
+  if (!currentConversation().needsTranscript) pollNative(nativeView);
+}
+
+function nativeMemoryRoute(view) {
+  if (!view?.runtimeId) return null;
+  return view.presetId ? { presetId: view.presetId }
+    : { runtimeId: view.runtimeId, provider: view.model ? "chatgpt-plan" : "configured" };
+}
+
+window.nativeMemoryDestination = () => nativeMemoryRoute(nativeView);
+
+function bindingBody(view) {
+  return {
+    workspaceId: view.workspaceId,
+    runtimeId: view.runtimeId,
+    provider: view.model ? "chatgpt-plan" : view.presetId ? "configured" : undefined,
+    model: view.model || (view.presetId ? null : undefined),
+    effort: view.presetId ? view.effort : undefined,
+    presetId: view.presetId,
+    identityId: view.identityId,
+    memoryGrant: window.memoryGrantFor(nativeMemoryRoute(view)),
+  };
+}
+
+function showSavedNativeHistory(view, state) {
+  const selector = element("native-conversations");
+  const history = view.history || [];
+  const choices = history.map(({ id, title }) => nativeOption(id, title));
+  if (state.conversationId && !history.some(({ id }) => id === state.conversationId)) {
+    choices.unshift(nativeOption(state.conversationId, state.turns[0]?.question || "Current conversation"));
+  }
+  selector.replaceChildren(nativeOption("", "Unsaved conversation"), ...choices);
+  selector.value = state.conversationId || "";
+}
+
+async function loadNativeHistory(view) {
+  if (!view.runtimeId || (view.model && !view.available)) return;
+  const state = currentConversation();
+  const generation = {};
+  view.historyGeneration = generation;
+  const current = () => nativeView === view && view.historyGeneration === generation && currentConversation() === state;
+  try {
+    const { conversations } = await request(`${view.base}/history`, {
+      body: bindingBody(view), signal: view.controller.signal,
+    });
+    if (!current()) return;
+    view.history = conversations;
+    showSavedNativeHistory(view, state);
+    if (!state.needsTranscript || !state.conversationId) return;
+    const row = conversations.find(({ id }) => id === state.conversationId);
+    if (!row) {
+      state.conversationId = null;
+      state.sessionId = null;
+      state.status = "";
+      state.turns = [];
+      storeNativeState(view.key, state);
+      show("native-history-error", "That conversation is unavailable for this runtime and workspace.");
+      return;
+    }
+    const detail = await request(`${activeView.base}/conversations/${encodeURIComponent(state.conversationId)}`, {
+      signal: view.controller.signal,
+    });
+    if (!current()) return;
+    state.sessionId = row.activeSessionId;
+    state.cursor = 0;
+    state.status = state.sessionId ? "recovering" : "";
+    state.turns = detail.turns.map(savedTurn);
+    const running = detail.turns.findLast(({ state }) => state === "running");
+    state.replayAnswer = Boolean(running) || Boolean(state.sessionId && !detail.turns.some(({ id }) => id === state.sessionId));
+    if (state.replayAnswer && !running) state.turns.push({ answer: "" });
+    state.events = detail.turns.filter(({ activity }) => activity).map(({ activity }) =>
+      ({ type: "tool", name: "Saved activity", detail: activity }));
+    storeNativeState(view.key, state);
+  } catch (error) {
+    if (!current()) return;
+    if (error.status === 404) {
+      window.clearStaleWorkspace?.();
+      show("native-history-error", "That workspace is no longer available. Choose a workspace to continue.");
+      return;
+    }
+    show("native-history-error", error.message);
+  } finally {
+    if (!current()) return;
+    if (state.needsTranscript) {
+      state.needsTranscript = false;
+      renderNativeScope();
+      pollNative(view);
+    }
+  }
+}
+
+function savedTurn(turn) {
+  return {
+    question: turn.question, answer: turn.state === "running" ? "" : turn.answer || "",
+    evidence: turn.evidence, error: turn.error, provenance: turn.provenance, core: turn.core,
+  };
+}
+
+async function reconcileNativeTranscript(view, state, sessionId) {
+  if (!state.conversationId) return;
+  try {
+    const detail = await request(`${activeView.base}/conversations/${encodeURIComponent(state.conversationId)}`, {
+      signal: view.controller.signal,
+    });
+    if (nativeView !== view || currentConversation() !== state || state.sessionId !== sessionId || state.starting) return;
+    const last = detail.turns.at(-1);
+    if (last?.id !== sessionId || last.state === "running") return;
+    state.turns = detail.turns.map(savedTurn);
+    renderNativeTranscript(state);
+  } catch {
+    // Live events remain visible if durable history is temporarily unavailable.
+  }
+}
+
+function currentConversation() {
+  return nativeView && nativeStates.get(nativeView.key);
+}
+
+function turnRunning(state) {
+  return Boolean(state.starting || (state.sessionId && !terminalStatuses.has(state.status)));
+}
+
+function nativeDetail(detail) {
+  return typeof detail === "string" ? detail : detail == null ? "" : JSON.stringify(detail, null, 2);
+}
+
+function block(title, text, className, tag = "div", options = {}) {
+  const container = document.createElement(tag);
+  const heading = document.createElement("h3");
+  const content = document.createElement(options.markdown ? "div" : "p");
+  container.className = className;
+  heading.textContent = title;
+  content.className = options.markdown ? "memory-text markdown-body" : "memory-text";
+  if (options.markdown && window.Markdown) window.Markdown.renderInto(content, text);
+  else content.textContent = text;
+  container.append(heading, content);
+  return container;
+}
+
+function refreshNativeControls(state) {
+  const running = turnRunning(state);
+  element("native-new").disabled = running && !state.needsTranscript;
+  element("native-stop").disabled = !running || !state.sessionId || state.status === "cancelling" || state.stopping;
+  element("native-send").disabled = running || state.needsTranscript || !nativeView.available;
+  element("native-conversations").disabled = state.starting;
+  element("native-question").readOnly = running;
+  element("native-context-kind").disabled = running;
+  element("native-send").textContent = state.conversationId ? "Continue conversation" : "Send";
+  const status = state.status === "running" ? `${nativeView.mindName} is working…` : nativeLabels[state.status];
+  show("native-status", state.starting ? "Starting…" : status
+    || (nativeView.available ? "" : "Choose an available CLI runtime."));
+  show("native-error", state.error);
+  show("native-capture", state.capture || "Exchanges are saved to memory.");
+}
+
+function renderNativeScope() {
+  const state = currentConversation();
+  showSavedNativeHistory(nativeView, state);
+  element("native-question").value = state.draft;
+  renderNativeTranscript(state);
+  element("native-activity").replaceChildren();
+  for (const event of state.events) showNativeActivity(event);
+  renderApprovals(state);
+  element("chat-history").scrollTop = element("chat-history").scrollHeight;
+  refreshNativeControls(state);
+}
+
+function renderNativeTranscript(state) {
+  const scroller = element("chat-history");
+  const nearEnd = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 36;
+  const history = element("native-history");
+  history.replaceChildren();
+  for (const turn of state.turns) addNativeTurn(turn);
+  if (nearEnd) scroller.scrollTop = scroller.scrollHeight;
+}
+
+function renderApprovals(state) {
+  element("native-approvals").replaceChildren();
+  for (const approval of state.approvals.values()) addApproval(nativeView, state, approval);
+}
+
+function addNativeTurn(turn) {
+  const history = element("native-history");
+  if (turn.question !== undefined) history.append(block("You", turn.question, "chat-message user", "div", { markdown: true }));
+  const runtime = runtimeOptions.find(({ id }) => id === nativeView?.runtimeId)?.name || "Agent";
+  const source = turn.core === "codex-native" ? "Codex" : turn.core || runtime;
+  const answer = block(recordedSpeaker(turn.provenance) || turn.speaker || source,
+    turn.answer, "chat-message assistant", "div", { markdown: true });
+  if (turn.error) {
+    const error = document.createElement("p");
+    error.className = "error";
+    error.textContent = turn.error;
+    answer.append(error);
+  }
+  if (turn.evidence?.length) {
+    const source = document.createElement("details");
+    const summary = document.createElement("summary");
+    summary.textContent = `Memories consulted (${turn.evidence.length})`;
+    source.append(summary, ...turn.evidence.map((id) => memoryInspector(activeView, id, { includeText: true })));
+    answer.append(source);
+  }
+  const provenance = provenanceDetails(turn.provenance);
+  if (provenance) answer.append(provenance);
+  history.append(answer);
+}
+
+function showNativeActivity(event) {
+  const label = event.type === "diff" ? (event.truncated ? "Diff excerpt" : "Diff") : `${event.name || "Tool"}${event.status ? ` · ${event.status}` : ""}`;
+  const item = block(label, nativeDetail(event.text || event.detail), "activity-entry", "li");
+  const when = event.ts ? new Date(event.ts) : new Date();
+  const stamp = document.createElement("time");
+  stamp.className = "activity-time";
+  stamp.dateTime = Number.isNaN(when.getTime()) ? "" : when.toISOString();
+  stamp.textContent = Number.isNaN(when.getTime()) ? "" : when.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  item.prepend(stamp);
+  if (event.type === "diff") item.lastElementChild.classList.add("diff-text");
+  element("native-activity").append(item);
+}
+
+function addApproval(view, state, approval) {
+  const item = block(`Approval required · ${approval.kind || "Agent action"}`, nativeDetail(approval.detail), "approval-entry");
+  item.dataset.requestId = approval.requestId;
+  const actions = document.createElement("div");
+  actions.className = "actions";
+  for (const [decision, label] of [["approve", "Approve once"], ["approve-always", "Approve always"], ["decline", "Decline"]]) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    button.disabled = Boolean(approval.deciding);
+    button.addEventListener("click", async () => {
+      if (view !== nativeView || approval.deciding || !state.approvals.has(approval.requestId)) return;
+      approval.deciding = true;
+      for (const action of actions.children) action.disabled = true;
+      state.error = "";
+      refreshNativeControls(state);
+      try {
+        if (decision === "approve-always") await window.setYolo?.(true);
+        await request(`${view.base}/${encodeURIComponent(state.sessionId)}/decide`, {
+          body: { requestId: approval.requestId, decision: decision === "decline" ? "decline" : "approve" },
+        });
+        state.approvals.delete(approval.requestId);
+        if (nativeView?.key === view.key && currentConversation() === state) removeApproval(approval.requestId);
+      } catch (error) {
+        approval.deciding = false;
+        state.error = error.message;
+        if (nativeView?.key === view.key && currentConversation() === state) {
+          renderApprovals(state);
+          refreshNativeControls(state);
+        }
+      }
+    });
+    actions.append(button);
+  }
+  item.append(actions);
+  element("native-approvals").append(item);
+}
+
+function removeApproval(id) {
+  for (const item of element("native-approvals").children) {
+    if (item.dataset.requestId === String(id)) {
+      item.remove();
+      break;
+    }
+  }
+}
+
+function applyNativeEvent(view, state, event) {
+  switch (event.type) {
+    case "message": {
+      if (state.replayAnswer === false) break;
+      const turn = state.turns.at(-1);
+      if (!turn) break;
+      turn.answer += event.text;
+      showLatestAnswer(turn.answer);
+      break;
+    }
+    case "status":
+      state.status = event.status;
+      break;
+    case "error":
+      state.error = event.message;
+      break;
+    case "tool":
+    case "diff":
+      state.events.push(event);
+      showNativeActivity(event);
+      break;
+    case "approval": {
+      if (!state.approvals.has(event.requestId)) {
+        state.approvals.set(event.requestId, event);
+        addApproval(view, state, event);
+      }
+      break;
+    }
+    case "capture":
+      state.capture = event.state === "failed"
+        ? (event.message || "Agent memory capture failed.")
+        : "Memory capture queued. Check the saved transcript in ChatGPT & history for the result.";
+      break;
+    case "approvalResolved":
+      state.approvals.delete(event.requestId);
+      removeApproval(event.requestId);
+      break;
+  }
+}
+
+function showLatestAnswer(text) {
+  const history = element("chat-history");
+  const nearEnd = history.scrollHeight - history.clientHeight - history.scrollTop < 36;
+  const answer = element("native-history").lastElementChild;
+  const content = answer?.querySelector(".memory-text");
+  if (content) {
+    if (content.classList.contains("markdown-body") && window.Markdown) window.Markdown.renderInto(content, text);
+    else content.textContent = text;
+  }
+  if (nearEnd) history.scrollTop = history.scrollHeight;
+}
+
+async function pollNative(view) {
+  if (view !== nativeView || view.polling || view.timer) return;
+  const state = currentConversation();
+  if (!state.sessionId || terminalStatuses.has(state.status)) return;
+  const sessionId = state.sessionId;
+  view.polling = true;
+  let delay = 420;
+  try {
+    const result = await request(`${view.base}/${encodeURIComponent(state.sessionId)}/events?after=${state.cursor}`, {
+      signal: view.controller.signal,
+    });
+    if (view !== nativeView) return;
+    if (state.pollError) {
+      if (state.error === state.pollError) state.error = "";
+      state.pollError = "";
+    }
+    if (result.truncated) {
+      state.error = "Some earlier agent events are unavailable.";
+    }
+    for (const event of result.events) applyNativeEvent(view, state, event);
+    state.cursor = result.cursor;
+    state.status = result.status;
+    if (terminalStatuses.has(state.status)) {
+      state.approvals.clear();
+      element("native-approvals").replaceChildren();
+      window.addWorkbenchNews?.(result.status === "completed" ? "Agent turn finished"
+        : result.status === "cancelled" ? "Agent turn stopped" : "Agent turn failed");
+      reconcileNativeTranscript(view, state, sessionId);
+    }
+    refreshNativeControls(state);
+  } catch (error) {
+    if (view !== nativeView) return;
+    const missing = error.status === 404 || (error.status === 400 && [
+      "Unknown Codex turn for this Mycelium.", "Unknown agent turn in this mycelium.",
+    ].includes(error.serverMessage || error.message));
+    if (missing) {
+      state.sessionId = null;
+      state.status = "";
+      state.cursor = 0;
+      state.approvals.clear();
+      if (state.turns.at(-1)?.question === undefined) state.turns.pop();
+      state.error = "";
+      state.pollError = "";
+      state.needsTranscript = Boolean(state.conversationId);
+      storeNativeState(view.key, state);
+      renderNativeScope();
+      loadNativeHistory(view);
+      return;
+    }
+    state.pollError = state.error = error.message;
+    refreshNativeControls(state);
+    delay = 1800;
+  } finally {
+    view.polling = false;
+    if (view === nativeView && state.sessionId && !terminalStatuses.has(state.status)) {
+      view.timer = setTimeout(() => {
+        view.timer = null;
+        pollNative(view);
+      }, delay);
+    }
+  }
+}
+
+element("native-conversations").addEventListener("change", (event) => {
+  const view = nativeView;
+  const conversationId = event.target.value;
+  if (!view || currentConversation()?.starting) return;
+  if (!conversationId) {
+    event.target.value = currentConversation()?.conversationId || "";
+    return;
+  }
+  if (conversationId === currentConversation()?.conversationId) return;
+  const selected = newConversationState();
+  selected.conversationId = conversationId;
+  selected.needsTranscript = true;
+  selected.draft = savedNativeDrafts.get(nativeDraftKey(view, conversationId)) || "";
+  nativeStates.set(view.key, selected);
+  storeNativeState(view.key, selected);
+  changeNativeScope();
+});
+
+function nativeDraftKey(view, conversationId) {
+  return JSON.stringify([view.key, conversationId]);
+}
+
+element("native-new").addEventListener("click", () => {
+  const state = currentConversation();
+  if (!state || turnRunning(state)) return;
+  const fresh = newConversationState();
+  const draftKey = nativeDraftKey(nativeView, null);
+  fresh.draft = savedNativeDrafts.get(draftKey) || "";
+  savedNativeDrafts.delete(draftKey);
+  nativeStates.set(nativeView.key, fresh);
+  storeNativeState(nativeView.key, fresh);
+  renderNativeScope();
+  element("native-question").focus();
+});
+
+element("native-question").addEventListener("input", (event) => {
+  const state = currentConversation();
+  if (state) state.draft = event.target.value;
+});
+
+element("native-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const view = nativeView;
+  const state = currentConversation();
+  const question = element("native-question").value;
+  if (!state || state.needsTranscript || turnRunning(state) || !view.available) return;
+  if (!question.trim() && !nativeAttachments.items.length) {
+    state.error = "Enter a message.";
+    refreshNativeControls(state);
+    element("native-question").focus();
+    return;
+  }
+  const context = element("native-context-kind");
+  let editorContext;
+  if (view.workspaceId && nativeMode === "files-view" && context.value !== "none") {
+    try {
+      editorContext = currentEditorContext(view.workspaceId, context.value);
+    } catch (error) {
+      state.error = error.message;
+      refreshNativeControls(state);
+      context.focus();
+      return;
+    }
+  }
+  const { note, error: attachError } = await nativeAttachments.resolve(view.workspaceId);
+  if (attachError) {
+    state.error = attachError;
+    refreshNativeControls(state);
+    return;
+  }
+  if (note) nativeAttachments.clear();
+  startNativeTurn(view, state, question, { editorContext, attachmentNote: note });
+});
+
+async function startWidgetChat(sourceWorkspaceId, description) {
+  const view = nativeView;
+  if (mode !== "files-view" || view?.workspaceId !== sourceWorkspaceId) return;
+  if (currentConversation()?.needsTranscript) await view.historyTask;
+  if (view !== nativeView || mode !== "files-view" || workspaceView?.id !== sourceWorkspaceId) return;
+  const state = currentConversation();
+  if (!state || !view.available) {
+    show("native-error", "Choose an available CLI runtime before creating a widget.");
+    return;
+  }
+  if (turnRunning(state)) {
+    state.error = "Finish the current turn before starting a widget chat.";
+    refreshNativeControls(state);
+    return;
+  }
+  startNativeTurn(view, state, widgetTurnPrompt(description), { fresh: true });
+}
+
+async function startNativeTurn(view, previous, question, { editorContext, fresh = false, attachmentNote = "" } = {}) {
+  let state = previous;
+  previous.starting = true;
+  previous.error = "";
+  if (!fresh) previous.capture = "";
+  refreshNativeControls(previous);
+  try {
+    const route = nativeMemoryRoute(view);
+    const valid = () => nativeView === view && currentConversation() === previous
+      && (mode === "files-view" || (mode === "chat-workbench" && workbenchAgent === "codex"));
+    const choice = await window.authorizeMemoryDestination(route, valid);
+    if (!valid() || !choice.accepted) {
+      if (valid() && choice.remembered) {
+        previous.error = "Memory lookups were canceled for this card. Reset its choice in Manage core cards to change it.";
+      }
+      return;
+    }
+    window.activateMemoryDestination(route);
+    element("native-context-kind").value = "none";
+    const { conversationId, sessionId } = await request(`${view.base}/start`, {
+      body: {
+        ...bindingBody(view),
+        conversationId: fresh ? undefined : previous.conversationId || undefined,
+        editorContext,
+        question: attachmentNote ? question + attachmentNote : question,
+      },
+    });
+    if (fresh) {
+      if (previous.draft) savedNativeDrafts.set(nativeDraftKey(view, previous.conversationId), previous.draft);
+      state = newConversationState();
+      nativeStates.set(view.key, state);
+    }
+    state.conversationId = conversationId;
+    state.sessionId = sessionId;
+    storeNativeState(view.key, state);
+    state.status = "queued";
+    state.cursor = 0;
+    state.replayAnswer = true;
+    state.draft = "";
+    savedNativeDrafts.delete(nativeDraftKey(view, conversationId));
+    state.turns.push({ question, answer: "", speaker: view.mindName });
+  } catch (error) {
+    if (error.status === 404) {
+      window.clearStaleWorkspace?.();
+      state.error = "That workspace is no longer available. Choose a workspace to continue.";
+    } else {
+      state.error = error.message;
+    }
+  } finally {
+    previous.starting = false;
+    if (nativeView?.key === view.key && currentConversation() === state) {
+      renderNativeScope();
+      pollNative(nativeView);
+      loadNativeHistory(nativeView);
+    }
+  }
+}
+
+element("native-stop").addEventListener("click", async () => {
+  const view = nativeView;
+  const state = currentConversation();
+  if (!state?.sessionId || state.stopping || !turnRunning(state)) return;
+  state.stopping = true;
+  state.error = "";
+  refreshNativeControls(state);
+  try {
+    await request(`${view.base}/${encodeURIComponent(state.sessionId)}/cancel`, { body: {} });
+    if (!terminalStatuses.has(state.status)) state.status = "cancelling";
+  } catch (error) {
+    state.error = error.message;
+  } finally {
+    state.stopping = false;
+    if (nativeView?.key === view.key && currentConversation() === state) refreshNativeControls(state);
+  }
+});
+
+document.addEventListener("mycelium-change", changeNativeScope);
+document.addEventListener("mycelium-identity-change", changeNativeScope);
+document.addEventListener("openai-providers-change", () => {
+  loadNativeRuntimes(undefined, { refresh: true });
+});
+document.addEventListener("core-preset-ready", () => {
+  renderNativeProviderControls();
+  changeNativeScope();
+});
+document.addEventListener("core-preset-change", (event) => {
+  if (event.detail.surface !== nativeMode) return;
+  renderNativeProviderControls();
+  changeNativeScope();
+});
+document.addEventListener("editor-file-change", () => {
+  element("native-context-kind").value = "none";
+});
+document.addEventListener("workspace-change", () => {
+  if (nativeMode === "files-view") changeNativeScope();
+});
+document.addEventListener("mode-change", () => {
+  if (!["files-view", "chat-workbench"].includes(mode) || nativeMode === mode) return;
+  nativeMode = mode;
+  renderNativeProviderControls();
+  changeNativeScope();
+});
+document.addEventListener("chatgpt-auth-change", loadNativePlanModels);
+async function selectManualNativeRoute(runtimeId, model) {
+  if (!runtimeId) return;
+  const scope = nativeView;
+  const serial = ++runtimeSelection;
+  const surface = nativeMode;
+  const stillCurrent = () => nativeView === scope && runtimeSelection === serial && nativeMode === surface
+    && (mode === "files-view" || (mode === "chat-workbench" && workbenchAgent === "codex"));
+  const route = { runtimeId, provider: model ? "chatgpt-plan" : "configured" };
+  renderNativeProviderControls();
+  show("native-error");
+  try {
+    const choice = await window.authorizeMemoryDestination(route, stillCurrent);
+    if (!stillCurrent() || !choice.accepted) return;
+    window.clearCorePreset?.(surface);
+    runtimeChoices[surface] = runtimeId;
+    modelChoices[surface] = model;
+    try {
+      sessionStorage.setItem(`control-room.runtime.${surface}`, runtimeId);
+    } catch {
+      // Keep the selection in this page.
+    }
+    window.activateMemoryDestination(route);
+    renderNativeProviderControls();
+    changeNativeScope();
+  } catch (error) {
+    if (stillCurrent()) show("native-error", error.message);
+  }
+}
+
+element("native-runtime").addEventListener("change", (event) => {
+  selectManualNativeRoute(event.target.value, "");
+});
+element("native-plan-model").addEventListener("change", (event) => {
+  selectManualNativeRoute(element("native-runtime").value, event.target.value);
+});
+element("native-question").addEventListener("keydown", (event) => {
+  if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && !element("native-send").disabled) {
+    event.preventDefault();
+    element("native-form").requestSubmit();
+  }
+});
+element("runtime-rescan").addEventListener("click", () => loadNativeRuntimes());
+element("runtime-register").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const name = element("runtime-name").value.trim();
+  const command = element("runtime-command").value.trim();
+  if (!name || !command) {
+    show("runtime-settings-error", "Enter a name and executable.");
+    return;
+  }
+  const args = element("runtime-args").value.split(/\r?\n/).filter((argument) => argument.length > 0);
+  loadNativeRuntimes({ name, command, args });
+});
+function renderYolo(enabled) {
+  const button = element("native-yolo");
+  button.setAttribute("aria-pressed", String(enabled));
+  button.textContent = `Auto-approve: ${enabled ? "on" : "off"}`;
+}
+
+window.setYolo = async (enabled) => {
+  const settings = await request("/api/agent-settings", { body: { yolo: enabled } });
+  renderYolo(settings.yolo);
+  return settings.yolo;
+};
+
+element("native-yolo").addEventListener("click", () => {
+  window.setYolo(element("native-yolo").getAttribute("aria-pressed") !== "true").catch(() => {});
+});
+
+request("/api/agent-settings").then((settings) => renderYolo(settings.yolo)).catch(() => {});
+
+const activityExpandKey = "control-room.activity-expand";
+function applyActivityExpand(on) {
+  element("native-activity").classList.toggle("show-detail", on);
+  const box = element("native-activity-expand");
+  if (box) box.checked = on;
+}
+element("native-activity-expand").addEventListener("click", (event) => event.stopPropagation());
+element("native-activity-expand").addEventListener("change", (event) => {
+  applyActivityExpand(event.target.checked);
+  try { localStorage.setItem(activityExpandKey, event.target.checked ? "1" : ""); } catch { /* preference only */ }
+});
+try { applyActivityExpand(localStorage.getItem(activityExpandKey) === "1"); } catch { applyActivityExpand(false); }
+
+renderNativeProviderControls();
+loadNativeRuntimes();
+changeNativeScope();

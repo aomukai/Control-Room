@@ -1,0 +1,707 @@
+"""Loopback HTTP host for the personal Control Room."""
+
+import argparse
+import base64
+import errno
+import hmac
+from http.cookies import CookieError, SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import mimetypes
+import os
+from pathlib import Path
+import re
+import sqlite3
+import traceback
+import uuid
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from memories import InputError, Library, ReadOnlyError, checked_path, clean_text, MAX_MESSAGE_BYTES
+from pairing import CHALLENGE, COOKIE_LIFETIME, OPERATOR_ERROR, Pairing
+from widget_layout import route as widget_layout_route
+
+PUBLIC = Path(__file__).resolve().parent / "public"
+ORIGINAL_PUBLIC = PUBLIC.parents[1] / "legacy/writing-ide/src/main/resources/public"
+ORIGINAL_ASSETS = PUBLIC.parents[1] / "legacy/writing-ide/assets"
+ORIGINAL_MEDIA = re.compile(r"(?:assets/icons/[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+\.svg|audio/[a-zA-Z0-9_-]+\.mp3)")
+MONACO = PUBLIC.parents[1] / "node_modules/monaco-editor/min/vs"
+MONACO_PREFIX = "/vendor/monaco/vs/"
+SCOPE_ROUTE = re.compile(r"/api/mycelia/([^/]+)(?:/|$)")
+PRESET_ROUTE = re.compile(r"/api/core-presets(?:/([a-f0-9]{32}))?")
+ASSIGNMENT_ROUTE = re.compile(r"/api/core-assignments(?:/(conversation|coding))?")
+MEMORY_ROUTE = re.compile(r"/api/mycelia/([a-f0-9]{32})/memories")
+PROCESSING_ROUTE = re.compile(r"/api/mycelia/([a-f0-9]{32})/memory-settings(?:/(preview|retry))?")
+OPENAI_ROUTE = re.compile(r"/api/openai-providers(?:/([a-f0-9]{32}))?")
+EXPLORE_ROUTE = re.compile(r"/api/mycelia/([a-f0-9]{32})/memories/([^/]{1,2048})")
+WORKSPACE_ROUTE = re.compile(r"/api/workspaces/([a-zA-Z0-9_-]{1,128})/(files|file|search)")
+NATIVE_ROUTE = re.compile(
+    r"/api/mycelia/([a-f0-9]{32})/native/(start|history|([a-zA-Z0-9_-]{1,128})/(events|decide|cancel))"
+)
+MAX_BODY = 2 * 1024 * 1024
+PAIR_PAGE = b"""<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pair this browser with Control Room</title>
+<style>
+  :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+  main { max-width: 35rem; margin: 12vh auto; padding: 1.25rem; line-height: 1.55; }
+  code { white-space: normal; overflow-wrap: anywhere; }
+</style>
+<main>
+  <h1>Pair this browser</h1>
+  <p>On this computer, run <code>./service.py open</code> from the Control Room folder.</p>
+  <p>If you started Control Room in a terminal, run <code>./run.sh --print-launch-url</code>
+     with the same port and data directory, then open the printed link.</p>
+  <p>Once paired, you can bookmark this local address.</p>
+</main>
+</html>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def setup(self):
+        self.request.settimeout(15)
+        super().setup()
+
+    def log_request(self, code="-", size="-"):
+        # Request targets can include a pairing secret or personal information.
+        method = self.command if self.command in {"GET", "POST", "PUT", "DELETE"} else "HTTP"
+        self.log_message("%s %s", method, code)
+
+    def log_error(self, *_args):
+        self.log_message("HTTP request rejected")
+
+    def respond(self, status, data, content_type):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+            "media-src 'self' data:; worker-src 'self' blob:; "
+            "frame-ancestors 'none'; "
+            "base-uri 'none'; form-action 'self'",
+        )
+        self.end_headers()
+        self.wfile.write(data)
+
+    def json(self, status, payload):
+        self.respond(
+            status, json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            "application/json; charset=utf-8",
+        )
+
+    def body(self, required=(), optional=()):
+        if len(self.headers.get_all("Content-Type", [])) != 1:
+            raise InputError("Send one application/json Content-Type header.")
+        if self.headers.get_content_type() != "application/json":
+            raise InputError("Send an application/json request.")
+        lengths = self.headers.get_all("Content-Length", [])
+        if self.headers.get_all("Transfer-Encoding") or len(lengths) != 1:
+            raise InputError("Send one Content-Length header and a JSON body.")
+        length = lengths[0]
+        if not re.fullmatch(r"[0-9]{1,7}", length) or not 0 < int(length) <= MAX_BODY:
+            raise InputError("Invalid request body length.")
+
+        def object_pairs(pairs):
+            result = dict(pairs)
+            if len(result) != len(pairs):
+                raise InputError("JSON field names must be unique.")
+            return result
+
+        def invalid_constant(_):
+            raise InputError("Invalid JSON number.")
+
+        try:
+            raw = self.rfile.read(int(length))
+            if len(raw) != int(length):
+                raise InputError("Incomplete JSON body.")
+            data = json.loads(
+                raw.decode("utf-8"), object_pairs_hook=object_pairs, parse_constant=invalid_constant
+            )
+        except InputError:
+            raise
+        except (ValueError, RecursionError) as error:
+            raise InputError("Invalid JSON body.") from error
+        if not isinstance(data, dict) or not set(required) <= data.keys() <= set(required + optional):
+            raise InputError("The JSON object has missing or unexpected fields.")
+        return data
+
+    def query(self, target, key, default=""):
+        try:
+            params = parse_qs(target.query, keep_blank_values=True, errors="strict", max_num_fields=1)
+        except (UnicodeError, ValueError) as error:
+            raise InputError("Invalid query string.") from error
+        if params.keys() - {key}:
+            raise InputError(f"Use {key} for this request.")
+        value = params.get(key, [default])[0]
+        if len(value.encode("utf-8")) > 4096:
+            raise InputError("The query may contain at most 4096 UTF-8 bytes.")
+        return value
+
+    def authenticated(self):
+        try:
+            cookie = SimpleCookie(self.headers.get("Cookie", ""))
+        except CookieError:
+            return False
+        pairing = self.server.pairing
+        value = cookie.get(pairing.cookie_name)
+        return value is not None and hmac.compare_digest(
+            value.value.encode("utf-8"), pairing.session.encode("ascii")
+        )
+
+    def launch(self, path):
+        pairing = self.server.pairing
+        purpose = self.headers.get("Sec-Purpose", self.headers.get("Purpose", "")).partition(";")[0]
+        if purpose.strip() == "prefetch":
+            self.respond(204, b"", "text/plain")
+            return
+        if not pairing.redeem(path.removeprefix("/open/")):
+            self.respond(404, PAIR_PAGE, "text/html; charset=utf-8")
+            return
+        self.send_response(303)
+        self.send_header("Location", "/")
+        self.send_header(
+            "Set-Cookie", f"{pairing.cookie_name}={pairing.session}; Path=/; "
+            f"HttpOnly; SameSite=Strict; Max-Age={COOKIE_LIFETIME}"
+        )
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def asset(self, path):
+        path = unquote(path)
+        if path.startswith(MONACO_PREFIX):
+            base, relative = MONACO, path.removeprefix(MONACO_PREFIX)
+        elif path.startswith("/original/"):
+            base, relative = ORIGINAL_PUBLIC, path.removeprefix("/original/")
+            if relative != "styles.css" and not ORIGINAL_MEDIA.fullmatch(relative):
+                raise KeyError(path)
+            if relative.startswith("assets/icons/") and not (base / relative).is_file():
+                base, relative = ORIGINAL_ASSETS, relative.removeprefix("assets/")
+        else:
+            base, relative = PUBLIC, path.removeprefix("/")
+        try:
+            target = checked_path(base / (relative or "index.html"))
+        except (OSError, ValueError):
+            raise KeyError(path) from None
+        if base not in target.parents or not target.is_file():
+            raise KeyError(path)
+        if any(part.startswith(".") for part in target.relative_to(base).parts):
+            raise KeyError(path)
+        content_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        self.respond(200, target.read_bytes(), content_type)
+
+    def workspace(self, match, target):
+        instance_id, operation = match.groups()
+        service = self.server.workspaces
+        if operation == "search" and self.command == "GET":
+            self.json(200, {"files": service.search(instance_id, self.query(target, "q"))})
+            return
+        path = self.query(target, "path")
+        if operation == "files" and self.command == "GET":
+            self.json(200, {"files": service.files(instance_id, path)})
+        elif operation == "file" and self.command == "GET":
+            self.json(200, service.read(instance_id, path))
+        elif operation == "file" and self.command == "PUT":
+            data = self.body(("text", "revision"))
+            self.json(200, service.save(instance_id, path, data["text"], data["revision"]))
+        elif operation == "file" and self.command == "POST":
+            self.json(201, service.create(instance_id, path, self.body(("text",))["text"]))
+        else:
+            raise KeyError(target.path)
+
+    def configuration(self, path):
+        library = self.server.library
+        if path == "/api/personal-ai":
+            if self.command == "GET":
+                mind = library.personal_ai()
+                self.json(200, {"mind": mind, "existing": [] if mind else library.legacy_candidates()})
+            elif self.command == "POST":
+                data = self.body(("name",), ("sourceId",))
+                if "sourceId" not in data and library.legacy_candidates():
+                    raise InputError("Choose the saved memories to use, or choose to start with empty memory.")
+                mind = library.start_personal_ai(data["name"], source_id=data.get("sourceId"))
+                self.json(201, mind)
+            else:
+                raise KeyError(path)
+            return True
+        presets = self.server.presets
+        processing = PROCESSING_ROUTE.fullmatch(path)
+        if processing:
+            scope, action = processing.groups()
+            worker = self.server.conversations.memory_processing
+            fields = ("enabled", "writerPresetId", "reviewEnabled", "reviewerPresetId", "processingHost", "revision")
+            try:
+                if self.command == "GET" and action is None:
+                    result = worker.settings(scope)
+                elif self.command == "POST" and action == "preview":
+                    result = worker.preview(scope, self.body(optional=fields))
+                elif self.command == "POST" and action == "retry":
+                    result = worker.retry(scope, turn_id=self.body(optional=("turnId",)).get("turnId"))
+                elif self.command == "PUT" and action is None:
+                    result = worker.configure(scope, self.body(fields, ("approvals",)))
+                else:
+                    raise KeyError(path)
+            except ValueError as error:
+                raise InputError(str(error)) from error
+            self.json(200, result)
+            return True
+        preset = PRESET_ROUTE.fullmatch(path)
+        if preset:
+            key = preset[1]
+            if self.command == "GET" and key is None:
+                self.json(200, {"presets": presets.list()})
+            elif self.command == "POST" and key is None:
+                self.json(201, presets.create(self.body(("name", "runtimeId", "provider"), ("model", "effort"))))
+            elif self.command == "PUT" and key is not None:
+                self.json(200, presets.update(key, self.body(("name", "runtimeId", "provider"), ("model", "effort"))))
+            elif self.command == "DELETE" and key is not None:
+                deleted = presets.delete(key)
+                library.memory_access.forget(key)
+                self.json(200, deleted)
+            else:
+                raise KeyError(path)
+            return True
+        assignment = ASSIGNMENT_ROUTE.fullmatch(path)
+        if assignment:
+            if self.command == "GET" and assignment[1] is None:
+                choices = presets.assignments()
+            elif self.command == "PUT" and assignment[1] is not None:
+                choices = presets.assign(assignment[1], self.body(("presetId",))["presetId"])
+            else:
+                raise KeyError(path)
+            self.json(200, {"assignments": choices})
+            return True
+        providers = OPENAI_ROUTE.fullmatch(path)
+        if providers:
+            store = self.server.openai_providers
+            key = providers[1]
+            if self.command == "GET" and key is None:
+                self.json(200, store.status())
+            elif self.command == "POST" and key is None:
+                self.json(201, store.configure(self.body(("name", "baseUrl"), ("apiKey",))))
+            elif self.command == "PUT" and key is not None:
+                self.json(200, store.configure({**self.body(("name", "baseUrl"), ("apiKey",)), "id": key}))
+            elif self.command == "DELETE" and key is not None:
+                self.json(200, store.remove(key))
+            else:
+                raise KeyError(path)
+            return True
+        return False
+
+    def memory_access(self, action):
+        access = self.server.library.memory_access
+        if action == "release":
+            access.release(self.body(("grant",))["grant"])
+            self.json(200, {})
+            return
+        if action == "forget":
+            card = self.server.presets.get(self.body(("presetId",))["presetId"])
+            access.forget(card["id"])
+            self.json(200, {})
+            return
+        if action not in ("check", "choose"):
+            raise KeyError(action)
+        data = self.body(("decision", "remember", "destination") if action == "choose" else (),
+                         ("presetId", "runtimeId", "provider"))
+        card_id = data.get("presetId")
+        if card_id is not None:
+            route = self.server.presets.get(card_id)
+        else:
+            route = data
+        runtime = clean_text(route.get("runtimeId"), label="Runtime", max_bytes=64)
+        provider = route.get("provider", "configured")
+        if provider not in ("configured", "chatgpt-plan", "openai-compatible"):
+            raise InputError("Choose an available provider.")
+        if provider == "openai-compatible":
+            try:
+                destination = ("openai-compatible", self.server.openai_providers.label(runtime))
+            except InputError:
+                raise InputError("Choose a configured OpenAI-compatible provider.") from None
+        else:
+            try:
+                destination = self.server.agents.memory_destination(runtime, provider)
+            except ValueError as error:
+                raise InputError(str(error)) from error
+        if action == "choose" and (destination is None or data["destination"] != destination[0]):
+            raise InputError("The destination changed. Select this core again to review the new destination.")
+        if destination is None:
+            self.json(200, {"local": True, "label": None, "decision": None})
+            return
+        key, label = destination
+        result = {"local": False, "label": label, "destination": key}
+        if action == "choose":
+            if self.server.library.personal_ai() is None:
+                raise InputError("Start your mind before choosing memory access.")
+            result["grant"] = access.choose(card_id, key, data["decision"], data["remember"])
+        result["decision"] = access.remembered(card_id, key)
+        self.json(200, result)
+
+    def native_configuration(self, scope, data):
+        identity = self.server.library.identity(scope)
+        if "identityId" in data and data["identityId"] != (identity and identity["id"]):
+            raise InputError("The mind for this turn has changed. Reload the app before continuing.")
+        preset = None
+        if data.get("presetId") is not None:
+            preset = self.server.presets.get(data["presetId"])
+            if any(field in data and data[field] != preset[field]
+                   for field in ("runtimeId", "provider", "model", "effort")):
+                raise InputError("The selected core preset has changed. Select it again.")
+        route = preset if preset is not None else data
+        runtime = clean_text(route.get("runtimeId", "codex"), label="Runtime ID", max_bytes=64)
+        provider, model, effort = route.get("provider", "configured"), route.get("model"), route.get("effort")
+        if runtime == "chatgpt-plan":
+            raise InputError("Use Workbench plan chat for this core preset.")
+        if runtime != "codex" and (provider != "configured" or model is not None or effort is not None):
+            raise InputError("This CLI uses the provider and model in its own configuration.")
+        return runtime, dict(provider=provider, model=model, effort=effort, identity=identity, core_preset=preset,
+                             memory_grant=data.get("memoryGrant"))
+
+    def native(self, match, target):
+        mycelium_id, action, session_id, operation = match.groups()
+        self.server.library.require_personal(mycelium_id)
+        if action in ("history", "start") and self.command == "POST":
+            options = ("runtimeId", "provider", "model", "effort", "presetId", "identityId", "memoryGrant")
+            if action == "history":
+                data = self.body(("workspaceId",), options)
+            else:
+                data = self.body(("workspaceId", "question"), options + ("conversationId", "editorContext"))
+            workspace_id = data["workspaceId"]
+            if workspace_id is not None:
+                workspace_id = clean_text(workspace_id, label="Workspace ID", max_bytes=128)
+            workspace_path = self.server.workspaces.root(workspace_id) if workspace_id is not None else None
+            runtime_id, config = self.native_configuration(mycelium_id, data)
+            if action == "history":
+                chats = self.server.agents.history(runtime_id, mycelium_id, workspace_id, workspace_path, **config)
+                self.json(200, {"conversations": chats})
+                return
+            question = clean_text(data["question"], label="Question", max_bytes=MAX_MESSAGE_BYTES, strip=False)
+            conversation_id = data.get("conversationId")
+            if conversation_id is not None:
+                conversation_id = clean_text(conversation_id, label="Conversation ID", max_bytes=128)
+            editor_context = None
+            if "editorContext" in data:
+                from workspaces import parts
+                attachment = data["editorContext"]
+                if (workspace_id is None or not isinstance(attachment, dict)
+                        or set(attachment) != {"kind", "path", "text"}
+                        or attachment["kind"] not in ("file", "selection")):
+                    raise InputError("Choose a file or selection in the granted IDE workspace.")
+                parts(attachment["path"])
+                clean_text(attachment["text"], label="Editor context", max_bytes=12 * 1024, strip=False)
+                editor_context = "User-attached editor context (quoted source):\n" + json.dumps(attachment, ensure_ascii=False)
+            memories = [] if config["identity"] else self.server.library.memories(mycelium_id, question, limit=4)
+            self.json(201, self.server.agents.start(runtime_id, mycelium_id, workspace_id, workspace_path, conversation_id,
+                                         question, memories, editor_context=editor_context, **config))
+            return
+        runtime = self.server.agents.for_turn(mycelium_id, session_id)
+        if operation == "events" and self.command == "GET":
+            after = self.query(target, "after", "0")
+            if not re.fullmatch(r"[0-9]{1,12}", after):
+                raise InputError("Invalid event cursor.")
+            self.json(200, runtime.events(mycelium_id, session_id, int(after)))
+        elif operation == "decide" and self.command == "POST":
+            data = self.body(("requestId", "decision"))
+            request_id = clean_text(data["requestId"], label="Request ID", max_bytes=128)
+            if data["decision"] not in ("approve", "decline"):
+                raise InputError("Decision must be approve or decline.")
+            self.json(200, runtime.decide(mycelium_id, session_id, request_id, data["decision"]))
+        elif operation == "cancel" and self.command == "POST":
+            self.body()
+            self.json(200, runtime.cancel(mycelium_id, session_id))
+        else:
+            raise KeyError(target.path)
+
+    def attachment(self):
+        data = self.body(("name", "mime", "data"), ("workspaceId",))
+        name = clean_text(data["name"], label="Attachment name", max_bytes=200)
+        name = re.sub(r"[^A-Za-z0-9._ -]", "_", name).strip() or "attachment"
+        mime = clean_text(data["mime"], label="Attachment type", max_bytes=120)
+        raw = data["data"]
+        if not isinstance(raw, str) or len(raw) > 2 * 1024 * 1024:
+            raise InputError("Attachment data is too large.")
+        try:
+            blob = base64.b64decode(raw, validate=True)
+        except ValueError as error:
+            raise InputError("Attachment data is not valid base64.") from error
+        if not blob or len(blob) > 1024 * 1024:
+            raise InputError("Attachments may be at most 1 MiB.")
+        workspace_id = data.get("workspaceId")
+        base = self.server.library.root / "attachments"
+        if workspace_id:
+            workspace_id = clean_text(workspace_id, label="Workspace ID", max_bytes=128)
+            try:
+                base = self.server.workspaces.root(workspace_id) / ".control-room" / "attachments"
+            except KeyError:
+                raise InputError("Choose a granted workspace to attach files.") from None
+        base.mkdir(parents=True, exist_ok=True)
+        target = base / f"{uuid.uuid4().hex}-{name}"
+        target.write_bytes(blob)
+        self.json(201, {"name": name, "mime": mime, "size": len(blob), "path": str(target)})
+
+    def dispatch(self):
+        host = self.server.expected_host
+        origins = self.headers.get_all("Origin", [])
+        if self.headers.get_all("Host", []) != [host] or (
+            origins and origins != [f"http://{host}"]
+        ) or self.headers.get("Sec-Fetch-Site") in {"cross-site", "same-site"}:
+            self.json(403, {"error": "Use the local address printed at startup."})
+            return
+
+        if not self.path.startswith("/") or self.path.startswith("//"):
+            raise InputError("Invalid request target.")
+        target = urlsplit(self.path)
+        if self.command == "GET" and target.path == "/pairing-status":
+            nonce = self.query(target, "nonce")
+            if not CHALLENGE.fullmatch(nonce):
+                raise KeyError(target.path)
+            self.respond(200, self.server.pairing.sign("status", nonce).encode("ascii"), "text/plain")
+            return
+        if self.command == "GET" and target.path.startswith("/open/"):
+            self.launch(target.path)
+            return
+        if self.command == "GET" and target.path in {"/", "/index.html"} and not self.authenticated():
+            self.respond(200, PAIR_PAGE, "text/html; charset=utf-8")
+            return
+        if target.path.startswith("/api/") and not self.authenticated():
+            self.json(401, {"error": OPERATOR_ERROR})
+            return
+        if target.path.startswith("/api/"):
+            scoped = SCOPE_ROUTE.match(target.path)
+            if scoped:
+                active = self.server.library.personal_ai()
+                if not active or scoped[1] != active["id"]:
+                    raise KeyError(target.path)
+            if self.command == "POST" and target.path.startswith("/api/memory-access/"):
+                self.memory_access(target.path.removeprefix("/api/memory-access/"))
+                return
+            if self.configuration(target.path):
+                return
+            if target.path == "/api/folders" and self.command == "GET":
+                from workspaces import browse
+                self.json(200, browse(self.query(target, "path", "") or None))
+                return
+            if target.path == "/api/workspaces" and self.command in ("GET", "POST"):
+                if self.command == "GET":
+                    self.json(200, {"workspaces": self.server.workspaces.list()})
+                else:
+                    self.json(201, self.server.workspaces.add(self.body(("path",))["path"]))
+                return
+            if target.path == "/api/agent-settings" and self.command in ("GET", "POST"):
+                from yolo import read_settings, write_settings
+                root = self.server.library.root
+                if self.command == "GET":
+                    self.json(200, read_settings(root))
+                else:
+                    data = self.body((), ("yolo",))
+                    self.json(200, write_settings(root, yolo=bool(data.get("yolo"))))
+                return
+            if target.path == "/api/attachments" and self.command == "POST":
+                self.attachment()
+                return
+            if target.path == "/api/ambient-sounds" and self.command == "GET":
+                sounds = [{"filename": item.name, "name": item.stem.replace("-", " ").title(),
+                           "path": f"/original/audio/{item.name}"}
+                          for item in sorted((ORIGINAL_PUBLIC / "audio").glob("*.mp3"))
+                          if ORIGINAL_MEDIA.fullmatch(f"audio/{item.name}") and item.is_file() and not item.is_symlink()]
+                self.json(200, {"sounds": sounds})
+                return
+            if widget_layout_route(self, target.path):
+                return
+            if target.path == "/api/ide-runtimes":
+                if self.command == "GET":
+                    try:
+                        rows = self.server.agents.choices(refresh=self.query(target, "refresh") == "1")
+                    except ValueError as error:
+                        raise InputError(str(error)) from error
+                    self.json(200, {"runtimes": rows})
+                    return
+                if self.command == "POST":
+                    data = self.body(("name", "command", "args"), ("id",))
+                    try:
+                        runtimes = self.server.agents.add_custom(data)
+                    except ValueError as error:
+                        raise InputError(str(error)) from error
+                    self.json(201, {"runtimes": runtimes})
+                    return
+            if target.path == "/api/chatgpt-auth/models" and self.command == "GET":
+                try:
+                    self.json(200, {"models": self.server.plan.models(refresh=self.query(target, "refresh") == "1")})
+                except RuntimeError as error:
+                    self.json(503, {"error": str(error)})
+                return
+            if self.server.auth_route(self, target) or self.server.conversation_route(self, target):
+                return
+            from chatgpt_import import route as import_chatgpt
+            if import_chatgpt(self, target):
+                return
+        workspace_match = WORKSPACE_ROUTE.fullmatch(target.path)
+        if workspace_match:
+            try:
+                self.workspace(workspace_match, target)
+            except OSError as error:
+                if error.errno in {errno.ELOOP, errno.ENOTDIR, errno.EACCES}:
+                    raise InputError("Choose an accessible file inside the workspace.") from error
+                raise
+            except ValueError as error:
+                raise InputError(str(error)) from error
+            return
+        native_match = NATIVE_ROUTE.fullmatch(target.path)
+        if native_match:
+            try:
+                self.native(native_match, target)
+            except ValueError as error:
+                raise InputError(str(error)) from error
+            except RuntimeError as error:
+                self.json(503, {"error": str(error)})
+            return
+        match = MEMORY_ROUTE.fullmatch(target.path)
+        explore_match = EXPLORE_ROUTE.fullmatch(target.path)
+        library = self.server.library
+        if self.command == "GET":
+            if target.path == "/api/mycelia":
+                mind = library.personal_ai()
+                self.json(200, {"mycelia": [mind] if mind else []})
+            elif match:
+                self.json(200, {"memories": library.memories(match[1], self.query(target, "q"))})
+            elif explore_match:
+                try:
+                    entry_id = unquote(explore_match[2], errors="strict")
+                except UnicodeError as error:
+                    raise InputError("Invalid memory ID.") from error
+                self.json(200, library.inspect(explore_match[1], entry_id))
+            elif target.path.startswith("/api/"):
+                raise KeyError(target.path)
+            else:
+                self.asset(target.path)
+        elif self.command == "POST" and match:
+            self.json(201, library.capture(match[1], self.body(("text",))["text"]))
+        else:
+            raise KeyError(target.path)
+
+    def handle_request(self):
+        try:
+            self.dispatch()
+        except InputError as error:
+            self.json(400, {"error": str(error)})
+        except ReadOnlyError as error:
+            self.json(403, {"error": str(error)})
+        except (KeyError, FileNotFoundError):
+            self.json(404, {"error": "Resource not found."})
+        except FileExistsError:
+            self.json(409, {"error": "The file already exists or has changed since you opened it."})
+        except RuntimeError as error:
+            self.json(503, {"error": str(error)})
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except (sqlite3.Error, OSError, ValueError):
+            traceback.print_exc()
+            self.json(500, {"error": "The request could not be completed."})
+
+    do_GET = handle_request
+    do_POST = handle_request
+    do_PUT = handle_request
+    do_DELETE = handle_request
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=8765)
+    default_data = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local/share"))
+    parser.add_argument("--data-root", type=Path, default=default_data / "control-room/personal")
+    bundled_source = PUBLIC.parents[1] / "dependencies/mycelium"
+    default_source = os.environ.get("CONTROL_ROOM_MYCELIUM_SOURCE") or (
+        bundled_source if bundled_source.is_dir() else PUBLIC.parents[2] / "Mycelium"
+    )
+    parser.add_argument("--mycelium-source", type=Path, default=default_source)
+    parser.add_argument("--workspace", type=Path, action="append", default=[])
+    parser.add_argument("--agent-runtimes", type=Path, metavar="FILE",
+                        help="JSON file of ACP agent commands and isolated settings")
+    parser.add_argument("--omp-model", action="append", metavar="PROVIDER/MODEL",
+                        help="Enable a credential-free Oh My Pi provider and its models; the first model is the default")
+    parser.add_argument("--service", action="store_true", help="Print only the stable local address at startup")
+    parser.add_argument("--print-launch-url", action="store_true",
+                        help="Print a new private browser pairing link for the running local host")
+    args = parser.parse_args()
+    if not 0 <= args.port <= 65535:
+        parser.error("--port must be between 0 and 65535")
+    if args.print_launch_url:
+        try:
+            pairing = Pairing.load(args.data_root)
+            pairing.verify_running(args.port)
+        except FileNotFoundError:
+            parser.exit(1, "No local host pairing state was found. Start Control Room first.\n")
+        except (OSError, sqlite3.Error, ValueError) as error:
+            parser.exit(1, f"Could not open the local Control Room. {error}\n")
+        print(pairing.launch_url(), flush=True)
+        return
+
+    from conversations import Conversations, route as conversation_route
+    from acp_runtime import AgentRuntimes
+    from core_presets import CorePresets
+    from chatgpt_auth import ChatGPTAuth, route as auth_route
+    from chatgpt_plan import ChatGPTPlan
+    from native_runtime import Runtime
+    from memory_models import MemoryModels
+    from memory_processing import MemoryProcessing
+    from openai_provider import OpenAICompatible
+    from workspaces import Workspaces
+
+    try:
+        library = Library(args.data_root, args.mycelium_source)
+        workspaces = Workspaces(
+            args.workspace, protected_roots=[library.root, args.mycelium_source],
+            store=library.root / "workspaces.json",
+        )
+        server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    except (ImportError, OSError, sqlite3.Error, ValueError) as error:
+        parser.exit(1, f"Startup failed. {error}\n")
+    with server:
+        try:
+            server.chatgpt_auth = ChatGPTAuth(library.root, mind=library.personal_ai)
+            server.auth_route = auth_route
+            server.plan = ChatGPTPlan(server.chatgpt_auth)
+            server.conversations = Conversations(library, library.root, plan=server.plan)
+            server.runtime = Runtime(library.root, conversations=server.conversations, plan=server.plan)
+            server.openai_providers = OpenAICompatible(library.root)
+            server.agents = AgentRuntimes(library.root, server.conversations, server.runtime,
+                                          args.agent_runtimes, args.omp_model, server.openai_providers)
+            server.presets = CorePresets(library.root, server.agents, server.plan)
+            server.conversations.presets = server.presets
+            server.conversations.memory_processing = MemoryProcessing(
+                server.conversations, server.presets,
+                MemoryModels(server.agents, server.plan, providers=server.openai_providers)
+            )
+            server.pairing = Pairing.start(library.root, server.server_port)
+        except (OSError, sqlite3.Error, ValueError, RuntimeError) as error:
+            parser.exit(1, f"Startup failed. {error}\n")
+        server.library = library
+        server.workspaces = workspaces
+        server.conversation_route = conversation_route
+        server.expected_host = server.pairing.host
+        mind = library.personal_ai()
+        label = mind["name"] if mind else "Your personal AI"
+        if args.service:
+            print(f"{label} ready at http://{server.expected_host}/", flush=True)
+        else:
+            print(f"{label} ready at {server.pairing.launch_url()}", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            try:
+                server.agents.close()
+            finally:
+                server.conversations.close()
+                server.chatgpt_auth.close()
+
+
+if __name__ == "__main__":
+    main()

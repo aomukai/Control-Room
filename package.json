@@ -1,0 +1,7 @@
+{
+  "name": "mycelium-control-room",
+  "private": true,
+  "dependencies": {
+    "monaco-editor": "0.44.0"
+  }
+}

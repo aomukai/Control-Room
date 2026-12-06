@@ -1,0 +1,14 @@
+{
+  "name": "control-room-omp-workbench",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@oh-my-pi/pi-coding-agent": "19.1.1",
+    "@oh-my-pi/omptype": "19.1.1"
+  },
+  "overrides": {
+    "@oh-my-pi/pi-coding-agent": {
+      "puppeteer-core": "25.18.1"
+    }
+  }
+}

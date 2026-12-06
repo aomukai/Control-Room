@@ -1,0 +1,57 @@
+"""Operator-wide agent run settings (auto-approve / "YOLO" mode).
+
+The flag lives outside the runtimes so it can be toggled live: both the Codex
+(native) and ACP/OMP runtimes read it fresh at the start of every turn. It only
+relaxes the runtime's *own* approval prompts; the Bubblewrap sandbox that
+confines the agent to its workspace is unaffected.
+"""
+
+import json
+import os
+from pathlib import Path
+import stat
+from tempfile import mkstemp
+
+DEFAULTS = {"yolo": False}
+_MAX_BYTES = 4096
+
+
+def _path(data_root):
+    return Path(data_root) / "agent-settings.json"
+
+
+def read_settings(data_root):
+    path = _path(data_root)
+    try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(path, flags), "rb") as file:
+            info = os.fstat(file.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & 0o077:
+                return dict(DEFAULTS)
+            data = json.loads(file.read(_MAX_BYTES + 1))
+    except (FileNotFoundError, OSError, ValueError):
+        return dict(DEFAULTS)
+    if not isinstance(data, dict):
+        return dict(DEFAULTS)
+    return {**DEFAULTS, "yolo": data.get("yolo") is True}
+
+
+def yolo_enabled(data_root):
+    return read_settings(data_root)["yolo"] is True
+
+
+def write_settings(data_root, *, yolo):
+    path = _path(data_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = mkstemp(prefix=".agent-settings-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            json.dump({"version": 1, "yolo": bool(yolo)}, file, separators=(",", ":"))
+            file.flush()
+            os.fsync(file.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    return read_settings(data_root)

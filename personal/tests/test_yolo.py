@@ -1,0 +1,41 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from yolo import read_settings, write_settings, yolo_enabled
+
+
+class YoloSettingsTest(unittest.TestCase):
+    def test_defaults_off(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(read_settings(root), {"yolo": False})
+            self.assertFalse(yolo_enabled(root))
+
+    def test_round_trip(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(write_settings(root, yolo=True), {"yolo": True})
+            self.assertTrue(yolo_enabled(root))
+            self.assertEqual(write_settings(root, yolo=False), {"yolo": False})
+            self.assertFalse(yolo_enabled(root))
+
+    def test_file_is_0600(self):
+        with tempfile.TemporaryDirectory() as root:
+            write_settings(root, yolo=True)
+            mode = (Path(root) / "agent-settings.json").stat().st_mode & 0o777
+            self.assertEqual(mode, 0o600)
+
+    def test_refuses_lax_permissions(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "agent-settings.json"
+            path.write_text('{"yolo": true}')
+            path.chmod(0o644)
+            self.assertFalse(yolo_enabled(root))
+
+    def test_garbage_reads_as_off(self):
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "agent-settings.json").write_text("not json")
+            self.assertFalse(yolo_enabled(root))
+
+
+if __name__ == "__main__":
+    unittest.main()

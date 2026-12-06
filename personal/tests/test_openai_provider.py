@@ -1,0 +1,268 @@
+"""Tests for the OpenAI-compatible (Chat Completions) memory processing layer.
+
+Run with PYTHONPATH=personal python3 -B -m unittest discover -s personal/tests.
+"""
+
+from contextlib import closing, contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+from threading import Event, Thread
+import unittest
+from uuid import uuid4
+
+from conversations import SCHEMA
+from core_presets import CorePresets
+from memory_models import MemoryModels
+from memory_processing import MemoryProcessing
+from memories import InputError
+from openai_provider import OpenAICompatible
+
+MODEL = "deepseek/deepseek-v4.1-flash"
+
+
+class FakeProvider:
+    """A minimal OpenAI-compatible Chat Completions server."""
+
+    def __init__(self):
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length))
+                outer.requests.append((self.path, self.headers.get("Authorization"), body))
+                if self.path != "/v1/chat/completions":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                system = body["messages"][0]["content"]
+                if "Extract durable" in system:
+                    content = json.dumps({"claims": [{"role": "user", "text": "Likes tea"},
+                                                     {"role": "assistant", "text": "Acknowledged"}]})
+                else:
+                    content = json.dumps({"approved": [1]})
+                payload = json.dumps({"choices": [{"message": {"role": "assistant", "content": content}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format, *args):
+                pass
+
+        self.requests = []
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def base_url(self):
+        return f"http://127.0.0.1:{self.server.server_port}/v1"
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=3)
+
+
+class StoreTest(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.store = OpenAICompatible(self.root)
+
+    def test_create_list_update_delete_roundtrip(self):
+        created = self.store.configure({"name": "OpenRouter", "baseUrl": "https://openrouter.ai/api/v1",
+                                        "apiKey": "sk-or-abc123"})
+        self.assertEqual(created["name"], "OpenRouter")
+        self.assertEqual(created["baseUrl"], "https://openrouter.ai/api/v1")
+        self.assertTrue(created["hasKey"])
+        self.assertNotIn("apiKey", created)
+        self.assertEqual(len(created["id"]), 32)
+        self.assertEqual(self.store.status()["providers"], [created])
+        self.assertEqual(self.store.credentials(created["id"]), ("https://openrouter.ai/api/v1", "sk-or-abc123"))
+        self.assertEqual(self.store.label(created["id"]), "OpenRouter")
+
+        updated = self.store.configure({"id": created["id"], "name": "OpenRouter EU",
+                                        "baseUrl": "https://openrouter.ai/api/v1"})
+        self.assertEqual(updated["name"], "OpenRouter EU")
+        self.assertTrue(updated["hasKey"])  # key preserved when omitted
+        self.assertEqual(self.store.credentials(created["id"])[1], "sk-or-abc123")
+
+        self.store.remove(created["id"])
+        self.assertEqual(self.store.status()["providers"], [])
+        with self.assertRaises(InputError):
+            self.store.credentials(created["id"])
+
+    def test_multiple_providers_and_validation(self):
+        a = self.store.configure({"name": "OpenRouter", "baseUrl": "https://openrouter.ai/api/v1", "apiKey": "k1"})
+        b = self.store.configure({"name": "Local", "baseUrl": "http://127.0.0.1:1234/v1", "apiKey": "k2"})
+        self.assertEqual({p["id"] for p in self.store.status()["providers"]}, {a["id"], b["id"]})
+        for bad in ("http://remote.example.com/v1", "https://openrouter.ai/api", "https://openrouter.ai/v1/extra",
+                    "ftp://x/v1", ""):
+            with self.assertRaises(InputError):
+                self.store.configure({"name": "X", "baseUrl": bad, "apiKey": "k"})
+        with self.assertRaises(InputError):
+            self.store.configure({"name": "X", "baseUrl": "https://openrouter.ai/api/v1", "apiKey": " "})
+
+    def test_file_is_owner_private(self):
+        self.store.configure({"name": "OpenRouter", "baseUrl": "https://openrouter.ai/api/v1", "apiKey": "k"})
+        path = self.root / "openai-compatible.json"
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        os.chmod(path, 0o644)
+        with self.assertRaises(InputError):
+            OpenAICompatible(self.root)
+
+
+class CorePresetsCompatibleTest(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.presets = CorePresets(Path(directory.name), None, None)
+
+    def test_openai_compatible_card_requires_provider_and_model(self):
+        provider_id = uuid4().hex
+        card = self.presets.create({"name": "OpenRouter writer", "runtimeId": provider_id,
+                                    "provider": "openai-compatible", "model": MODEL})
+        self.assertEqual(card["provider"], "openai-compatible")
+        self.assertEqual(card["model"], MODEL)
+        self.assertEqual(card["runtimeId"], provider_id)
+        with self.assertRaises(InputError):
+            self.presets.create({"name": "No model", "runtimeId": provider_id,
+                                 "provider": "openai-compatible", "model": ""})
+        with self.assertRaises(InputError):
+            self.presets.create({"name": "Bad provider id", "runtimeId": "not an id!",
+                                 "provider": "openai-compatible", "model": MODEL})
+
+
+class MemoryModelsChatTest(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.store = OpenAICompatible(Path(directory.name))
+        self.provider = FakeProvider()
+        self.addCleanup(self.provider.close)
+        self.provider_id = self.store.configure(
+            {"name": "OpenRouter", "baseUrl": self.provider.base_url, "apiKey": "sk-or-test"})["id"]
+        self.models = MemoryModels(None, None, auth=object(), providers=self.store)
+        self.preset = {"id": uuid4().hex, "runtimeId": self.provider_id,
+                       "provider": "openai-compatible", "model": MODEL, "effort": None}
+
+    def test_writer_executes_chat_completions(self):
+        binding = self.models.binding(self.preset)
+        self.assertTrue(binding["requiresConsent"])
+        self.assertEqual(binding["model"], MODEL)
+        result = self.models.execute("writer", self.preset, {"exchange": {"id": "t1", "user": "hi", "assistant": "yo"}},
+                                     expected_binding=binding["key"])
+        self.assertEqual(result, {"claims": [{"role": "user", "text": "Likes tea"},
+                                             {"role": "assistant", "text": "Acknowledged"}]})
+        path, auth, body = self.provider.requests[-1]
+        self.assertEqual(path, "/v1/chat/completions")
+        self.assertEqual(auth, "Bearer sk-or-test")
+        self.assertEqual(body["model"], MODEL)
+        self.assertFalse(body["stream"])
+        self.assertEqual([m["role"] for m in body["messages"]], ["system", "user"])
+
+    def test_consent_required_and_unknown_provider(self):
+        with self.assertRaises(ValueError):
+            self.models.execute("writer", self.preset, {"exchange": {}})
+        unknown = {**self.preset, "runtimeId": uuid4().hex}
+        with self.assertRaises(InputError):
+            self.models.binding(unknown)
+
+
+class FixtureConversations:
+    def __init__(self, root):
+        self.path = root / "turns.sqlite3"
+        self.library = self
+        self.scope = uuid4().hex
+        self.wake = Event()
+        with self.db(self.scope) as db:
+            db.executescript(SCHEMA)
+
+    def personal_ai(self):
+        return {"id": self.scope}
+
+    def stored_scopes(self):
+        return ()
+
+    @contextmanager
+    def db(self, scope):
+        if scope != self.scope:
+            raise KeyError(scope)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.row_factory = sqlite3.Row
+            yield db
+
+
+class FixturePresets:
+    def __init__(self, preset):
+        self.preset = preset
+
+    def assignments(self):
+        return {"conversation": self.preset["id"]}
+
+    def get(self, key):
+        return self.preset
+
+
+class MemoryProcessingCompatibleTest(unittest.TestCase):
+    """End to end: a real OpenAI-compatible server writes and reviews a note."""
+
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        self.store = OpenAICompatible(root)
+        self.provider = FakeProvider()
+        self.addCleanup(self.provider.close)
+        provider_id = self.store.configure(
+            {"name": "OpenRouter", "baseUrl": self.provider.base_url, "apiKey": "sk-or-test"})["id"]
+        self.preset = {"id": uuid4().hex, "name": "OpenRouter", "runtimeId": provider_id,
+                       "provider": "openai-compatible", "model": MODEL, "effort": None}
+        self.conversations = FixtureConversations(root)
+        self.scope = self.conversations.scope
+        self.presets = FixturePresets(self.preset)
+        self.models = MemoryModels(None, None, auth=object(), providers=self.store)
+        self.processing = MemoryProcessing(self.conversations, self.presets, self.models)
+        self.addCleanup(lambda: self.processing.close())
+
+    def test_writer_and_reviewer_produce_one_note(self):
+        revision = self.processing.settings(self.scope)["revision"]
+        preview = self.processing.preview(self.scope, {
+            "enabled": True, "writerPresetId": None, "reviewEnabled": True, "reviewerPresetId": None,
+            "processingHost": None,
+        })
+        writer_role = preview["roles"]["writer"]
+        self.assertTrue(writer_role["requiresConsent"])
+        self.assertFalse(writer_role["approved"])
+        self.processing.configure(self.scope, {
+            "enabled": True, "writerPresetId": None, "reviewEnabled": True, "reviewerPresetId": None,
+            "processingHost": None, "revision": revision,
+            "approvals": {"writer": writer_role["binding"], "reviewer": preview["roles"]["reviewer"]["binding"]},
+        })
+        turn, chat = uuid4().hex, uuid4().hex
+        with self.conversations.db(self.scope) as db:
+            db.execute("INSERT INTO chats VALUES (?, 'Fixture', '2026-01-01')", (chat,))
+            db.execute("""INSERT INTO turns(id,chat,created,question,answer,core,state,capture)
+                VALUES (?,?,'2026-01-01','User source','Assistant source','core','complete',1)""", (turn, chat))
+            self.processing.enqueue(db, turn)
+        # Writer pass, then reviewer pass.
+        self.processing._job(self.scope)
+        self.processing._job(self.scope)
+        with self.conversations.db(self.scope) as db:
+            state = db.execute("SELECT state FROM processing_jobs WHERE turn=?", (turn,)).fetchone()[0]
+            rows = [tuple(row) for row in db.execute(
+                "SELECT role, body FROM outbox JOIN memory_derivations ON outbox.id=memory_derivations.outbox")]
+        self.assertEqual(state, "ready")
+        self.assertEqual(rows, [("derived-assistant", "Derived note from an assistant statement: Acknowledged")])
+
+
+if __name__ == "__main__":
+    unittest.main()

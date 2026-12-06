@@ -1,0 +1,101 @@
+/* Bridge the original core card and modal styles to semantic buttons and dialog. */
+#agent-list .agent-card-main {
+    width: 100%;
+    background: transparent;
+    border: 0;
+    text-align: left;
+    color: inherit;
+    border-radius: 0;
+}
+#agent-list .agent-card-main:disabled { cursor: not-allowed; }
+#agent-list .core-card-settings { margin-left: auto; font-size: 11px; }
+
+/* Vertical drag-to-reorder for core cards */
+#agent-list .agent-card { position: relative; }
+#agent-list .agent-card.dragging {
+    opacity: .9;
+    border-color: var(--accent-color);
+    box-shadow: 0 12px 28px rgba(0, 0, 0, .45);
+    transform: scale(1.02);
+    z-index: 5;
+}
+#agent-list .core-card-grip {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: 18px;
+    height: 18px;
+    margin-right: 4px;
+    padding: 0;
+    background: transparent;
+    border: 0;
+    border-radius: 4px;
+    color: var(--muted);
+    cursor: grab;
+    touch-action: none;
+}
+#agent-list .core-card-grip:hover { color: var(--text-bright); background: var(--bg-medium); }
+#agent-list .core-card-grip:focus-visible { outline: 2px solid var(--accent-color); outline-offset: 1px; }
+#agent-list .core-card-grip svg { width: 12px; height: 12px; fill: currentColor; }
+#agent-list .agent-card.dragging .core-card-grip { cursor: grabbing; }
+@media (prefers-reduced-motion: reduce) {
+    #agent-list .agent-card.dragging { transform: none; }
+}
+.core-settings-dialog {
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--text-bright);
+    max-width: calc(100vw - 24px);
+}
+.core-settings-dialog::backdrop { background: rgba(0,0,0,.60); }
+.core-settings-dialog .agent-settings-modal {
+    box-sizing: border-box;
+    min-width: min(420px, calc(100vw - 24px));
+    max-width: min(540px, calc(100vw - 24px));
+    width: 540px;
+    max-height: calc(100dvh - 24px);
+    overflow: auto;
+}
+.core-settings-dialog .modal-input,
+.core-settings-dialog .modal-select {
+    width: 100%;
+    min-width: 0;
+    margin: 0;
+}
+.core-settings-dialog .agent-settings-inline {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+.core-settings-dialog .modal-btn { white-space: nowrap; }
+.core-settings-dialog .modal-btn-primary { border-color: var(--accent-color); }
+.core-settings-dialog .modal-error-hint { color: var(--error, #f99); }
+.core-settings-dialog .modal-error-hint:empty,
+.core-settings-dialog .modal-hint:empty { display: none; }
+
+.ide-core-picker { display: flex; align-items: center; gap: .4rem; position: relative; }
+.ide-core-summary { display: grid; min-width: 0; gap: .12rem; line-height: 1.1; }
+.ide-core-name { color: var(--text-bright); font-size: .8rem; }
+.ide-core-model { color: var(--muted); font-size: .72rem; }
+.ide-core-model:empty { display: none; }
+.ide-core-options {
+    position: absolute;
+    inset-block-start: calc(100% + .35rem);
+    inset-inline-end: 0;
+    z-index: 15;
+    display: grid;
+    gap: .15rem;
+    width: max-content;
+    min-width: 10rem;
+    max-width: min(20rem, calc(100vw - 24px));
+    max-height: min(40vh, 16rem);
+    overflow: auto;
+    padding: .3rem;
+    background: var(--bg-medium);
+    border: 1px solid var(--border-color);
+    border-radius: .45rem;
+}
+.ide-core-options .ide-core-option { text-align: left; padding: .35rem .55rem; }
+.ide-core-options .ide-core-option[aria-selected="true"] { border-color: var(--accent-color); }

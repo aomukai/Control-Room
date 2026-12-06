@@ -1,0 +1,104 @@
+# Control Room
+
+Name your personal AI and grow its memory through conversation. That name becomes the name of the interface and the speaker in chat. Control Room is the project name. A core card selects the model or coding CLI it uses. Changing cards preserves the mind and its memory. The IDE uses a separately granted workspace.
+
+## Start your mind
+
+For a foreground session on Linux, run the launcher and open the private loopback link it prints. The browser is then paired with this installation.
+
+```sh
+./run.sh
+```
+
+Choose **Start a mind**, give it a name, and choose its conversation core. You can enable background memory writing during setup or later in Settings. The IDE can use the conversation core when it supports coding, or you can choose a separate coding card. If you’re upgrading an installation that already has saved memory stores, choose which one to keep using, or explicitly start with empty memory. Setup runs once. Other historical stores stay on disk and outside the running mind. The Laboratory is a separate project.
+
+To use the IDE, grant a workspace at launch. To use Trainbox Qwen4 through Oh My Pi, select the configured model on the same command line.
+
+```sh
+./run.sh --workspace "$PWD" --omp-model trainbox-qwen/qwen4-35b-a3b
+```
+
+If an Oh My Pi model uses a local HTTP endpoint reached through an SSH tunnel, you can map its exact base URL to an existing systemd user service in `~/.config/control-room/omp-tunnels.json` (or under `$XDG_CONFIG_HOME`). For example, `{"http://127.0.0.1:18081/v1":"trainbox-qwen-tunnel.service"}` lets a Trainbox Qwen4 turn in Workbench or the IDE start the tunnel on demand. The turn waits up to 60 seconds for the model list to respond. Opening a pane or selecting a card does not start the tunnel.
+
+To keep the website available from a bookmark, install the service under your Linux user account. Give it the same workspace and CLI settings you use with the foreground launcher.
+
+```sh
+./service.py install --workspace "$PWD" --omp-model trainbox-qwen/qwen4-35b-a3b
+./service.py open
+```
+
+The open command pairs your browser. To print a private pairing link instead, use `./service.py open --print`. After the redirect, bookmark the address in the location bar. The default is [your local website](http://127.0.0.1:8765/). The service starts with your user session and keeps the paired browser valid across server restarts. For a new browser profile or after clearing cookies, run `./service.py open` again. Chats, editor tabs and the workbench use the same website.
+
+Repeat `--workspace` for additional folders. The Monaco editor supports UTF-8 files, tabs, filename search and revision-checked saves. A workspace grant permits editing that folder. Keep personal memory data and research infrastructure outside granted workspaces.
+
+With the Control Room checkout granted as a workspace, choose **Create widget** on the Workbench. The coding CLI opens a new chat in the IDE and asks what the widget should do. For example, you can ask for a songwriting widget that opens Suno, or give it the address of a music tool you already run. The CLI registers the widget in the existing [Workbench widget system](personal/public/widgets.js) using its usual tools and approvals. Refresh the website and add it from the widget picker. Frontend-only changes take effect while the service keeps running.
+
+## Core cards and memory
+
+Choose **+ New core** in the Workbench sidebar to open the original card settings. Pick the runtime and provider, then select a model from the endpoint’s catalog. ChatGPT plan model and reasoning choices come from the connected account. Oh My Pi offers the models declared for each credential-free provider enabled with `--omp-model`. Repeat that flag to enable another provider. **Refresh** rereads the catalog. Saved model choices run through Oh My Pi. Other CLIs can use their own model configuration. Conversation and coding can each have a different default card.
+
+Oh My Pi Workbench chat starts with exactly “You are Ninereeds.” when Ninereeds is the name you chose. The model can search its memories and inspect an experience when a question gives it reason to look. The IDE uses the same mind and keeps Oh My Pi’s coding instructions and workspace tools. The transcript records the IDs the core looked up. Returning to a compatible native session restores that runtime’s working context. A different core can recover an earlier decision from the same memory store.
+
+When selecting a cloud core, Control Room asks whether memory lookup results may leave your computer for that destination. **OK** permits the selection. **Cancel** keeps the previous one. **Remember my choice** applies to that card and destination. Other cards ask separately, including two cards that use OpenAI. You can clear a remembered choice in the card settings. The dialog governs memory lookups. Messages you type, earlier replies in the conversation and files you explicitly attach also reach the selected core.
+
+Completed exchanges are recorded locally. A background worker seals attributed memories and can retry a failed capture. Use **Recall** to search and inspect a receipt to see its origin. New records include the core settings, interaction time, and available session, workspace and retrieval references. Imported and older records retain the details available from their sources.
+
+### Memory writing and review
+
+In **Settings**, enable writing notes from new conversations. **Memory writer** can follow the conversation core or use its own card. Enable review to check each proposed note against its source exchange before it becomes available in Recall. The reviewer can reuse the writer’s card or have its own model and reasoning settings. Each saved note identifies the original speaker, exchange and processing cards. Past conversations stay as they were. An unavailable writer or reviewer leaves the original transcript available. Settings shows pending work and offers a retry.
+
+The processing roles support configured Oh My Pi models, ChatGPT plan models, and the host’s configured Codex Responses endpoint or OpenAI API account. Provider-supported reasoning options come from the core card or the configured runtime. Each external role asks separately before sending exchanges. Allowing a chat to look up memories is a separate decision.
+
+Choose **This computer** for local processing. To process on another Linux machine, install the same package there and make `control-room-memory-worker` available on the SSH account’s noninteractive PATH. The remote host needs the model runtime and credentials for the cards it will run. Configure the host’s own `~/.config/control-room/memory-worker.json` (or under `$XDG_CONFIG_HOME`). For example:
+
+```json
+{
+  "dataRoot": "/home/me/.local/share/control-room/personal",
+  "ompModels": ["local/my-model"]
+}
+```
+
+Create the data directory with mode `700` and give the configuration file mode `600`. For Oh My Pi, use the matching provider and model identifiers from that machine’s `~/.omp/agent/models.yml`. A ChatGPT plan card uses the account connected on the processing host. Configure a trusted OpenSSH alias and host key on the machine serving the website, select SSH in Memory settings, and enter the alias. The host sends the source exchange to the writer and the exchange plus proposed notes to the reviewer. It keeps the transcript and memory store on the machine serving the website.
+
+## ChatGPT and coding CLIs
+
+**Workbench → Agent chat** uses the Oh My Pi SDK when you select a configured Oh My Pi core. The SDK handles the model connection, streaming, session recovery and compaction. With memory access enabled, the model has two tools, `recall` and `inspect_memory`. Beside Monaco, Oh My Pi runs its coding CLI in the granted workspace. Each surface honors its selected core card. [Oh My Pi SDK](https://github.com/can1357/oh-my-pi/blob/v19.1.1/docs/sdk.md)
+
+When you reopen an older Oh My Pi Workbench conversation, the host restores its completed messages into a new SDK session if it can verify the original model, mind and memory access. Other older conversations remain available as readable transcripts. Oh My Pi also supplies its own date and sandbox working-directory reminder to the model. [SDK reminder](https://github.com/can1357/oh-my-pi/blob/v19.1.1/packages/coding-agent/src/prompts/system/date-cwd-reminder.md)
+
+**Workbench → ChatGPT & history** opens projectless plan chat. Sign in with ChatGPT and grant plan usage to use eligible models. Direct plan chat uses server-side compaction. Other configured runtimes handle their own context and execution. The full readable transcript stays with the mind across core switches and host restarts. [Plan access](https://developers.openai.com/siwc/token-sharing-open-source) · [OpenAI compaction](https://developers.openai.com/api/docs/guides/compaction)
+
+Codex runs its standalone app-server over stdio. The integration supports native ChatGPT-plan access, an explicit `CONTROL_ROOM_CODEX_API_KEY`, or a loopback Responses provider configured via `CONTROL_ROOM_CODEX_MODEL_URL` and `CONTROL_ROOM_CODEX_MODEL`. Optional `CONTROL_ROOM_CODEX_BIN` and `CONTROL_ROOM_CODEX_REASONING_EFFORT` configure the installed command and default effort.
+
+Under **CLI runtimes**, rescan for supported installations or register a custom ACP v1 executable with one argument per line. Oh My Pi and OpenCode speak ACP. To supply isolated settings files, use `--agent-runtimes /path/to/agents.json`. For example:
+
+```json
+[{"id":"opencode","name":"OpenCode","command":"opencode","args":["acp"]}]
+```
+
+Each CLI runs with an isolated home and a profile for that conversation. Optional `settings` map specific config files into paths under `/profile/`. A resumable ACP conversation requires the runtime’s session-load capability. Native agents receive turn-limited read-only memory tools; their availability also depends on the selected runtime’s MCP support. [OpenCode ACP](https://opencode.ai/docs/acp/) · [ACP session setup](https://agentclientprotocol.com/protocol/v1/session-setup)
+
+To import a ChatGPT.com conversation, use **Import a ChatGPT conversation** in Workbench, choose an extracted export file and select the conversation. The app reads the active branch locally and accepts up to 2 MiB per imported conversation. A later export can append new messages. [ChatGPT exports](https://help.openai.com/en/articles/7260999-exporting-your-chatgpt-history-and-data)
+
+## Installation and recovery
+
+For the Linux source bundle, unpack the archive and run `./setup.sh`, then `./run.sh`. Setup needs Python 3.10+ with venv, Node.js and npm, and network access to install the Python and JavaScript dependencies. The bundle includes the website, web server, remote worker and Mycelium CPU reader/writer. Install your chosen model runtime separately. Native agents on Linux require Bubblewrap. Use the service command above to keep the site running after login.
+
+To build a bundle from a development checkout, run:
+
+```sh
+python3 tools/package.py --mycelium-source /path/to/Mycelium control-room.tar.gz
+```
+
+Use Python 3.10+ on Linux, NumPy, Linux Bubblewrap for native agents, local Monaco assets, and a compatible Mycelium CPU Store checkout as the storage dependency. The launcher discovers a sibling `Mycelium/` or `~/Ninereeds/Mycelium` and prefers its virtual environment. Use `--mycelium-source` or `CONTROL_ROOM_MYCELIUM_SOURCE` for a different checkout. `CONTROL_ROOM_PYTHON` selects an interpreter. Windows uses the WSL launcher.
+
+From a fresh checkout, install the editor assets and the pinned Oh My Pi Workbench SDK. The SDK runs under Bun 1.4.4 or later. The standalone Linux `omp` executable also supplies Bun.
+
+```sh
+npm ci --ignore-scripts
+npm ci --prefix personal/omp-sdk --ignore-scripts
+```
+
+By default the private data root is `${XDG_DATA_HOME:-~/.local/share}/control-room/personal`. A full backup includes memory, transcripts, receipts, core cards, native profiles and account credentials. Stop Control Room before copying it. Restore into a separate owner-private directory and open it via `--data-root`. Ordinary workspace files and the separate Lab have their own backups.
+
+The [architecture decision](docs/architecture/CONTINUITY.md) describes the current boundary between the working product and the research questions. The [original audit](docs/study/ASSESSMENT.md) documents the earlier design. The Workbench, widget dashboard, core cards, chat panels and IDE adapt the original Control Room interface to the personal backend. The live application is in `personal/` and loads the original stylesheet and icon assets from `legacy/writing-ide/src/main/resources/public/`.

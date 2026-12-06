@@ -1,0 +1,267 @@
+"""Operator-set OpenAI-compatible (Chat Completions) providers.
+
+Each provider is a named base URL plus bearer key. The endpoints and their keys are
+operator secrets and live here, outside the core presets (which stay endpoint- and
+secret-free). A preset only names the provider (as its runtime ID) and the model; the
+base URL and key are resolved from this store at processing time. Multiple providers can
+be configured, so one OpenRouter endpoint, one local LM Studio server, and so on can all
+be available at once.
+
+A provider may also declare ``models`` (OpenAI Chat Completions model IDs). Each declared
+model then becomes a selectable Oh My Pi **agent runtime** (see ``omp_catalog.py``): the
+runtime is launched against the provider's base URL, and the stored key is injected into
+the sandboxed process environment under ``OMP_PROVIDER_KEY`` (never written to a profile
+file). A provider without ``models`` is used only for memory processing.
+"""
+
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+from tempfile import mkstemp
+from threading import RLock
+from urllib.parse import urlsplit
+
+from memories import InputError
+
+MAX_FILE = 256_000
+MAX_KEY = 4096
+MAX_NAME = 120
+MAX_PROVIDERS = 32
+MAX_MODELS = 64
+ID = re.compile(r"[a-f0-9]{32}")
+MODEL = re.compile(r"[A-Za-z0-9._:/-]{1,128}")
+LOOPBACK = ("localhost", "127.0.0.1", "::1")
+
+
+class OpenAICompatible:
+    """A registry of operator-configured OpenAI-compatible Chat Completions endpoints."""
+
+    def __init__(self, data_root):
+        self.path = Path(data_root) / "openai-compatible.json"
+        self._lock = RLock()
+        self._data = self._load()
+
+    def _load(self):
+        try:
+            with os.fdopen(os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+                info = os.fstat(file.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or info.st_mode & 0o077 or info.st_uid != os.geteuid()):
+                    raise ValueError("The provider file is not private.")
+                raw = file.read(MAX_FILE + 1)
+                if len(raw) > MAX_FILE:
+                    raise ValueError("The provider file is too large.")
+                result = json.loads(raw)
+                if not self._valid_document(result):
+                    raise ValueError("Unsupported provider file.")
+                return result
+        except FileNotFoundError:
+            return {"version": 2, "providers": {}}
+        except (OSError, ValueError, RecursionError):
+            raise InputError("Could not read the OpenAI-compatible provider file.") from None
+
+    @staticmethod
+    def _valid_document(document):
+        if not isinstance(document, dict) or document.get("version") != 2:
+            return False
+        providers = document.get("providers")
+        if not isinstance(providers, dict) or len(providers) > MAX_PROVIDERS:
+            return False
+        for provider_id, entry in providers.items():
+            if not isinstance(provider_id, str) or ID.fullmatch(provider_id) is None:
+                return False
+            if not isinstance(entry, dict) or set(entry) - {"name", "base_url", "api_key", "models"}:
+                return False
+            if not all(isinstance(entry.get(field), str) for field in ("name", "base_url", "api_key")):
+                return False
+            models = entry.get("models", [])
+            if (not isinstance(models, list) or len(models) > MAX_MODELS
+                    or not all(isinstance(model, str) and MODEL.fullmatch(model) for model in models)):
+                return False
+        return True
+
+    def _save(self, data):
+        file_path = None
+        with self._lock:
+            try:
+                fd, file_path = mkstemp(prefix=".openai-compatible-", dir=self.path.parent)
+                with os.fdopen(fd, "w", encoding="utf-8") as file:
+                    json.dump(data, file, ensure_ascii=True, separators=(",", ":"))
+                    file.flush()
+                    os.fsync(file.fileno())
+                os.chmod(file_path, 0o600)
+                os.replace(file_path, self.path)
+            except (OSError, ValueError):
+                raise InputError("Could not save the OpenAI-compatible provider file.") from None
+            finally:
+                if file_path is not None:
+                    Path(file_path).unlink(missing_ok=True)
+            self._data = data
+
+    @staticmethod
+    def check_url(base_url):
+        invalid = "Enter an https URL ending in /v1 (a loopback http URL is also allowed)."
+        if not isinstance(base_url, str) or not base_url or len(base_url) > 2048:
+            raise InputError(invalid)
+        if any(char.isspace() or ord(char) < 32 for char in base_url):
+            raise InputError(invalid)
+        try:
+            url = urlsplit(base_url)
+            port = url.port
+        except ValueError:
+            raise InputError(invalid) from None
+        host = url.hostname
+        if (url.scheme not in ("http", "https") or not host or url.username is not None
+                or url.password is not None or url.query or url.fragment
+                or not url.path.rstrip("/").endswith("/v1") or port == 0):
+            raise InputError(invalid)
+        if url.scheme == "http" and host not in LOOPBACK:
+            raise InputError("Use https for a remote endpoint, or a loopback http URL.")
+        return base_url.rstrip("/")
+
+    @staticmethod
+    def check_key(api_key):
+        if not isinstance(api_key, str) or not api_key.strip():
+            raise InputError("Enter the provider API key.")
+        key = api_key.strip()
+        if len(key) > MAX_KEY or not key.isascii() or any(ord(char) < 33 for char in key):
+            raise InputError("The API key contains unsupported characters.")
+        return key
+
+    @staticmethod
+    def check_name(name):
+        if not isinstance(name, str):
+            raise InputError("Enter a provider name.")
+        name = name.strip()
+        if not name or len(name.encode()) > MAX_NAME:
+            raise InputError("Enter a provider name of at most 120 bytes.")
+        if any(ord(char) < 32 or ord(char) == 127 for char in name):
+            raise InputError("The provider name cannot contain control characters.")
+        return name
+
+    @staticmethod
+    def check_models(models):
+        if models is None:
+            return []
+        if not isinstance(models, list) or len(models) > MAX_MODELS:
+            raise InputError("Enter up to 64 model IDs for this provider.")
+        result = []
+        for model in models:
+            if not isinstance(model, str):
+                raise InputError("Model IDs must be text.")
+            model = model.strip()
+            if MODEL.fullmatch(model) is None:
+                raise InputError("Enter a valid model ID, for example deepseek/deepseek-v4.1-flash.")
+            if model not in result:
+                result.append(model)
+        return result
+
+    @staticmethod
+    def _key(provider_id):
+        if not isinstance(provider_id, str) or ID.fullmatch(provider_id) is None:
+            raise InputError("Choose a saved OpenAI-compatible provider.")
+        return provider_id
+
+    def _entry(self, provider_id):
+        with self._lock:
+            entry = self._data["providers"].get(provider_id)
+        if entry is None:
+            raise InputError("Choose a saved OpenAI-compatible provider.")
+        return dict(entry)
+
+    @staticmethod
+    def _public(provider_id, entry):
+        return {"id": provider_id, "name": entry["name"], "baseUrl": entry["base_url"],
+                "hasKey": bool(entry["api_key"]), "models": list(entry.get("models", []))}
+
+    def list(self):
+        with self._lock:
+            providers = self._data["providers"]
+            return [self._public(provider_id, entry)
+                    for provider_id, entry in sorted(providers.items(), key=lambda item: (item[1]["name"].casefold(), item[0]))]
+
+    def status(self):
+        return {"providers": self.list()}
+
+    def get(self, provider_id):
+        provider_id = self._key(provider_id)
+        entry = self._entry(provider_id)
+        return self._public(provider_id, entry)
+
+    def label(self, provider_id):
+        return self._entry(self._key(provider_id))["name"]
+
+    def configure(self, body):
+        if not isinstance(body, dict) or body.keys() - {"id", "name", "baseUrl", "apiKey", "models"}:
+            raise InputError("Provide a provider name and base URL.")
+        if "name" not in body or "baseUrl" not in body:
+            raise InputError("Provide a provider name and base URL.")
+        name = self.check_name(body["name"])
+        base_url = self.check_url(body["baseUrl"])
+        existing = None
+        provider_id = body.get("id")
+        if provider_id is not None:
+            provider_id = self._key(provider_id)
+            existing = self._entry(provider_id)
+        if body.get("apiKey") is None:
+            api_key = existing["api_key"] if existing is not None else ""
+        else:
+            api_key = self.check_key(body["apiKey"])
+        if body.get("models") is None:
+            models = list(existing["models"]) if existing is not None else []
+        else:
+            models = self.check_models(body["models"])
+        entry = {"name": name, "base_url": base_url, "api_key": api_key, "models": models}
+        with self._lock:
+            providers = dict(self._data["providers"])
+            if existing is None:
+                provider_id = secrets.token_hex(16)
+                while provider_id in providers:
+                    provider_id = secrets.token_hex(16)
+                if len(providers) >= MAX_PROVIDERS:
+                    raise InputError("Control Room already has the maximum number of OpenAI-compatible providers.")
+            providers[provider_id] = entry
+            self._save({"version": 2, "providers": providers})
+        return self._public(provider_id, entry)
+
+    def remove(self, provider_id):
+        provider_id = self._key(provider_id)
+        with self._lock:
+            providers = dict(self._data["providers"])
+            entry = providers.pop(provider_id, None)
+            if entry is None:
+                raise InputError("Choose a saved OpenAI-compatible provider.")
+            self._save({"version": 2, "providers": providers})
+        return self._public(provider_id, entry)
+
+    def credentials(self, provider_id):
+        entry = self._entry(self._key(provider_id))
+        if not entry["api_key"]:
+            raise InputError("Set the API key for this OpenAI-compatible provider in Settings first.")
+        return entry["base_url"], entry["api_key"]
+
+    def agent_providers(self):
+        """Providers that declare model IDs, so they can back an Oh My Pi agent runtime.
+
+        The base URL and model IDs are safe to expose; the key is read separately
+        via credentials() and injected by the caller, never copied into a profile file.
+        """
+        with self._lock:
+            providers = self._data["providers"]
+            rows = []
+            for provider_id, entry in sorted(providers.items(),
+                                              key=lambda item: (item[1]["name"].casefold(), item[0])):
+                models = [model for model in entry.get("models", []) if MODEL.fullmatch(model)]
+                if models:
+                    rows.append({"id": provider_id, "name": entry["name"],
+                                 "baseUrl": entry["base_url"], "models": models})
+            return rows
+
+    def key_for(self, provider_id):
+        """The stored bearer key for a provider, or an empty string when unset."""
+        with self._lock:
+            entry = self._data["providers"].get(provider_id)
+        return entry["api_key"] if entry is not None else ""

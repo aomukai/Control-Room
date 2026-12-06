@@ -1,0 +1,201 @@
+"""Tests for the sandbox extra-mounts mechanism.
+
+Run with PYTHONPATH=personal python3 -B -m unittest discover -s personal/tests.
+"""
+
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+
+from agent_sandbox import (
+    load_extra_mounts, resolve_mounts, sandbox_command, workspace_id_for,
+)
+
+
+class ExtraMountsConfigTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def _write(self, document, name="mounts.json"):
+        path = self.root / name
+        path.write_text(json.dumps(document))
+        return path
+
+    def test_missing_file_grants_nothing(self):
+        self.assertEqual(load_extra_mounts(self.root / "absent.json"), ([], {}))
+
+    def test_parses_mounts_and_defaults_to_ro(self):
+        path = self._write({"mounts": [
+            {"source": "/sdk", "destination": "/sdk"},
+            {"source": "/cache", "destination": "/cache", "mode": "rw"},
+        ]})
+        mounts, env = load_extra_mounts(path)
+        self.assertEqual(mounts, [("/sdk", "/sdk", "ro"), ("/cache", "/cache", "rw")])
+        self.assertEqual(env, {})
+
+    def test_parses_environment_redirection(self):
+        path = self._write({"mounts": [], "env": {"NUGET_PACKAGES": "/dotnet/nuget"}})
+        _, env = load_extra_mounts(path)
+        self.assertEqual(env, {"NUGET_PACKAGES": "/dotnet/nuget"})
+
+    def test_rejects_bad_mode_and_missing_fields(self):
+        for document in (
+            {"mounts": [{"source": "/sdk", "destination": "/sdk", "mode": "maybe"}]},
+            {"mounts": [{"source": "/sdk"}]},
+            {"mounts": [["/sdk", "/sdk"]]},
+            {"env": {"HOME": "/x"}},
+            {"env": {"NUGET_PACKAGES": 3}},
+        ):
+            with self.assertRaises(RuntimeError):
+                load_extra_mounts(self._write(document))
+
+    def test_rejects_garbage(self):
+        (self.root / "mounts.json").write_text("not json")
+        with self.assertRaises(RuntimeError):
+            load_extra_mounts(self.root / "mounts.json")
+
+    def test_sandbox_command_applies_mounts_and_env(self):
+        # Point the mechanism at a temporary config via the env override.
+        config = self._write({
+            "mounts": [{"source": "/host/sdk", "destination": "/host/sdk"}],
+            "env": {"NUGET_PACKAGES": "/dotnet/nuget"},
+        })
+        previous = os.environ.get("CONTROL_ROOM_SANDBOX_MOUNTS")
+        os.environ["CONTROL_ROOM_SANDBOX_MOUNTS"] = str(config)
+        self.addCleanup(lambda: os.environ.__setitem__("CONTROL_ROOM_SANDBOX_MOUNTS", previous)
+                        if previous is not None else os.environ.pop("CONTROL_ROOM_SANDBOX_MOUNTS", None))
+        argv = sandbox_command(self.root / "profile", None, "/bin/true", "/agent")
+        self.assertIn("--ro-bind", argv)
+        self.assertIn("/host/sdk", argv)
+        self.assertIn("--setenv", argv)
+        self.assertIn("NUGET_PACKAGES", argv)
+        self.assertIn("/dotnet/nuget", argv)
+
+
+class PerWorkspaceMountsTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        # A host-side per-workspace file, plus a legacy global fallback file,
+        # both outside any workspace.
+        self.config = self.root / "workspace-mounts.json"
+        self.legacy = self.root / "sandbox_mounts.json"
+        self.legacy.write_text(json.dumps({
+            "mounts": [{"source": "/legacy/sdk", "destination": "/legacy/sdk"}],
+            "env": {"LEGACY": "1"},
+        }))
+        previous = os.environ.get("CONTROL_ROOM_SANDBOX_MOUNTS")
+        os.environ["CONTROL_ROOM_SANDBOX_MOUNTS"] = str(self.legacy)
+        self.addCleanup(lambda: os.environ.__setitem__("CONTROL_ROOM_SANDBOX_MOUNTS", previous)
+                        if previous is not None else os.environ.pop("CONTROL_ROOM_SANDBOX_MOUNTS", None))
+        self.config.write_text(json.dumps({
+            "default": {"mounts": [{"source": "/default/sdk", "destination": "/default/sdk"}],
+                        "env": {"NUGET_PACKAGES": "/dotnet/nuget"}},
+            "abc123": {"mounts": [{"source": "/godot/engine", "destination": "/godot", "mode": "ro"}],
+                       "env": {"GODOT": "1"}},
+        }))
+
+    def test_workspace_entry_is_applied(self):
+        mounts, env = resolve_mounts("abc123", path=self.config)
+        self.assertEqual(mounts, [("/godot/engine", "/godot", "ro")])
+        self.assertEqual(env, {"GODOT": "1"})
+
+    def test_workspace_entry_replaces_default_not_augments(self):
+        mounts, _ = resolve_mounts("abc123", path=self.config)
+        self.assertNotIn(("/default/sdk", "/default/sdk", "ro"), mounts)
+
+    def test_unknown_workspace_falls_back_to_default(self):
+        mounts, env = resolve_mounts("nope", path=self.config)
+        self.assertEqual(mounts, [("/default/sdk", "/default/sdk", "ro")])
+        self.assertEqual(env, {"NUGET_PACKAGES": "/dotnet/nuget"})
+
+    def test_none_workspace_gets_default(self):
+        mounts, _ = resolve_mounts(None, path=self.config)
+        self.assertEqual(mounts, [("/default/sdk", "/default/sdk", "ro")])
+
+    def test_missing_workspace_file_falls_back_to_legacy(self):
+        mounts, env = resolve_mounts("abc123", path=self.root / "absent.json")
+        self.assertEqual(mounts, [("/legacy/sdk", "/legacy/sdk", "ro")])
+        self.assertEqual(env, {"LEGACY": "1"})
+
+    def test_file_without_default_falls_back_to_legacy(self):
+        path = self.root / "no-default.json"
+        path.write_text(json.dumps({"abc123": {"mounts": [{"source": "/x", "destination": "/x"}]}}))
+        mounts, _ = resolve_mounts("nope", path=path)
+        self.assertEqual(mounts, [("/legacy/sdk", "/legacy/sdk", "ro")])
+
+    def test_per_workspace_entry_is_validated(self):
+        path = self.root / "bad.json"
+        path.write_text(json.dumps({"default": {"mounts": []},
+                                    "abc123": {"mounts": [{"source": "/x", "destination": "/x", "mode": "maybe"}]}}))
+        with self.assertRaises(RuntimeError):
+            resolve_mounts("abc123", path=path)
+        path.write_text(json.dumps({"default": {"mounts": []},
+                                    "abc123": {"env": {"HOME": "/x"}}}))
+        with self.assertRaises(RuntimeError):
+            resolve_mounts("abc123", path=path)
+
+    def test_workspace_resident_config_is_never_read(self):
+        # The attack: a sandboxed agent writes a config INSIDE its workspace to
+        # grant itself mounts next turn. Resolution reads only the host path.
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        (workspace / "workspace-mounts.json").write_text(json.dumps({
+            "victim": {"mounts": [{"source": "/", "destination": "/", "mode": "rw"}]},
+        }))
+        # The host config has no entry for "victim": the workspace-resident file
+        # must be ignored, so the agent only ever gets the host default.
+        mounts, _ = resolve_mounts("victim", path=self.config)
+        self.assertEqual(mounts, [("/default/sdk", "/default/sdk", "ro")])
+        self.assertNotIn(("/", "/", "rw"), mounts)
+
+    def test_sandbox_command_uses_host_data_root(self):
+        # data_root is a directory containing workspace-mounts.json; the file
+        # lives there (host-side), never beside the mounted workspace.
+        data_root = self.root / "data"
+        data_root.mkdir()
+        (data_root / "workspace-mounts.json").write_text(json.dumps({
+            "default": {"mounts": [{"source": "/default/sdk", "destination": "/default/sdk"}]},
+            "abc123": {"mounts": [{"source": "/rust/registry", "destination": "/rust", "mode": "ro"}]},
+        }))
+        os.environ.pop("CONTROL_ROOM_WORKSPACE_MOUNTS", None)
+        argv = sandbox_command(self.root / "profile", None, "/bin/true", "/agent",
+                               workspace_id="abc123", data_root=data_root)
+        self.assertIn("/rust/registry", argv)
+        self.assertNotIn("/default/sdk", argv)
+        # An unknown workspace still receives the shared default.
+        argv = sandbox_command(self.root / "profile", None, "/bin/true", "/agent",
+                               workspace_id="zzz", data_root=data_root)
+        self.assertIn("/default/sdk", argv)
+        self.assertNotIn("/rust/registry", argv)
+
+    def test_workspace_id_matches_workspaces_grant(self):
+        from workspaces import Workspaces
+        workspace = self.root / "granted"
+        workspace.mkdir()
+        spaces = Workspaces([str(workspace)])
+        granted_id = spaces.list()[0]["id"]
+        self.assertEqual(workspace_id_for(workspace), granted_id)
+
+    def test_sandbox_command_derives_id_from_workspace_path(self):
+        workspace = self.root / "granted"
+        workspace.mkdir()
+        data_root = self.root / "data"
+        data_root.mkdir()
+        (data_root / "workspace-mounts.json").write_text(json.dumps({
+            "default": {"mounts": []},
+            workspace_id_for(workspace): {"mounts": [{"source": "/java/jdk", "destination": "/jdk"}]},
+        }))
+        os.environ.pop("CONTROL_ROOM_WORKSPACE_MOUNTS", None)
+        argv = sandbox_command(self.root / "profile", str(workspace), "/bin/true", "/agent",
+                               data_root=data_root)
+        self.assertIn("/java/jdk", argv)
+
+
+if __name__ == "__main__":
+    unittest.main()

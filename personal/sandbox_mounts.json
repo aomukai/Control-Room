@@ -1,0 +1,20 @@
+{
+  "comment": "Read-only host directories shared with EVERY sandboxed agent runtime so all cores can build and test Sanctuary (or any repo using the same toolchain) identically. Paths are deployment-specific; the mechanism in agent_sandbox.py is generic. Set CONTROL_ROOM_SANDBOX_MOUNTS to point at a different file. Each entry names one specific directory (never $HOME). mode is ro (least privilege) or rw.",
+  "mounts": [
+    {
+      "source": "/home/aomukai/Sanctuary-build-cache/dotnet-sdk-10.0.201-main",
+      "destination": "/home/aomukai/Sanctuary-build-cache/dotnet-sdk-10.0.201-main",
+      "mode": "ro"
+    },
+    {
+      "source": "/home/aomukai/.nuget/packages",
+      "destination": "/dotnet/nuget-packages",
+      "mode": "ro"
+    }
+  ],
+  "env": {
+    "NUGET_PACKAGES": "/dotnet/nuget-packages",
+    "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
+    "DOTNET_NOLOGO": "1"
+  }
+}

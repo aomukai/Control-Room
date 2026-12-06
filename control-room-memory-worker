@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+app_dir="$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")"
+python_bin="${CONTROL_ROOM_PYTHON:-$app_dir/.venv/bin/python}"
+if [[ ! -x "$python_bin" ]]; then
+    python_bin="$(command -v "${CONTROL_ROOM_PYTHON:-python3}")"
+fi
+exec "$python_bin" -B "$app_dir/personal/memory_models.py" "$@"

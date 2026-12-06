@@ -1,0 +1,691 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>Start a mind</title>
+    <link rel="stylesheet" href="/original/styles.css">
+    <link rel="stylesheet" href="/styles.css">
+    <link rel="stylesheet" href="/vendor/katex/katex.min.css">
+    <link rel="stylesheet" href="/vendor/highlight/atom-one-dark.min.css">
+    <link rel="stylesheet" href="/markdown.css">
+    <link rel="stylesheet" href="/widgets.css">
+    <link rel="stylesheet" href="/core-cards.css">
+    <script src="/vendor/katex/katex.min.js" defer></script>
+    <script src="/vendor/highlight/highlight.min.js" defer></script>
+    <script src="/markdown.js" defer></script>
+    <script src="/widgets.js" defer></script>
+    <script src="/app.js" defer></script>
+    <script src="/attachments.js" defer></script>
+    <script src="/memory-access.js" defer></script>
+    <script src="/workspace.js" defer></script>
+    <script src="/native.js" defer></script>
+    <script src="/conversations.js" defer></script>
+    <script src="/chatgpt-import.js" defer></script>
+    <script src="/chatgpt-auth.js" defer></script>
+    <script src="/presets.js" defer></script>
+    <script src="/memory-settings.js" defer></script>
+    <script src="/openai-providers.js" defer></script>
+    <script src="/appearance.js" defer></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#workspace">Skip to workspace</a>
+    <div id="app">
+      <aside id="left-sidebar" aria-label="Navigation">
+        <nav id="mind-views" class="sidebar-buttons" aria-label="Views">
+          <button type="button" class="sidebar-btn" id="btn-toggle-mode" data-mode="chat-workbench" aria-controls="chat-workbench" aria-pressed="false" aria-keyshortcuts="Alt+1" title="Switch IDE / chat" aria-label="Switch IDE / chat">
+            <span class="btn-icon">
+              <img src="/original/assets/icons/heroicons_outline/arrows-right-left.svg" alt="">
+            </span>
+            <span class="btn-text">Workbench</span>
+          </button>
+          <button type="button" class="sidebar-btn" id="btn-explorer-compendium" data-mode="workbench" aria-controls="workbench" aria-pressed="false" aria-keyshortcuts="Alt+3" title="Memory" aria-label="Memory">
+            <span class="btn-icon">
+              <img src="/original/assets/icons/heroicons_outline/rectangle-stack.svg" alt="">
+            </span>
+            <span class="btn-text">Memory</span>
+          </button>
+          <button type="button" class="sidebar-btn" id="btn-sidebar-search" title="Search files" aria-label="Search files">
+            <span class="btn-icon">
+              <img src="/original/assets/icons/heroicons_outline/magnifying-glass.svg" alt="">
+            </span>
+            <span class="btn-text">Search files</span>
+          </button>
+        </nav>
+        <div class="sidebar-footer">
+          <button type="button" class="sidebar-btn" id="btn-open-settings" data-mode="settings-view" aria-controls="settings-view" aria-pressed="false" title="Settings" aria-label="Settings">
+            <span class="btn-icon">
+              <img src="/original/assets/icons/heroicons_outline/cog-6-tooth.svg" alt="">
+            </span>
+            <span class="btn-text">Settings</span>
+          </button>
+        </div>
+      </aside>
+      <aside id="explorer-panel" class="explorer-panel" aria-label="Explorer" hidden>
+        <div id="file-tree-area">
+          <div class="sidebar-divider"></div>
+          <div class="file-tree-header">
+            <span id="file-tree-title">Files</span>
+            <div class="tree-actions">
+              <button class="tree-action-btn" type="button" id="btn-new-file" title="New file" aria-label="New file">
+                <span class="btn-icon">
+                  <img src="/original/assets/icons/heroicons_outline/document-plus.svg" alt="">
+                </span>
+              </button>
+              <button class="tree-action-btn" type="button" id="file-up" title="Up a folder" aria-label="Up a folder">
+                <span class="btn-icon">
+                  <img src="/original/assets/icons/heroicons_outline/arrow-up-circle.svg" alt="">
+                </span>
+              </button>
+              <button class="tree-action-btn" type="button" id="file-refresh" title="Refresh files" aria-label="Refresh files">
+                <span class="btn-icon">
+                  <img src="/original/assets/icons/heroicons_outline/arrow-path.svg" alt="">
+                </span>
+              </button>
+            </div>
+          </div>
+          <div class="workspace-picker" id="workspace-picker">
+            <label for="workspace-select">Workspace</label>
+            <div class="workspace-picker-row">
+              <select id="workspace-select">
+                <option value="">No workspace</option>
+              </select>
+              <button type="button" class="tree-action-btn" id="workspace-add" title="Add workspace" aria-label="Add workspace">
+                <span class="btn-icon">
+                  <img src="/original/assets/icons/heroicons_outline/folder-plus.svg" alt="">
+                </span>
+              </button>
+            </div>
+            <p class="error" id="workspace-library-error" role="alert"></p>
+          </div>
+          <dialog id="workspace-add-dialog" aria-labelledby="workspace-add-title">
+            <div class="workspace-add-head">
+              <h2 id="workspace-add-title">Add workspace</h2>
+              <p class="status" id="workspace-add-path"></p>
+            </div>
+            <ul id="workspace-folder-list" class="file-list"></ul>
+            <p class="error" id="workspace-add-error" role="alert"></p>
+            <div class="workspace-add-actions">
+              <button type="button" id="workspace-add-up">Up</button>
+              <button type="button" id="workspace-add-home">Home</button>
+              <button type="button" id="workspace-add-choose" class="primary">Add this folder</button>
+              <button type="button" id="workspace-add-cancel">Cancel</button>
+            </div>
+          </dialog>
+          <p id="files-scope" class="status">Choose a workspace to open its files.</p>
+          <p class="status" id="file-directory"></p>
+          <p class="status" id="file-list-status" role="status"></p>
+          <p class="error" id="file-list-error" role="alert"></p>
+          <form id="file-create" hidden>
+            <label for="file-path">New file path</label>
+            <input id="file-path" name="path" required>
+            <button type="submit">Create file</button>
+            <p class="error" id="file-create-error" role="alert"></p>
+          </form>
+          <div id="file-tree">
+            <ul id="file-list" class="file-list"></ul>
+          </div>
+        </div>
+      </aside>
+      <div class="pane-resize" id="explorer-resize" role="separator" aria-label="Resize Explorer" aria-orientation="vertical" tabindex="0" hidden></div>
+      <main id="main-container">
+        <header id="mind-titlebar" class="project-context-bar" hidden>
+          <h1 id="mind-brand" class="project-context-badge"></h1>
+        </header>
+        <div id="workspace" tabindex="-1">
+          <div id="view-container">
+            <header class="workspace-header" id="mind-setup-heading">
+              <h1 id="scope-title">Start a mind</h1>
+            </header>
+            <div id="start-mind-content">
+              <form id="start-ai-form" class="sidebar-form" hidden>
+                <label for="personal-ai-name">What’s its name?</label>
+                <input id="personal-ai-name" name="name" required autocomplete="off">
+                <label for="setup-conversation-core">Conversation core</label>
+                <select id="setup-conversation-core" required>
+                  <option value="later">Choose later in Settings</option>
+                </select>
+                <label class="settings-checkbox">
+                  <input id="setup-memory-writer" type="checkbox" disabled>
+                  Use this core to write memory notes
+                </label>
+                <p class="status" id="setup-memory-note" hidden>A cloud core can receive new exchanges after chat ends. Permission to send those transcripts is separate from chat memory lookup.</p>
+                <div id="mind-migration" hidden>
+                  <label for="mind-legacy-store">Starting memory</label>
+                  <select id="mind-legacy-store"></select>
+                </div>
+                <button type="submit" class="primary" id="start-ai-button">Start</button>
+                <p class="error" id="start-ai-error" role="alert"></p>
+              </form>
+              <p class="status" id="library-status" role="status">Loading…</p>
+              <p class="error" id="library-error" role="alert"></p>
+              <button id="retry-library" type="button" hidden>Retry</button>
+            </div>
+            <section id="chat-workbench" class="view-panel" aria-labelledby="chat-workbench-heading">
+              <h2 id="chat-workbench-heading" class="sr-only">Workbench</h2>
+              <div id="workbench-view" class="view-panel active">
+                <div id="workbench-layout">
+                  <nav id="workbench-agent-sidebar" aria-label="Cores">
+                    <div class="workbench-panel-header">
+                      <span class="panel-title">Cores</span>
+                    </div>
+                    <div class="workbench-agent-actions">
+                      <button class="panel-action-primary" aria-pressed="true" type="button" id="workbench-codex">Agent chat</button>
+                      <button class="panel-action-btn" aria-pressed="false" type="button" id="workbench-direct">ChatGPT &amp; history</button>
+                    </div>
+                    <div id="agent-list" class="agent-list"></div>
+                    <div id="workbench-agent-footer" class="workbench-agent-footer">
+                      <button class="panel-action-btn" type="button" id="create-widget-chat" disabled>Create widget</button>
+                      <p class="error" id="create-widget-error" role="alert"></p>
+                    </div>
+                  </nav>
+                  <div id="workbench-chat-pane">
+                    <div id="workbench-chat-content">
+                      <p id="workbench-empty" class="status">Start a mind to chat.</p>
+                      <div id="workbench-direct-slot" hidden>
+                        <section class="panel workbench-conference-panel" id="personal-conversations" aria-labelledby="personal-chat-heading" hidden>
+                          <h2 id="personal-chat-heading">Conversations</h2>
+                          <div class="personal-chat-toolbar">
+                            <div>
+                              <label for="personal-chat-select">Conversation</label>
+                              <select id="personal-chat-select"></select>
+                            </div>
+                            <button type="button" id="personal-chat-new">New conversation</button>
+                            <button type="button" id="personal-chat-refresh">Refresh</button>
+                          </div>
+                          <p id="personal-chat-status" class="status" role="status"></p>
+                          <p id="personal-chat-transcript" class="status" hidden></p>
+                          <p id="personal-chat-error" class="error" role="alert"></p>
+                          <div id="personal-chat-turns" class="personal-chat-turns" aria-label="Messages"></div>
+                          <button type="button" id="personal-chat-retry" hidden>Retry memory capture</button>
+                          <form id="personal-chat-form">
+                            <div class="personal-chat-options">
+                              <div>
+                                <label for="personal-chat-core">Model</label>
+                                <select id="personal-chat-core" required></select>
+                              </div>
+                              <p class="status" id="personal-chat-capture"></p>
+                            </div>
+                            <label id="personal-chat-message-label" for="personal-chat-message">Message</label>
+                            <textarea id="personal-chat-message" aria-describedby="personal-chat-capture" rows="3" required></textarea>
+                            <div class="attachment-chips" id="personal-chat-chips" aria-live="polite"></div>
+                            <div class="actions">
+                              <button type="button" class="attach-btn" id="personal-chat-attach" title="Attach files" aria-label="Attach files">
+                                <img src="/original/assets/icons/heroicons_outline/paper-clip.svg" alt="">
+                              </button>
+                              <input type="file" id="personal-chat-files" multiple hidden>
+                              <button type="submit" class="primary" id="personal-chat-send">Send</button>
+                            </div>
+                          </form>
+                          <div id="chatgpt-import"></div>
+                        </section>
+                      </div>
+                      <div id="workbench-native-slot"></div>
+                      <div id="workbench-widgets" aria-label="Workbench widgets" role="region"></div>
+                    </div>
+                  </div>
+                  <aside id="workbench-newsfeed" class="collapsed" aria-label="Newsfeed">
+                    <button type="button" id="newsfeed-toggle" class="workbench-panel-header newsfeed-toggle" aria-expanded="false" aria-controls="newsfeed-list" title="Expand newsfeed">
+                      <span class="panel-title">Newsfeed</span>
+                      <span id="newsfeed-badge" class="newsfeed-badge" hidden></span>
+                      <img class="newsfeed-chevron" src="/original/assets/icons/heroicons_outline/chevron-right.svg" alt="">
+                    </button>
+                    <div id="newsfeed-list" role="log">
+                      <p id="newsfeed-empty">No recent activity.</p>
+                    </div>
+                  </aside>
+                </div>
+              </div>
+            </section>
+            <div id="workbench" class="view-panel memory-view" hidden>
+              <div id="memory-widgets" class="memory-widgets">
+                <section class="panel" id="remember-panel" aria-labelledby="remember-heading">
+                  <h2 id="remember-heading">Give it a memory</h2>
+                  <form id="remember-form">
+                    <label for="memory-text">Memory text</label>
+                    <textarea id="memory-text" name="text" rows="4" required></textarea>
+                    <div class="actions">
+                      <button class="primary" id="remember-button" type="submit">Save memory</button>
+                      <p class="status" id="remember-status" role="status"></p>
+                    </div>
+                    <p class="error" id="remember-error" role="alert"></p>
+                  </form>
+                </section>
+                <section class="panel" id="recall-panel" aria-labelledby="recall-heading">
+                  <h2 id="recall-heading">Recall</h2>
+                  <form id="recall-form" role="search" aria-labelledby="recall-heading">
+                    <label for="recall-query">Search memories</label>
+                    <div class="search-row">
+                      <input id="recall-query" name="q" type="search" autocomplete="off">
+                      <button type="submit">Search</button>
+                      <button id="clear-search" type="button">Clear</button>
+                    </div>
+                  </form>
+                  <p class="status" id="recall-status" role="status"></p>
+                  <p class="error" id="recall-error" role="alert"></p>
+                  <ul class="memory-list" id="recall-memories"></ul>
+                </section>
+                <details class="panel ask-panel" id="ask-panel">
+                  <summary id="ask-heading">Ask from memory</summary>
+                  <form id="ask-form">
+                    <label for="question">Question for this mind</label>
+                    <textarea id="question" name="question" rows="4" required></textarea>
+                    <div class="actions">
+                      <button class="primary" id="ask-button" type="submit">Open in Agent chat</button>
+                    </div>
+                    <p class="error" id="ask-error" role="alert"></p>
+                  </form>
+                </details>
+              </div>
+            </div>
+            <section id="files-view" class="view-panel" hidden aria-labelledby="files-heading">
+              <h2 id="files-heading" class="sr-only">IDE</h2>
+              <div id="editor-view" class="view-panel active">
+                <div id="main-split">
+                  <div id="center-area">
+                    <div id="tab-strip">
+                      <nav id="file-tabs" class="tabs-container" aria-label="Open files"></nav>
+                      <div class="tab-strip-actions" id="file-tab-actions" hidden>
+                        <button type="button" class="tab-action-btn" id="file-save">Save</button>
+                        <button type="button" class="tab-action-btn" id="file-close">Close</button>
+                      </div>
+                    </div>
+                    <div id="editor-console-split">
+                      <div id="editor-area">
+                        <div id="editor-placeholder">
+                          <div class="placeholder-text">
+                            <p id="editor-empty">Open a file from the explorer.</p>
+                            <p class="shortcut">Ctrl+S to save</p>
+                          </div>
+                        </div>
+                        <div id="files-content" hidden>
+                          <section id="editor" aria-labelledby="editor-title" hidden>
+                            <h3 id="editor-title" class="sr-only"></h3>
+                            <div id="monaco-editor" hidden></div>
+                            <label class="sr-only" for="file-text">File contents</label>
+                            <textarea id="file-text" rows="20" spellcheck="false"></textarea>
+                          </section>
+                        </div>
+                      </div>
+                      <div id="bottom-console">
+                        <div class="pane-resize pane-resize-horizontal" id="console-resize" role="separator" aria-label="Resize bottom console" aria-orientation="horizontal" tabindex="0"></div>
+                        <div class="console-tabs" role="group" aria-label="Editor panels">
+                          <button type="button" class="console-tab active" data-console="console" aria-pressed="true">Console</button>
+                          <button type="button" class="console-tab" data-console="ai-actions" aria-pressed="false">AI Actions</button>
+                          <button type="button" class="console-tab" data-console="search" aria-pressed="false">Search</button>
+                        </div>
+                        <div class="console-content">
+                          <div id="console-panel" class="console-panel active">
+                            <div id="console-output">
+                              <p id="file-status" class="status" role="status"></p>
+                              <p class="error" id="file-error" role="alert"></p>
+                              <p class="error" id="file-open-error" role="alert"></p>
+                            </div>
+                          </div>
+                          <div id="ai-actions-panel" class="console-panel">
+                            <div id="ide-activity-slot"></div>
+                          </div>
+                          <div id="search-panel" class="console-panel">
+                            <form id="file-search" role="search" aria-label="Search workspace files">
+                              <label for="file-query">Search files</label>
+                              <div class="search-row">
+                                <input id="file-query" name="q" type="search">
+                                <button type="submit">Search</button>
+                              </div>
+                            </form>
+                            <ul id="search-results" class="file-list"></ul>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="pane-resize" id="chat-resize" role="separator" aria-label="Resize Agent chat" aria-orientation="vertical" tabindex="0"></div>
+                  <div id="ide-native-slot"></div>
+                </div>
+              </div>
+            </section>
+            <section id="settings-view" class="view-panel" aria-labelledby="settings-heading" hidden>
+              <div id="mind-settings" aria-label="Settings">
+                <h2 id="settings-heading">Settings</h2>
+                <p class="error" id="mind-setup-warning" role="alert"></p>
+                <section class="scope-panel" id="core-settings-content" aria-labelledby="core-preset-heading">
+                  <h2 id="core-preset-heading">Core cards</h2>
+                  <label for="core-preset-select">Active core</label>
+                  <select id="core-preset-select">
+                    <option value="">Manual selection</option>
+                  </select>
+                  <p id="core-preset-status" class="status" role="status"></p>
+                  <details id="core-preset-settings">
+                    <summary>Manage core cards</summary>
+                    <form id="core-preset-form" class="sidebar-form">
+                      <label for="core-preset-edit">Card to edit</label>
+                      <select id="core-preset-edit">
+                        <option value="">New card</option>
+                      </select>
+                      <label for="core-preset-name">Card name</label>
+                      <input id="core-preset-name" required>
+                      <label for="core-preset-runtime">Runtime</label>
+                      <select id="core-preset-runtime" required></select>
+                      <div id="core-preset-model-row" hidden>
+                        <label for="core-preset-model">Model</label>
+                        <select id="core-preset-model"></select>
+                      </div>
+                      <div id="core-preset-model-text-row" hidden>
+                        <label for="core-preset-model-text">Model</label>
+                        <input id="core-preset-model-text" autocomplete="off" spellcheck="false"
+                               placeholder="deepseek/deepseek-v4.1-flash">
+                      </div>
+                      <div id="core-preset-effort-row" hidden>
+                        <label for="core-preset-effort">Reasoning effort</label>
+                        <select id="core-preset-effort"></select>
+                      </div>
+                      <button type="submit" id="core-preset-save">Save card</button>
+                      <button type="button" id="core-memory-reset" hidden>Reset memory choice for this card</button>
+                    </form>
+                  </details>
+                  <details>
+                    <summary>Default cores</summary>
+                    <form id="core-assignment-form" class="sidebar-form">
+                      <label for="core-default-conversation">New Workbench conversations</label>
+                      <select id="core-default-conversation"></select>
+                      <label for="core-default-coding">IDE agent</label>
+                      <select id="core-default-coding" aria-describedby="coding-core-note"></select>
+                      <p class="status" id="coding-core-note"></p>
+                    </form>
+                  </details>
+                  <p class="error" id="core-preset-error" role="alert"></p>
+                </section>
+                <section class="scope-panel" id="memory-processing-settings" aria-labelledby="memory-processing-heading">
+                  <h2 id="memory-processing-heading">Memory creation</h2>
+                  <p class="status">When enabled, a cloud writer or reviewer can receive new exchanges after chat ends. Turning this off stops background model requests and new notes. Chats and existing memories are still available.</p>
+                  <form id="memory-processing-form" class="sidebar-form">
+                    <fieldset id="memory-processing-fields" disabled>
+                      <label class="settings-checkbox">
+                        <input id="memory-processing-enabled" type="checkbox">
+                        Write memory notes from new conversations
+                      </label>
+                      <label for="memory-processing-writer">Writer core</label>
+                      <select id="memory-processing-writer"></select>
+                      <p class="status" id="memory-writer-core-details"></p>
+                      <label class="settings-checkbox">
+                        <input id="memory-processing-review" type="checkbox">
+                        Check memory notes against the original exchanges
+                      </label>
+                      <label for="memory-processing-reviewer">Reviewer core</label>
+                      <select id="memory-processing-reviewer"></select>
+                      <p class="status" id="memory-reviewer-core-details"></p>
+                      <label for="memory-processing-location">Run memory processing on</label>
+                      <select id="memory-processing-location">
+                        <option value="local">This computer</option>
+                        <option value="ssh">SSH host</option>
+                      </select>
+                      <div id="memory-processing-ssh-row" hidden>
+                        <label for="memory-processing-ssh-host">SSH host alias</label>
+                        <input id="memory-processing-ssh-host" autocomplete="off" spellcheck="false" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,127}">
+                      </div>
+                    </fieldset>
+                    <div class="actions">
+                      <button type="submit" id="memory-processing-save" disabled>Save memory settings</button>
+                      <button type="button" id="memory-processing-reload">Reload memory settings</button>
+                      <button type="button" id="memory-processing-retry" hidden>Retry blocked or failed jobs</button>
+                    </div>
+                  </form>
+                  <p class="status" id="memory-processing-status" role="status"></p>
+                  <p class="error" id="memory-processing-error" role="alert"></p>
+                </section>
+                <section class="scope-panel" id="openai-providers-settings" aria-labelledby="openai-providers-heading">
+                  <h2 id="openai-providers-heading">OpenAI-compatible providers</h2>
+                  <p class="status">OpenRouter and other OpenAI-compatible Chat Completions endpoints. Names, base URLs and keys are stored privately on this computer, outside the core cards. Use a base URL ending in /v1.</p>
+                  <ul id="openai-provider-list" class="runtime-list"></ul>
+                  <form id="openai-provider-form" class="sidebar-form">
+                    <label for="openai-provider-name">Name</label>
+                    <input id="openai-provider-name" required maxlength="120" autocomplete="off" spellcheck="false">
+                    <label for="openai-provider-url">Base URL</label>
+                    <input id="openai-provider-url" required autocomplete="off" spellcheck="false"
+                           placeholder="https://openrouter.ai/api/v1">
+                    <label for="openai-provider-key">API key</label>
+                    <input id="openai-provider-key" type="password" autocomplete="off" spellcheck="false">
+                    <label for="openai-provider-models">Agent model IDs</label>
+                    <textarea id="openai-provider-models" rows="2" autocomplete="off" spellcheck="false"
+                              placeholder="deepseek/deepseek-v4.1-flash"></textarea>
+                    <p class="status">One model ID per line. Each becomes a selectable Oh My Pi agent runtime. Leave empty to use this provider only for memory.</p>
+                    <div class="actions">
+                      <button type="submit" id="openai-provider-save">Add provider</button>
+                      <button type="button" id="openai-provider-cancel" hidden>Cancel</button>
+                    </div>
+                  </form>
+                  <p class="status" id="openai-provider-status" role="status"></p>
+                  <p class="error" id="openai-provider-error" role="alert"></p>
+                </section>
+                <section class="scope-panel" id="appearance-settings" aria-labelledby="appearance-heading">
+                  <h2 id="appearance-heading">Appearance</h2>
+                  <p class="status">Text size applies across chats, notes and panels, and is saved on this computer.</p>
+                  <div class="appearance-row">
+                    <label for="appearance-font-scale">Text size</label>
+                    <input id="appearance-font-scale" type="range" min="85" max="140" step="5" value="100">
+                    <output id="appearance-font-scale-value" for="appearance-font-scale">100%</output>
+                  </div>
+                </section>
+                <section class="account-panel" aria-labelledby="chatgpt-account-heading">
+                  <h2 id="chatgpt-account-heading">ChatGPT account</h2>
+                  <p class="status" id="chatgpt-account-status" role="status">Checking connection…</p>
+                  <div id="chatgpt-saved-accounts" hidden>
+                    <label for="chatgpt-account-select">Saved account</label>
+                    <select id="chatgpt-account-select"></select>
+                  </div>
+                  <div class="actions account-actions">
+                    <button type="button" id="chatgpt-sign-in" disabled>Sign in with ChatGPT</button>
+                    <button type="button" id="chatgpt-add-account" hidden>Add account</button>
+                    <button type="button" id="chatgpt-enable-plan" hidden>Enable ChatGPT plan usage</button>
+                    <button type="button" id="chatgpt-disconnect" hidden>Disconnect</button>
+                    <a id="chatgpt-authorize" target="_blank" rel="noopener noreferrer" hidden>Open ChatGPT sign-in</a>
+                    <a id="chatgpt-manage" target="_blank" rel="noopener noreferrer" hidden>Manage usage</a>
+                  </div>
+                  <p class="error" id="chatgpt-account-error" role="alert"></p>
+                </section>
+                <details id="runtime-settings">
+                  <summary>CLI runtimes</summary>
+                  <ul id="runtime-list" class="runtime-list"></ul>
+                  <p id="runtime-settings-status" class="status" role="status"></p>
+                  <p id="runtime-settings-error" class="error" role="alert"></p>
+                  <button type="button" id="runtime-rescan">Rescan installed CLIs</button>
+                  <form id="runtime-register">
+                    <label for="runtime-name">Runtime name</label>
+                    <input id="runtime-name" name="name" required>
+                    <label for="runtime-command">Executable</label>
+                    <input id="runtime-command" name="command" spellcheck="false" required>
+                    <label for="runtime-args">Arguments (one per line)</label>
+                    <textarea id="runtime-args" name="args" rows="3" spellcheck="false"></textarea>
+                    <button type="submit" id="runtime-add">Add custom ACP runtime</button>
+                  </form>
+                </details>
+                <details class="view-settings">
+                  <summary>Widgets</summary>
+                  <fieldset data-layout-widget="remember-panel">
+                    <legend>Give it a memory</legend>
+                    <label>
+                      <input type="checkbox" data-widget="remember-panel" checked>
+                      Show
+                    </label>
+                    <label>
+                      Position
+                      <select data-widget-position="remember-panel">
+                        <option value="0">First</option>
+                        <option value="1">Second</option>
+                        <option value="2">Third</option>
+                      </select>
+                    </label>
+                    <label>
+                      Width
+                      <select data-widget-width="remember-panel">
+                        <option value="half">Half</option>
+                        <option value="full">Full</option>
+                      </select>
+                    </label>
+                  </fieldset>
+                  <fieldset data-layout-widget="recall-panel">
+                    <legend>Recall</legend>
+                    <label>
+                      <input type="checkbox" data-widget="recall-panel" checked>
+                      Show
+                    </label>
+                    <label>
+                      Position
+                      <select data-widget-position="recall-panel">
+                        <option value="0">First</option>
+                        <option value="1">Second</option>
+                        <option value="2">Third</option>
+                      </select>
+                    </label>
+                    <label>
+                      Width
+                      <select data-widget-width="recall-panel">
+                        <option value="half">Half</option>
+                        <option value="full">Full</option>
+                      </select>
+                    </label>
+                  </fieldset>
+                  <fieldset data-layout-widget="ask-panel">
+                    <legend>Ask from memory</legend>
+                    <label>
+                      <input type="checkbox" data-widget="ask-panel" checked>
+                      Show
+                    </label>
+                    <label>
+                      Position
+                      <select data-widget-position="ask-panel">
+                        <option value="0">First</option>
+                        <option value="1">Second</option>
+                        <option value="2">Third</option>
+                      </select>
+                    </label>
+                    <label>
+                      Width
+                      <select data-widget-width="ask-panel">
+                        <option value="half">Half</option>
+                        <option value="full">Full</option>
+                      </select>
+                    </label>
+                  </fieldset>
+                  <label>
+                    <input type="checkbox" data-widget="native-activity-widget" checked>
+                    Agent activity
+                  </label>
+                </details>
+              </div>
+            </section>
+            <section id="native-view" hidden aria-labelledby="native-heading">
+              <div id="chat-panel">
+                <header class="chat-header">
+                  <div class="chat-header-left">
+                    <h2 id="native-heading">Agent chat</h2>
+                    <p id="native-scope" class="project-context-badge"></p>
+                  </div>
+                  <div class="chat-header-agent native-toolbar">
+                    <div id="native-runtime-control">
+                      <label class="sr-only" for="native-runtime">Runtime</label>
+                      <select id="native-runtime">
+                        <option value="codex">Codex</option>
+                      </select>
+                    </div>
+                    <span id="native-configured-model" class="runtime-model" hidden></span>
+                    <div id="native-plan-control" hidden>
+                      <label class="sr-only" for="native-plan-model">Codex model</label>
+                      <select id="native-plan-model">
+                        <option value="">Runtime default</option>
+                      </select>
+                    </div>
+                  </div>
+                </header>
+                <div class="native-panel" id="native-panel" hidden>
+                  <div class="actions native-actions">
+                    <label class="sr-only" for="native-conversations">Saved agent conversation</label>
+                    <select id="native-conversations">
+                      <option value="">Unsaved conversation</option>
+                    </select>
+                    <button type="button" id="native-new">New conversation</button>
+                    <button type="button" id="native-stop" disabled>Stop</button>
+                    <button type="button" id="native-yolo" aria-pressed="false" title="Approve every agent request automatically">Auto-approve: off</button>
+                    <p id="native-status" class="status" role="status"></p>
+                  </div>
+                  <p class="error" id="native-runtime-error" role="alert"></p>
+                  <p class="error" id="native-history-error" role="alert"></p>
+                  <p class="error" id="native-error" role="alert"></p>
+                  <div id="chat-history" aria-label="Conversation">
+                    <div id="native-history" class="native-history"></div>
+                    <div id="native-approvals" class="native-approvals" aria-label="Approvals"></div>
+                    <div id="workbench-activity-slot">
+                      <details id="native-activity-widget">
+                        <summary>Agent activity <label class="activity-expand" title="Show the full detail of every tool call"><input type="checkbox" id="native-activity-expand"> Expand tool calls</label></summary>
+                        <ul id="native-activity" class="memory-list"></ul>
+                      </details>
+                    </div>
+                  </div>
+                  <form id="native-form" class="chat-input-container">
+                    <div class="ai-tools-bar" id="native-editor-context" hidden>
+                      <label for="native-context-kind">Include editor context</label>
+                      <select class="ai-scope-select" id="native-context-kind">
+                        <option value="none">None</option>
+                        <option value="selection">Selection</option>
+                        <option value="file">File</option>
+                      </select>
+                    </div>
+                    <label class="sr-only" id="native-question-label" for="native-question">Message</label>
+                    <textarea id="native-question" aria-describedby="native-capture" placeholder="Write a message…" name="question" rows="3" required></textarea>
+                    <div class="attachment-chips" id="native-chips" aria-live="polite"></div>
+                    <div class="chat-input-actions">
+                      <button type="button" class="attach-btn" id="native-attach" title="Attach files" aria-label="Attach files">
+                        <img src="/original/assets/icons/heroicons_outline/paper-clip.svg" alt="">
+                      </button>
+                      <input type="file" id="native-files" multiple hidden>
+                      <p class="status" id="native-capture" role="status"></p>
+                      <button type="submit" class="primary" id="native-send">Send</button>
+                    </div>
+                  </form>
+                </div>
+              </div>
+            </section>
+          </div>
+        </div>
+      </main>
+    </div>
+    <dialog id="memory-processing-dialog" aria-labelledby="memory-processing-confirm-title" aria-describedby="memory-processing-confirm-description">
+      <form method="dialog">
+        <h2 id="memory-processing-confirm-title">Allow background transcript processing?</h2>
+        <p id="memory-processing-confirm-description">Completed conversation transcripts will be sent to the following destinations to create or review memories. This does not give a chat core permission to look up memories.</p>
+        <ul id="memory-processing-destinations"></ul>
+        <div class="dialog-actions">
+          <button type="submit" value="cancel" autofocus>Cancel</button>
+          <button type="submit" class="primary" value="allow">Allow and save</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="memory-access-dialog" aria-labelledby="memory-access-title" aria-describedby="memory-access-description">
+      <form method="dialog">
+        <h2 id="memory-access-title">Allow memory lookups?</h2>
+        <p id="memory-access-description"></p>
+        <label class="memory-card-choice" id="memory-access-remember-row">
+          <input type="checkbox" id="memory-access-remember">
+          Remember my choice for this core card
+        </label>
+        <div class="dialog-actions">
+          <button type="submit" id="memory-access-cancel" value="deny" autofocus>Cancel</button>
+          <button type="submit" class="primary" id="memory-access-ok" value="allow">OK</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="create-widget-dialog" aria-labelledby="create-widget-title" aria-describedby="create-widget-description">
+      <form method="dialog">
+        <h2 id="create-widget-title">Create a widget</h2>
+        <p id="create-widget-description">Describe what the widget should do. Your AI builds it from your description and registers it in the existing widget system for your Workbench.</p>
+        <label for="create-widget-description-input">What should the widget do?</label>
+        <textarea id="create-widget-description-input" rows="3" maxlength="4000" required></textarea>
+        <div class="dialog-actions">
+          <button type="submit" value="cancel" formnovalidate autofocus>Cancel</button>
+          <button type="submit" class="primary" value="create">Create</button>
+        </div>
+      </form>
+    </dialog>
+  </body>
+</html>
