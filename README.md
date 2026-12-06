@@ -4,7 +4,9 @@ Name your personal AI and grow its memory through conversation. That name become
 
 ## Start your mind
 
-For a foreground session on Linux, run the launcher and open the private loopback link it prints. The browser is then paired with this installation.
+Download the [latest Linux release](https://github.com/aomukai/Control-Room/releases/latest) and unpack it, or clone the repository. Then run `./setup.sh` once to install dependencies. The memory store is bundled under `dependencies/mycelium/`, so no separate checkout is needed.
+
+For a foreground session, run the launcher and open the private loopback link it prints. The browser is then paired with this installation.
 
 ```sh
 ./run.sh
@@ -84,7 +86,7 @@ To import a ChatGPT.com conversation, use **Import a ChatGPT conversation** in W
 
 ## Installation and recovery
 
-For the Linux source bundle, unpack the archive and run `./setup.sh`, then `./run.sh`. Setup needs Python 3.10+ with venv, Node.js and npm, and network access to install the Python and JavaScript dependencies. The bundle includes the website, web server, remote worker and Mycelium CPU reader/writer. Install your chosen model runtime separately. Native agents on Linux require Bubblewrap. Use the service command above to keep the site running after login.
+For the Linux source bundle, download the [latest release](https://github.com/aomukai/Control-Room/releases/latest), unpack the archive and run `./setup.sh`, then `./run.sh`. Setup needs Python 3.10+ with venv, Node.js and npm, and network access to install the Python and JavaScript dependencies. The bundle includes the website, web server, remote worker and Mycelium CPU reader/writer. Install your chosen model runtime separately. Native agents on Linux require Bubblewrap. Use the service command above to keep the site running after login.
 
 To build a bundle from a development checkout, run:
 
