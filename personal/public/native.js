@@ -52,9 +52,8 @@ function renderNativeProviderControls() {
   const runtime = element("native-runtime");
   const model = element("native-plan-model");
   const preset = window.activeCorePreset?.(nativeMode);
-  const options = runtimeOptions.map(({ id, name, available, aliasFor }) => {
-    const label = aliasFor ? `${name} (runtime default)` : name;
-    const option = nativeOption(id, available === false ? `${label} (unavailable)` : label);
+  const options = runtimeOptions.filter(({ aliasFor }) => !aliasFor).map(({ id, name, available }) => {
+    const option = nativeOption(id, available === false ? `${name} (unavailable)` : name);
     option.disabled = available === false;
     return option;
   });
@@ -68,9 +67,11 @@ function renderNativeProviderControls() {
     }
   }
   const workbenchDefault = nativeMode === "chat-workbench" && runtimeOptions.find(
-    (cli) => cli.id === "oh-my-pi" && cli.family === "oh-my-pi" && cli.available !== false
+    (cli) => cli.family === "oh-my-pi" && !cli.aliasFor && cli.available !== false
   );
-  const firstAvailable = workbenchDefault?.id || runtimeOptions.find(({ available }) => available !== false)?.id;
+  const firstAvailable = workbenchDefault?.id || runtimeOptions.find(
+    ({ available, aliasFor }) => available !== false && !aliasFor
+  )?.id;
   if (preset && !runtimeOptions.some(({ id }) => id === preset.runtimeId)) {
     runtime.append(nativeOption(preset.runtimeId, "Preset runtime unavailable"));
   }

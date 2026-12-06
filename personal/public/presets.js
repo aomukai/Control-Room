@@ -98,7 +98,8 @@
   ideCoreSummary.append(ideCoreName, ideCoreModel);
   ideCorePicker.append(ideCoreButton, ideCoreSummary, ideCoreList);
   ideCorePicker.hidden = true;
-  element("native-runtime-control")?.prepend(ideCorePicker);
+  // The IDE core picker is retired: the chat header shows only the runtime
+  // dropdown, so the picker is never mounted into the DOM.
   const legacyForm = form.parentElement;
   form.className = "core-settings-form";
   nameField.classList.add("modal-input");
@@ -323,40 +324,9 @@
   }
 
   function renderIdeCorePicker() {
-    ideCorePicker.hidden = mode !== "files-view";
-    if (ideCorePicker.hidden) {
-      closeIdeCorePicker();
-      return;
-    }
-    const active = preference("files-view");
-    const runtime = runtimeOptions.find(({ id }) => id === active?.runtimeId);
-    const choices = presets.filter(({ runtimeId }) => runtimeId !== "chatgpt-plan");
-    const name = active?.name || "Manual runtime";
-    const model = active?.model || runtime?.model;
-    ideCoreAvatar.textContent = active ? Array.from(name)[0].toUpperCase() : "?";
-    ideCoreAvatar.className = active ? "agent-avatar-initials" : "agent-avatar-placeholder";
-    ideCoreName.textContent = name;
-    ideCoreModel.textContent = [model, active?.effort].filter(Boolean).join(" · ");
-    ideCoreButton.title = `Choose coding core (${name})`;
-    ideCoreButton.setAttribute("aria-label", ideCoreButton.title);
-    const option = (preset) => {
-      const item = button(preset?.name || "Manual runtime", "ide-core-option", () => {
-        closeIdeCorePicker(true);
-        return choosePreset(preset?.id || "");
-      });
-      item.setAttribute("role", "option");
-      item.tabIndex = -1;
-      item.setAttribute("aria-selected", String((preset?.id || null) === (active?.id || null)));
-      item.dataset.coreId = preset?.id || "";
-      item.disabled = Boolean(preset && !available(preset));
-      if (item.disabled) item.append(" (unavailable)");
-      return item;
-    };
-    const focus = ideCoreList.contains(document.activeElement) ? document.activeElement.dataset.coreId : null;
-    ideCoreList.replaceChildren(option(null), ...choices.map(option));
-    if (focus !== null) {
-      [...ideCoreList.querySelectorAll("button:not(:disabled)")].find((item) => item.dataset.coreId === focus)?.focus();
-    }
+    // Retired: the chat header no longer hosts this picker — the runtime
+    // dropdown (#native-runtime) is the single model selector. Kept as a
+    // safe no-op so existing callers (renderSelector) stay valid.
   }
 
   ideCorePicker.addEventListener("keydown", (event) => {
