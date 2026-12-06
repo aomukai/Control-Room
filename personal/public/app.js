@@ -595,7 +595,7 @@ bindPaneResize("chat-resize", "chat-panel", "--agent-pane-width", -1, {
   max: () => {
     const split = element("main-split");
     const width = split && split.clientWidth ? split.clientWidth : window.innerWidth;
-    return Math.max(160, width - 40);
+    return Math.max(160, width - 8);
   },
 });
 // Bottom console height (drag its top edge up/down).
