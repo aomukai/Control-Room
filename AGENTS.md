@@ -1,6 +1,6 @@
 # Control Room
 
-The active application is in `personal/`. Start it with `./run.sh`. Keep the original Control Room Workbench, chat panes, core cards and Monaco shell as the frontend. Its shared stylesheet and icons come from `legacy/writing-ide/src/main/resources/public/`; the personal host supplies the active APIs.
+The active application is in `personal/`. Start it with `./run.sh`. Keep the original Control Room Workbench, chat panes, core cards and Monaco shell as the frontend. Its shared stylesheet and icons come from `personal/public/original/`; the personal host supplies the active APIs.
 
 To create a Workbench widget, use the existing widget registry and lifecycle in `personal/public/widgets.js`. Register the widget alongside the built-ins so it appears in the picker. Put instance-specific state in its settings so the user's layout restores it when the site reopens. The running site serves frontend changes on refresh.
 

@@ -494,6 +494,9 @@ function renderMode() {
     panel.classList.toggle("active", started && selected);
   }
   const ide = mode === "files-view";
+  const filesView = element("files-view");
+  filesView.hidden = !started || !ide;
+  filesView.classList.toggle("active", started && ide);
   element("workspace-picker").hidden = !ide;
   element("explorer-panel").hidden = !started || !ide;
   element("explorer-resize").hidden = !started || !ide;
