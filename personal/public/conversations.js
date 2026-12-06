@@ -107,11 +107,12 @@
     const sending = confirmingSend || pending || Boolean(chat?.turns.some((turn) => turn.state === "running"));
     const captures = capturesIn(chat);
     const waiting = captures.some((entry) => entry.state === "queued");
+    const queuedCount = (state.queued || []).filter((item) => item.chatId === state.selected).length;
     chatSelect.disabled = !state.ready;
     startNew.disabled = !state.ready || (!state.selected && pending);
     refresh.disabled = Boolean(view.loading);
     message.disabled = !state.ready;
-    message.readOnly = sending;
+    message.readOnly = false;
     coreSelect.disabled = !state.ready || sending;
     const notice = kind === "native" ? "Saved agent transcript. Continue the session in Agent chat."
       : kind === "chatgpt-import" ? "Imported ChatGPT transcript."
@@ -121,10 +122,12 @@
     element("personal-chat-form").hidden = readOnly || !planAvailable;
     element("personal-chat-transcript").hidden = !notice;
     show("personal-chat-transcript", notice);
-    send.disabled = readOnly || !state.ready || !coreSelect.value || Boolean(view.loading) || sending;
+    send.disabled = readOnly || !state.ready || !coreSelect.value || Boolean(view.loading);
     retry.hidden = !captures.some((entry) => entry.state === "failed");
     retry.disabled = Boolean(view.retrying);
-    show("personal-chat-status", sending ? "Waiting for an answer…" : view.loading ? "Loading conversation…" : waiting ? "Memory capture queued…" : "");
+    show("personal-chat-status", sending
+      ? (queuedCount ? `Queued ${queuedCount} message${queuedCount > 1 ? "s" : ""} — waiting for the current turn…` : "Waiting for an answer…")
+      : view.loading ? "Loading conversation…" : waiting ? "Memory capture queued…" : "");
   }
 
   function renderChat(view) {
@@ -209,6 +212,20 @@
     const running = chat?.turns.some((turn) => turn.state === "running");
     const capturing = capturesIn(chat).some((entry) => entry.state === "queued");
     if (running || capturing) view.timer = setTimeout(() => readChat(view, id, { quiet: true }), 850);
+    else dispatchQueuedTurn(view);
+  }
+
+  function dispatchQueuedTurn(view) {
+    if (!view || current !== view) return;
+    const id = view.state.selected;
+    if (view.state.pending.has(id)) return;
+    if (view.state.chats.get(id)?.turns.some((turn) => turn.state === "running")) return;
+    const index = (view.state.queued || []).findIndex((item) => item.chatId === id);
+    if (index < 0) return;
+    const next = view.state.queued.splice(index, 1)[0];
+    message.value = next.question;
+    draft(view).message = next.question;
+    element("personal-chat-form").requestSubmit();
   }
 
   async function readChat(view, id, { quiet = false } = {}) {
@@ -299,7 +316,7 @@
     }
 
     const state = scopes.get(mycelium.id) || {
-      selected: "", conversations: [], cores: [], chats: new Map(), drafts: new Map(), pending: new Map(),
+      selected: "", conversations: [], cores: [], chats: new Map(), drafts: new Map(), pending: new Map(), queued: [],
     };
     const view = {
       id: mycelium.id,
@@ -411,6 +428,17 @@
     if (!question.trim() && !attachments.items.length) {
       show("personal-chat-error", "Enter a message.");
       message.focus();
+      return;
+    }
+    const running = state.pending.has(state.selected)
+      || Boolean(state.chats.get(state.selected)?.turns.some((turn) => turn.state === "running"));
+    if (running) {
+      // Queue the message to dispatch automatically when the current turn finishes.
+      state.queued.push({ chatId: state.selected, question, core: coreSelect.value });
+      message.value = "";
+      draft(view).message = "";
+      attachments.clear();
+      renderControls(view);
       return;
     }
     const { note, error: attachError } = await attachments.resolve(null);

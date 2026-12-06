@@ -206,7 +206,6 @@ function renderEditor() {
   }
   renderTabs();
   element("editor").hidden = !file;
-  element("editor-placeholder").hidden = Boolean(file);
   element("file-tab-actions").hidden = !file;
   for (const button of document.querySelectorAll(".tree-item[data-path]")) {
     button.classList.toggle("selected", button.dataset.path === file?.path);
@@ -279,7 +278,6 @@ async function openFile(view, path) {
   try {
     const state = view.state;
     if (!state.files.has(path)) {
-      show("editor-empty", "Opening file…");
       const { text, revision } = await request(workspaceUrl(view, "file", "path", path), { signal: view.controller.signal });
       if (workspaceView !== view || view.opening !== opening) return;
       state.files.set(path, { path, text, revision, savedText: text });
@@ -289,8 +287,6 @@ async function openFile(view, path) {
     loadMonaco();
   } catch (error) {
     if (workspaceView === view && view.opening === opening) show("file-open-error", error.message);
-  } finally {
-    if (workspaceView === view && view.opening === opening) show("editor-empty", "Open a text file from the explorer.");
   }
 }
 

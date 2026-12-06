@@ -165,6 +165,7 @@ function newConversationState() {
     draft: "",
     turns: [],
     events: [],
+    queued: [],
     approvals: new Map(),
   };
 }
@@ -390,6 +391,14 @@ function turnRunning(state) {
   return Boolean(state.starting || (state.sessionId && !terminalStatuses.has(state.status)));
 }
 
+function dispatchQueuedTurn(view, state) {
+  if (view !== nativeView || currentConversation() !== state) return;
+  if (!state.queued?.length || turnRunning(state)) return;
+  const next = state.queued.shift();
+  refreshNativeControls(state);
+  startNativeTurn(view, state, next, {});
+}
+
 function nativeDetail(detail) {
   return typeof detail === "string" ? detail : detail == null ? "" : JSON.stringify(detail, null, 2);
 }
@@ -411,16 +420,20 @@ function refreshNativeControls(state) {
   const running = turnRunning(state);
   element("native-new").disabled = running && !state.needsTranscript;
   element("native-stop").disabled = !running || !state.sessionId || state.status === "cancelling" || state.stopping;
-  element("native-send").disabled = running || state.needsTranscript || !nativeView.available;
+  element("native-send").disabled = state.needsTranscript || !nativeView.available;
   element("native-conversations").disabled = state.starting;
-  element("native-question").readOnly = running;
+  element("native-question").readOnly = !nativeView.available;
   element("native-context-kind").disabled = running;
-  element("native-send").textContent = state.conversationId ? "Continue conversation" : "Send";
+  element("native-send").textContent = running ? "Queue"
+    : state.conversationId ? "Continue conversation" : "Send";
   const status = state.status === "running" ? `${nativeView.mindName} is working…` : nativeLabels[state.status];
   show("native-status", state.starting ? "Starting…" : status
     || (nativeView.available ? "" : "Choose an available CLI runtime."));
   show("native-error", state.error);
-  show("native-capture", state.capture || "Exchanges are saved to memory.");
+  const queued = state.queued?.length || 0;
+  show("native-capture", queued
+    ? `${queued} message${queued > 1 ? "s" : ""} queued — will send when this turn finishes.`
+    : state.capture || "Exchanges are saved to memory.");
 }
 
 function renderNativeScope() {
@@ -614,6 +627,7 @@ async function pollNative(view) {
       window.addWorkbenchNews?.(result.status === "completed" ? "Agent turn finished"
         : result.status === "cancelled" ? "Agent turn stopped" : "Agent turn failed");
       reconcileNativeTranscript(view, state, sessionId);
+      dispatchQueuedTurn(view, state);
     }
     refreshNativeControls(state);
   } catch (error) {
@@ -694,11 +708,20 @@ element("native-form").addEventListener("submit", async (event) => {
   const view = nativeView;
   const state = currentConversation();
   const question = element("native-question").value;
-  if (!state || state.needsTranscript || turnRunning(state) || !view.available) return;
+  if (!state || state.needsTranscript || !view.available) return;
   if (!question.trim() && !nativeAttachments.items.length) {
     state.error = "Enter a message.";
     refreshNativeControls(state);
     element("native-question").focus();
+    return;
+  }
+  if (turnRunning(state) || state.starting) {
+    // Queue the message to dispatch automatically when the current turn finishes.
+    state.queued.push(question);
+    state.draft = "";
+    element("native-question").value = "";
+    nativeAttachments.clear();
+    refreshNativeControls(state);
     return;
   }
   const context = element("native-context-kind");

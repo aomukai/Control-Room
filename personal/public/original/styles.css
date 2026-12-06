@@ -884,42 +884,6 @@ html, body {
     background: var(--bg-dark);
 }
 
-#editor-placeholder {
-    position: absolute;
-    inset: 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    text-align: center;
-    color: var(--text-secondary);
-}
-
-#editor-placeholder.hidden {
-    display: none;
-}
-
-.placeholder-text h2 {
-    font-size: 24px;
-    font-weight: 300;
-    margin-bottom: 12px;
-    color: var(--text-primary);
-}
-
-.placeholder-text p {
-    font-size: 14px;
-    margin-bottom: 8px;
-}
-
-.placeholder-text .shortcut {
-    font-size: 12px;
-    color: var(--text-secondary);
-    background: var(--bg-lighter);
-    padding: 4px 12px;
-    border-radius: 4px;
-    display: inline-block;
-    margin-top: 8px;
-}
-
 .prep-placeholder {
     max-width: 680px;
     margin: 0 auto;
@@ -9244,18 +9208,6 @@ body.no-project #chat-panel,
 body.no-project #workbench-view,
 body.no-project .project-context-badge {
     display: none !important;
-}
-
-body.no-project #editor-placeholder {
-    display: flex !important;
-}
-
-body.no-project #editor-placeholder .placeholder-text h2 {
-    color: var(--text-primary);
-}
-
-body.no-project #editor-placeholder .placeholder-text p {
-    color: var(--text-secondary);
 }
 
 .no-project-hint {
