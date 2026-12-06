@@ -12,10 +12,10 @@ APP_PATHS = [
     "README.md", "AGENTS.md", "run.sh", "run.bat", "service.py", "setup.sh",
     "requirements.txt", "package.json", "package-lock.json", "personal", "control-room-memory-worker",
     "docs/architecture/CONTINUITY.md", "docs/architecture/IDENTITY-AND-CORES.md",
-    "legacy/writing-ide/src/main/resources/public/styles.css",
-    "legacy/writing-ide/src/main/resources/public/audio",
-    "legacy/writing-ide/src/main/resources/public/assets/icons",
-    "legacy/writing-ide/assets/icons", "legacy/writing-ide/node_modules/lucide/LICENSE",
+    "personal/public/original/styles.css",
+    "personal/public/original/audio",
+    "personal/public/original/assets/icons",
+    "personal/public/original/icons",
 ]
 STORE_MODULES = ("__init__.py", "store.py", "retrieval.py", "memory.py")
 

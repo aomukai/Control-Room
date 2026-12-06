@@ -1,4 +1,4 @@
-// Ported from the original Workbench widget module in legacy/writing-ide.
+// Ported from the original Workbench widget module.
 (function() {
     'use strict';
 

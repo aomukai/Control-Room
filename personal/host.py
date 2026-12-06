@@ -21,8 +21,8 @@ from pairing import CHALLENGE, COOKIE_LIFETIME, OPERATOR_ERROR, Pairing
 from widget_layout import route as widget_layout_route
 
 PUBLIC = Path(__file__).resolve().parent / "public"
-ORIGINAL_PUBLIC = PUBLIC.parents[1] / "legacy/writing-ide/src/main/resources/public"
-ORIGINAL_ASSETS = PUBLIC.parents[1] / "legacy/writing-ide/assets"
+ORIGINAL_PUBLIC = PUBLIC / "original"
+ORIGINAL_ASSETS = PUBLIC / "original"
 ORIGINAL_MEDIA = re.compile(r"(?:assets/icons/[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+\.svg|audio/[a-zA-Z0-9_-]+\.mp3)")
 MONACO = PUBLIC.parents[1] / "node_modules/monaco-editor/min/vs"
 MONACO_PREFIX = "/vendor/monaco/vs/"
