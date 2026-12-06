@@ -7,7 +7,7 @@ The product decision on 3 December 2026 supersedes the multiple-store selector a
 | Question | Current answer |
 | --- | --- |
 | What persists across cards? | The named mind, its local transcript and sealed experiences. Core cards hold execution settings. The original interaction keeps a snapshot when a card is edited. |
-| How does a new core orient itself? | In Oh My Pi Workbench chat, the entire system instruction is “You are {name}.” The core decides when to search by words or inspect a memory ID. The host records receipts for results it supplied. The IDE retains the runtime’s coding instructions. |
+| How does a new core orient itself? | In Oh My Pi Workbench chat, the entire system instruction is “You are {name}. Figure the rest out on your own.” The core decides when to search by words or inspect a memory ID. The host records receipts for results it supplied. The IDE retains the runtime’s coding instructions. |
 | What happens to a session? | The host can reopen a compatible native thread or start a new one. Threads remain bound to the runtime, workspace, account, identity and relevant settings. Cross-runtime continuity comes from recalling experiences. |
 | How does a cloud card obtain memory? | The user sees the destination when selecting the card. Temporary access is limited to that selection. A remembered decision is tied to the card and destination. A separate card has its own decision. |
 | What happens to existing installations? | One-time setup can adopt a personal store in place. An archived store retains its original files. Its UI, reads, writes and background work are outside the chosen mind. A newly named mind can read adopted history even when a legacy native session has an incompatible binding. |

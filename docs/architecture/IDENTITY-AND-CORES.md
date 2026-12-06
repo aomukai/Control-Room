@@ -1,5 +1,7 @@
 # Mycelium OS — Identity, Interchangeable Cores and Cognitive Continuity
 
+> **Historical record.** This is the original identity-and-cores research proposal, preserved for provenance. It predates the shipped implementation; the current architecture decision is documented in [CONTINUITY.md](CONTINUITY.md).
+
 ## 1. Fundamental Architectural Decision
 
 Mycelium OS should move away from Control Room's original concept of individually configured agents with prescribed personalities, roles and behavioural characteristics.

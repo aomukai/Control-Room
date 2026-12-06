@@ -1,5 +1,7 @@
 # Native agent runtimes inside the Control Room IDE
 
+_Historical record: describes the original Java/Javalin Control Room (pinned revision a27e61b, Dec 2026), superseded by the personal implementation in `personal/`. Kept for provenance._
+
 **Use a local Codex app-server child over stdio for the interactive IDE.** A custom client owns the conversation view, approval UI and Monaco integration. Codex owns the agent session, its working context, native tools, sandbox, command execution, permission decisions and turn lifecycle. Microsoft documents Monaco as a browser editor with its own model/URI and language-provider APIs. It lacks the VS Code extension host expected by ordinary VS Code extensions. Use the experience as a design reference and the documented protocol as the integration point. [OpenAI app-server](https://developers.openai.com/codex/app-server) · [Monaco FAQ and models](https://github.com/microsoft/monaco-editor#faq)
 
 ## Interfaces checked

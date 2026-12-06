@@ -1,5 +1,7 @@
 # Verification record
 
+_Historical record: describes the original Java/Javalin Control Room (pinned revision a27e61b, Dec 2026), superseded by the personal implementation in `personal/`. Kept for provenance._
+
 3 December 2026, Asia/Tokyo. The product decisions are in the [assessment](ASSESSMENT.md). This record distinguishes exercised behavior, code inspection and proposed acceptance tests.
 
 ## Control Room checkout, build and browser

@@ -1,5 +1,7 @@
 # Control Room implementation audit
 
+_Historical record: describes the original Java/Javalin Control Room (pinned revision a27e61b, Dec 2026), superseded by the personal implementation in `personal/`. Kept for provenance._
+
 [Decision and roadmap](ASSESSMENT.md) · [Runtime study](CODEX.md) · [Observed checks](EVIDENCE.md)
 
 ## Shape of the application
