@@ -84,6 +84,9 @@ __pycache__/
 *.py[cod]
 
 # -------------------------
-# Retired projects (not part of Control Room)
+# Retired projects — but the web app serves its stylesheet, icons and audio from
+# legacy/writing-ide via /original/ (see personal/host.py ORIGINAL_PUBLIC). Those
+# specific assets are force-added (git add -f) and stay tracked; everything else
+# under legacy/ (voice models, Java source, node_modules) is ignored.
 # -------------------------
 legacy/
