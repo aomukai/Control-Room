@@ -4,13 +4,22 @@ Name your personal AI and grow its memory through conversation. That name become
 
 ## Start your mind
 
-Download the [latest Linux release](https://github.com/aomukai/Control-Room/releases/latest) and unpack it, or clone the repository. Then run `./setup.sh` once to install dependencies. The memory store is bundled under `dependencies/mycelium/`, so no separate checkout is needed.
+Download the [latest release](https://github.com/aomukai/Control-Room/releases/latest) and unpack it, or clone the repository. On Linux run `./setup.sh` once to install dependencies; on Windows run `setup.bat`. The memory store is bundled under `dependencies/mycelium/`, so no separate checkout is needed.
 
 For a foreground session, run the launcher and open the private loopback link it prints. The browser is then paired with this installation.
 
 ```sh
 ./run.sh
 ```
+
+On Windows the equivalent launchers are:
+
+```bat
+setup.bat
+run.bat
+```
+
+`setup.bat` creates a Python virtual environment and installs the Python and npm dependencies (it needs Python 3.10+ and Node.js on `PATH`). `run.bat` starts the server the same way `run.sh` does. Native agent runtimes use Linux Bubblewrap and are Linux-only; the chat, memory and IDE surfaces work on Windows.
 
 Choose **Start a mind**, give it a name, and choose its conversation core. You can enable background memory writing during setup or later in Settings. The IDE can use the conversation core when it supports coding, or you can choose a separate coding card. If you’re upgrading an installation that already has saved memory stores, choose which one to keep using, or explicitly start with empty memory. Setup runs once. Other historical stores stay on disk and outside the running mind. The Laboratory is a separate project.
 
@@ -94,7 +103,7 @@ To build a bundle from a development checkout, run:
 python3 tools/package.py --mycelium-source /path/to/Mycelium control-room.tar.gz
 ```
 
-Use Python 3.10+ on Linux, NumPy, Linux Bubblewrap for native agents, local Monaco assets, and a compatible Mycelium CPU Store checkout as the storage dependency. The launcher discovers a sibling `Mycelium/` or `~/Ninereeds/Mycelium` and prefers its virtual environment. Use `--mycelium-source` or `CONTROL_ROOM_MYCELIUM_SOURCE` for a different checkout. `CONTROL_ROOM_PYTHON` selects an interpreter. Windows uses the WSL launcher.
+Use Python 3.10+ (Linux or Windows), NumPy, local Monaco assets, and a compatible Mycelium CPU Store checkout as the storage dependency. Linux native agents additionally require Bubblewrap. The launcher discovers a sibling `Mycelium/`, `~/Ninereeds/Mycelium` or, on Windows, `%USERPROFILE%\Ninereeds\Mycelium`, and prefers its virtual environment. Use `--mycelium-source` or `CONTROL_ROOM_MYCELIUM_SOURCE` for a different checkout. `CONTROL_ROOM_PYTHON` selects an interpreter.
 
 From a fresh checkout, install the editor assets and the pinned Oh My Pi Workbench SDK. The SDK runs under Bun 1.4.4 or later. The standalone Linux `omp` executable also supplies Bun.
 
