@@ -86,7 +86,7 @@ To import a ChatGPT.com conversation, use **Import a ChatGPT conversation** in W
 
 ## Installation and recovery
 
-For the Linux source bundle, download the [latest release](https://github.com/aomukai/Control-Room/releases/latest), unpack the archive and run `./setup.sh`, then `./run.sh`. Setup needs Python 3.10+ with venv, Node.js and npm, and network access to install the Python and JavaScript dependencies. The bundle includes the website, web server, remote worker and Mycelium CPU reader/writer. Install your chosen model runtime separately. Native agents on Linux require Bubblewrap. Use the service command above to keep the site running after login.
+For the Linux source bundle, download the [latest release](https://github.com/aomukai/Control-Room/releases/latest), unpack the archive and run `./setup.sh`, then `./run.sh`. For Windows, download the `-windows.zip` bundle and run `setup.bat` once (installs the Python and npm dependencies), then `run.bat`. Setup needs Python 3.10+ with venv, Node.js and npm, and network access to install the Python and JavaScript dependencies. The bundle includes the website, web server, remote worker and Mycelium CPU reader/writer. Install your chosen model runtime separately. Native agents on Linux require Bubblewrap. Use the service command above to keep the site running after login.
 
 To build a bundle from a development checkout, run:
 
