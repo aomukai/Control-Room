@@ -2,7 +2,7 @@
 
 > **Revision described:** `bb59a1f` (branch `docs/self-map-external-seat`), read as a working
 > tree with deltas: `personal/acp_runtime.py` modified `+28` (uncommitted, not this author's),
-> `.zvec-grep/` untracked. `origin/main` = `3f202a1`.
+> `.zvec-grep/` untracked. `origin/main` was `3f202a1` at the time of reading (it has advanced since).
 > **Ledger commit:** `5a81605` — introduced there, merged via PR #8. A commit cannot name itself:
 > its message is part of the object it would name. So it is pinned externally instead — by the
 > merge PR (#8; the superseded #7 is closed, its base branch deleted) and by the annotated tag
