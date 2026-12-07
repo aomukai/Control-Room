@@ -3,10 +3,11 @@
 > **Revision described:** `bb59a1f` (branch `docs/self-map-external-seat`), read as a working
 > tree with deltas: `personal/acp_runtime.py` modified `+28` (uncommitted, not this author's),
 > `.zvec-grep/` untracked. `origin/main` = `3f202a1`.
-> **Ledger commit:** *not embedded.* A commit cannot contain its own hash; this document
-> therefore refuses to self-reference. The commit that introduces this file records its own SHA
-> in its commit message and in the PR body. The pin above is the honest one: it names the exact
-> tree the evidence was read from.
+> **Ledger commit:** `5a81605` — introduced there, merged via PR #8. A commit cannot name itself:
+> its message is part of the object it would name. So it is pinned externally instead — by the
+> merge PR (#8; the superseded #7 is closed, its base branch deleted) and by the annotated tag
+> `ledger-5a81605`. The pin above is the honest one: it names the exact tree the evidence was
+> read from.
 > **Author seat:** *resident* — inside the `bwrap` sandbox the application spawns for this turn
 > (`/proc/1` is the sandbox invocation; the data root is not mounted in it).
 >
