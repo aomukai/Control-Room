@@ -460,6 +460,11 @@ class ACPRuntime(Runtime):
                     diff = "".join(unified_diff(before.splitlines(True), after.splitlines(True), "a/"+path, "b/"+path))
                     session.capture_diff = session.capture_diff or bool(diff)
                     session.emit("diff", text=diff[:32000], truncated=len(diff)>32000)
+        elif kind == "usage_update":
+            from native_runtime import _usage_tokens
+            tokens = _usage_tokens(update) or _usage_tokens(update.get("usage"))
+            if tokens is not None:
+                session.emit("usage", **tokens)
 
 
 class OmpWorkbenchRuntime(ACPRuntime):
