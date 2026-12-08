@@ -230,7 +230,6 @@ function changeNativeScope() {
     element("native-scope").removeAttribute("title");
     element("native-runtime-control").hidden = true;
     element("native-plan-control").hidden = true;
-    element("native-configured-model").hidden = true;
     element("native-panel").hidden = true;
     element("native-question").value = "";
     for (const id of ["native-history", "native-approvals", "native-activity"]) element(id).replaceChildren();
@@ -265,9 +264,6 @@ function changeNativeScope() {
   show("native-scope", scopeLabel);
   element("native-scope").title = scopeLabel;
   element("native-runtime-control").hidden = false;
-  const configuredModel = !model && runtime?.model;
-  element("native-configured-model").hidden = !configuredModel;
-  show("native-configured-model", configuredModel || "");
   element("native-plan-control").hidden = runtimeId !== "codex" || !planModels.length;
   const composerLabel = `Message to ${mindDisplayName()}`;
   show("native-question-label", composerLabel);
@@ -571,7 +567,8 @@ function renderActivityStrip(state) {
   const running = turnRunning(state);
   const tools = state.turnTools || 0;
   const memories = state.turnMemories || 0;
-  strip.hidden = !(running || tools || memories);
+  const status = (element("native-status")?.textContent || "").trim();
+  strip.hidden = !(running || tools || memories || status);
   strip.classList.toggle("is-running", running);
   show("native-strip-tools", String(tools));
   show("native-strip-memories", String(memories));

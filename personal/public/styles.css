@@ -192,6 +192,9 @@ body[data-has-mind="false"] #mind-setup-heading { margin-bottom: 1.25rem; }
 .native-activity-strip .strip-item { display: inline-flex; align-items: center; gap: .3rem; }
 .native-activity-strip .strip-item b { color: var(--text-bright); font-variant-numeric: tabular-nums; }
 .native-activity-strip .strip-icon { width: 14px; height: 14px; opacity: .85; }
+.native-activity-strip .strip-status { color: var(--muted); white-space: nowrap; }
+.native-activity-strip.is-running .strip-status { color: var(--text-bright); }
+.native-activity-strip .strip-status:empty { display: none; }
 .native-activity-strip .strip-last { margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 48%; font-size: .74rem; }
 .native-activity-strip .strip-last:empty { display: none; }
 .native-activity-strip .strip-pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--accent-color); flex: 0 0 auto; }

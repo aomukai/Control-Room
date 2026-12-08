@@ -583,7 +583,6 @@
                         <option value="codex">Codex</option>
                       </select>
                     </div>
-                    <span id="native-configured-model" class="runtime-model" hidden></span>
                     <div id="native-plan-control" hidden>
                       <label class="sr-only" for="native-plan-model">Codex model</label>
                       <select id="native-plan-model">
@@ -601,7 +600,6 @@
                     <button type="button" id="native-new">New conversation</button>
                     <button type="button" id="native-stop" disabled>Stop</button>
                     <button type="button" id="native-yolo" aria-pressed="false" title="Approve every agent request automatically">Auto-approve: off</button>
-                    <p id="native-status" class="status" role="status"></p>
                   </div>
                   <p class="error" id="native-runtime-error" role="alert"></p>
                   <p class="error" id="native-history-error" role="alert"></p>
@@ -618,6 +616,7 @@
                   </div>
                   <div id="native-activity-strip" class="native-activity-strip" role="status" aria-live="polite" hidden>
                     <span class="strip-pulse" aria-hidden="true"></span>
+                    <span id="native-status" class="strip-status"></span>
                     <span class="strip-item" title="Tool calls this turn">
                       <svg class="strip-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.6v2.6M12 18.8v2.6M4.7 4.7l1.8 1.8M17.5 17.5l1.8 1.8M2.6 12h2.6M18.8 12h2.6M4.7 19.3l1.8-1.8M17.5 6.5l1.8-1.8"/></svg>
                       Tool calls <b id="native-strip-tools">0</b>
