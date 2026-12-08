@@ -168,6 +168,11 @@ function newConversationState() {
     events: [],
     queued: [],
     approvals: new Map(),
+    turnTools: 0,
+    turnMemories: 0,
+    turnLast: "",
+    seenToolIds: new Set(),
+    seenMemoryIds: new Set(),
   };
 }
 
@@ -400,6 +405,44 @@ function dispatchQueuedTurn(view, state) {
   startNativeTurn(view, state, next, {});
 }
 
+async function steerNativeTurn(view, state, question) {
+  if (!question.trim()) {
+    state.error = "Enter a message.";
+    refreshNativeControls(state);
+    element("native-question").focus();
+    return;
+  }
+  // An attachment can't ride a mid-turn steer; queue it as a normal follow-up.
+  if (nativeAttachments.items.length) {
+    state.queued.push(question);
+    state.draft = "";
+    element("native-question").value = "";
+    nativeAttachments.clear();
+    refreshNativeControls(state);
+    return;
+  }
+  state.error = "";
+  refreshNativeControls(state);
+  try {
+    await request(`${view.base}/${encodeURIComponent(state.sessionId)}/steer`, { body: { message: question } });
+    if (view === nativeView && currentConversation() === state) {
+      state.turns.push({ steered: question });
+      renderNativeTranscript(state);
+    }
+  } catch (error) {
+    // The runtime can't steer (or the turn just ended): queue for the next turn.
+    state.queued.push(question);
+    if (error.status && error.status !== 400 && error.status !== 404) state.error = error.message;
+  } finally {
+    if (view === nativeView && currentConversation() === state) {
+      state.draft = "";
+      element("native-question").value = "";
+      nativeAttachments.clear();
+      refreshNativeControls(state);
+    }
+  }
+}
+
 function nativeDetail(detail) {
   return typeof detail === "string" ? detail : detail == null ? "" : JSON.stringify(detail, null, 2);
 }
@@ -425,8 +468,10 @@ function refreshNativeControls(state) {
   element("native-conversations").disabled = state.starting;
   element("native-question").readOnly = !nativeView.available;
   element("native-context-kind").disabled = running;
-  element("native-send").textContent = running ? "Queue"
+  element("native-send").textContent = running ? "Steer"
     : state.conversationId ? "Continue conversation" : "Send";
+  element("native-send").title = running
+    ? "Send into the running turn — it lands at the model's next step" : "";
   const status = state.status === "running" ? `${nativeView.mindName} is working…` : nativeLabels[state.status];
   show("native-status", state.starting ? "Starting…" : status
     || (nativeView.available ? "" : "Choose an available CLI runtime."));
@@ -434,7 +479,9 @@ function refreshNativeControls(state) {
   const queued = state.queued?.length || 0;
   show("native-capture", queued
     ? `${queued} message${queued > 1 ? "s" : ""} queued — will send when this turn finishes.`
+    : running ? "Sending steers the running turn — it lands at its next step."
     : state.capture || "Exchanges are saved to memory.");
+  renderActivityStrip(state);
 }
 
 function renderNativeScope() {
@@ -465,6 +512,10 @@ function renderApprovals(state) {
 
 function addNativeTurn(turn) {
   const history = element("native-history");
+  if (turn.steered !== undefined) {
+    history.append(block("You · steered into the running turn", turn.steered, "chat-message user steered", "div", { markdown: true }));
+    return;
+  }
   if (turn.question !== undefined) history.append(block("You", turn.question, "chat-message user", "div", { markdown: true }));
   const runtime = runtimeOptions.find(({ id }) => id === nativeView?.runtimeId)?.name || "Agent";
   const source = turn.core === "codex-native" ? "Codex" : turn.core || runtime;
@@ -499,6 +550,19 @@ function showNativeActivity(event) {
   item.prepend(stamp);
   if (event.type === "diff") item.lastElementChild.classList.add("diff-text");
   element("native-activity").append(item);
+}
+
+function renderActivityStrip(state) {
+  const strip = element("native-activity-strip");
+  if (!strip) return;
+  const running = turnRunning(state);
+  const tools = state.turnTools || 0;
+  const memories = state.turnMemories || 0;
+  strip.hidden = !(running || tools || memories);
+  strip.classList.toggle("is-running", running);
+  show("native-strip-tools", String(tools));
+  show("native-strip-memories", String(memories));
+  show("native-strip-last", running ? (state.turnLast || "starting…") : "");
 }
 
 function addApproval(view, state, approval) {
@@ -568,6 +632,18 @@ function applyNativeEvent(view, state, event) {
     case "diff":
       state.events.push(event);
       showNativeActivity(event);
+      if (event.type === "tool") {
+        if (event.id && !state.seenToolIds.has(event.id)) {
+          state.seenToolIds.add(event.id);
+          state.turnTools += 1;
+        }
+        if (event.category === "memory" && event.id && !state.seenMemoryIds.has(event.id)) {
+          state.seenMemoryIds.add(event.id);
+          state.turnMemories += 1;
+        }
+        if (event.name) state.turnLast = event.name;
+      }
+      renderActivityStrip(state);
       break;
     case "approval": {
       if (!state.approvals.has(event.requestId)) {
@@ -576,6 +652,10 @@ function applyNativeEvent(view, state, event) {
       }
       break;
     }
+    case "steer":
+      state.turnLast = event.status === "sent" ? "steered a message" : `steer: ${event.status}`;
+      renderActivityStrip(state);
+      break;
     case "capture":
       state.capture = event.state === "failed"
         ? (event.message || "Agent memory capture failed.")
@@ -717,12 +797,10 @@ element("native-form").addEventListener("submit", async (event) => {
     return;
   }
   if (turnRunning(state) || state.starting) {
-    // Queue the message to dispatch automatically when the current turn finishes.
-    state.queued.push(question);
-    state.draft = "";
-    element("native-question").value = "";
-    nativeAttachments.clear();
-    refreshNativeControls(state);
+    // Steer the running turn: the message lands at the model's next step,
+    // like Codex. Falls back to queueing when the runtime can't steer or
+    // attachments are attached.
+    await steerNativeTurn(view, state, question);
     return;
   }
   const context = element("native-context-kind");
@@ -770,6 +848,11 @@ async function startNativeTurn(view, previous, question, { editorContext, fresh 
   previous.starting = true;
   previous.error = "";
   if (!fresh) previous.capture = "";
+  previous.turnTools = 0;
+  previous.turnMemories = 0;
+  previous.turnLast = "";
+  previous.seenToolIds = new Set();
+  previous.seenMemoryIds = new Set();
   refreshNativeControls(previous);
   try {
     const route = nativeMemoryRoute(view);
