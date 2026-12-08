@@ -69,6 +69,31 @@ SECRET_PATTERN = re.compile(
 )
 
 
+def _usage_tokens(payload):
+    """Pull input/output token counts from a runtime usage payload, tolerating
+    camelCase (ACP/OMP) and snake_case (Codex app-server) spellings, and looking
+    one level into a nested usage object."""
+    if not isinstance(payload, dict):
+        return None
+
+    def pick(source, *names):
+        for name in names:
+            value = source.get(name)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                return int(value)
+        return None
+
+    for candidate in (payload, payload.get("usage"), payload.get("token_usage"),
+                      payload.get("tokenUsage"), payload.get("last_token_usage")):
+        if not isinstance(candidate, dict):
+            continue
+        up = pick(candidate, "inputTokens", "input_tokens")
+        down = pick(candidate, "outputTokens", "output_tokens")
+        if up is not None or down is not None:
+            return {"input": up or 0, "output": down or 0}
+    return None
+
+
 def _text(value, maximum=2000):
     return value[:maximum] if isinstance(value, str) else ""
 
@@ -1065,6 +1090,9 @@ class Runtime:
             if not session.approvals and session.status == "approval":
                 session.set_status("running")
         elif method == "turn/completed" and isinstance(params.get("turn"), dict):
+            tokens = _usage_tokens(params["turn"]) or _usage_tokens(params)
+            if tokens is not None:
+                session.emit("usage", **tokens)
             status = params["turn"].get("status")
             for item in params["turn"].get("items") or ():
                 if isinstance(item, dict) and item.get("type") == "agentMessage":

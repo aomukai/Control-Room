@@ -170,6 +170,8 @@ function newConversationState() {
     approvals: new Map(),
     turnTools: 0,
     turnMemories: 0,
+    turnIn: 0,
+    turnOut: 0,
     turnLast: "",
     seenToolIds: new Set(),
     seenMemoryIds: new Set(),
@@ -612,6 +614,10 @@ function renderActivityStrip(state) {
   strip.classList.toggle("is-running", running);
   show("native-strip-tools", String(tools));
   show("native-strip-memories", String(memories));
+  show("native-strip-in", String(state.turnIn || 0));
+  show("native-strip-out", String(state.turnOut || 0));
+  const tokenItem = element("native-strip-tokens");
+  if (tokenItem) tokenItem.hidden = !(state.turnIn || state.turnOut);
   show("native-strip-last", running ? (state.turnLast || "starting…") : "");
 }
 
@@ -706,6 +712,11 @@ function applyNativeEvent(view, state, event) {
     }
     case "steer":
       state.turnLast = event.status === "sent" ? "steered a message" : `steer: ${event.status}`;
+      renderActivityStrip(state);
+      break;
+    case "usage":
+      state.turnIn = event.input || 0;
+      state.turnOut = event.output || 0;
       renderActivityStrip(state);
       break;
     case "capture":
@@ -905,6 +916,8 @@ async function startNativeTurn(view, previous, question, { editorContext, fresh 
   if (!fresh) previous.capture = "";
   previous.turnTools = 0;
   previous.turnMemories = 0;
+  previous.turnIn = 0;
+  previous.turnOut = 0;
   previous.turnLast = "";
   previous.seenToolIds = new Set();
   previous.seenMemoryIds = new Set();
