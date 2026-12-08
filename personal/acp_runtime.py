@@ -37,6 +37,35 @@ def _tool_name(update):
     return "Agent tool"
 
 
+def _tool_category(update):
+    """A coarse bucket for a tool call, for the live activity counter.
+
+    ACP surfaces a built-in ``kind`` (read/edit/execute/search/fetch/think/…),
+    but MCP tools — the ``mind_memory`` recall server and ``zvec_grep`` search —
+    arrive as ``other``, so sniff the title and raw input as well. Best-effort
+    by design: the strip still counts every call; the category only decides the
+    icon (memory/search/edit/run/read/other)."""
+    kind = str(update.get("kind") or "").strip().lower()
+    title = str(update.get("title") or "").strip().lower()
+    raw = update.get("rawInput")
+    try:
+        raw_text = json.dumps(raw, ensure_ascii=False).lower() if raw is not None else ""
+    except (TypeError, ValueError, RecursionError):
+        raw_text = ""
+    haystack = f"{title} {raw_text}"
+    if "mind_memory" in haystack or "recall" in haystack:
+        return "memory"
+    if kind == "search" or any(token in haystack for token in ("zvec", "grep", "search", "glob", "find")):
+        return "search"
+    if kind == "edit" or any(token in haystack for token in ("write", "edit", "patch", "apply")):
+        return "edit"
+    if kind == "execute" or any(token in haystack for token in ("bash", "shell", "run", "exec")):
+        return "run"
+    if kind == "read" or "read" in haystack:
+        return "read"
+    return "other"
+
+
 def _tool_detail(update):
     """A one-line detail (paths + arguments) for the activity panel."""
     parts = []
@@ -340,7 +369,7 @@ class ACPRuntime(Runtime):
             state = str(update.get("status") or "in_progress")[:64]
             if tool_id in session.capture_tools or len(session.capture_tools) < MAX_EVENTS:
                 session.capture_tools[tool_id] = ("dynamicToolCall", state if state in {"pending","in_progress","completed","failed"} else "running")
-            session.emit("tool", id=tool_id, name=_tool_name(update), detail=_tool_detail(update), status=state)
+            session.emit("tool", id=tool_id, name=_tool_name(update), detail=_tool_detail(update), status=state, category=_tool_category(update))
             for item in update.get("content") or ():
                 if item.get("type") == "diff":
                     # ACP provides before/after text. Present the actual unified diff.

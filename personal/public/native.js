@@ -168,6 +168,11 @@ function newConversationState() {
     events: [],
     queued: [],
     approvals: new Map(),
+    turnTools: 0,
+    turnMemories: 0,
+    turnLast: "",
+    seenToolIds: new Set(),
+    seenMemoryIds: new Set(),
   };
 }
 
@@ -435,6 +440,7 @@ function refreshNativeControls(state) {
   show("native-capture", queued
     ? `${queued} message${queued > 1 ? "s" : ""} queued — will send when this turn finishes.`
     : state.capture || "Exchanges are saved to memory.");
+  renderActivityStrip(state);
 }
 
 function renderNativeScope() {
@@ -499,6 +505,19 @@ function showNativeActivity(event) {
   item.prepend(stamp);
   if (event.type === "diff") item.lastElementChild.classList.add("diff-text");
   element("native-activity").append(item);
+}
+
+function renderActivityStrip(state) {
+  const strip = element("native-activity-strip");
+  if (!strip) return;
+  const running = turnRunning(state);
+  const tools = state.turnTools || 0;
+  const memories = state.turnMemories || 0;
+  strip.hidden = !(running || tools || memories);
+  strip.classList.toggle("is-running", running);
+  show("native-strip-tools", String(tools));
+  show("native-strip-memories", String(memories));
+  show("native-strip-last", running ? (state.turnLast || "starting…") : "");
 }
 
 function addApproval(view, state, approval) {
@@ -568,6 +587,18 @@ function applyNativeEvent(view, state, event) {
     case "diff":
       state.events.push(event);
       showNativeActivity(event);
+      if (event.type === "tool") {
+        if (event.id && !state.seenToolIds.has(event.id)) {
+          state.seenToolIds.add(event.id);
+          state.turnTools += 1;
+        }
+        if (event.category === "memory" && event.id && !state.seenMemoryIds.has(event.id)) {
+          state.seenMemoryIds.add(event.id);
+          state.turnMemories += 1;
+        }
+        if (event.name) state.turnLast = event.name;
+      }
+      renderActivityStrip(state);
       break;
     case "approval": {
       if (!state.approvals.has(event.requestId)) {
@@ -770,6 +801,11 @@ async function startNativeTurn(view, previous, question, { editorContext, fresh 
   previous.starting = true;
   previous.error = "";
   if (!fresh) previous.capture = "";
+  previous.turnTools = 0;
+  previous.turnMemories = 0;
+  previous.turnLast = "";
+  previous.seenToolIds = new Set();
+  previous.seenMemoryIds = new Set();
   refreshNativeControls(previous);
   try {
     const route = nativeMemoryRoute(view);

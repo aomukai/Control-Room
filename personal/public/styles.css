@@ -187,6 +187,18 @@ body[data-has-mind="false"] #mind-setup-heading { margin-bottom: 1.25rem; }
 .activity-expand input { margin: 0; }
 #native-activity .activity-entry .memory-text { display: none; }
 #native-activity.show-detail .activity-entry .memory-text { display: block; white-space: pre-wrap; }
+.native-activity-strip { display: flex; align-items: center; gap: .8rem; padding: .32rem .6rem; margin: 0 0 .4rem; border: 1px solid var(--border-color); border-radius: 6px; color: var(--muted); font-size: .78rem; }
+.native-activity-strip[hidden] { display: none; }
+.native-activity-strip .strip-item { display: inline-flex; align-items: center; gap: .3rem; }
+.native-activity-strip .strip-item b { color: var(--text-bright); font-variant-numeric: tabular-nums; }
+.native-activity-strip .strip-icon { width: 14px; height: 14px; opacity: .85; }
+.native-activity-strip .strip-last { margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 48%; font-size: .74rem; }
+.native-activity-strip .strip-last:empty { display: none; }
+.native-activity-strip .strip-pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--accent-color); flex: 0 0 auto; }
+.native-activity-strip:not(.is-running) .strip-pulse { display: none; }
+.native-activity-strip.is-running .strip-pulse { animation: strip-pulse 1.1s ease-in-out infinite; }
+@keyframes strip-pulse { 0%, 100% { opacity: .35; transform: scale(.8); } 50% { opacity: 1; transform: scale(1.15); } }
+@media (prefers-reduced-motion: reduce) { .native-activity-strip.is-running .strip-pulse { animation: none; opacity: .9; } }
 .chat-input-container textarea { margin: 0 0 .4rem; min-height: 60px; max-height: 8rem; }
 .chat-input-actions { align-items: center; justify-content: space-between; }
 .chat-input-actions .status { margin: 0; }
