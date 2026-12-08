@@ -258,12 +258,13 @@ class ACPRuntime(Runtime):
             session.steers.append(text)
             status, pending = session.status, len(session.steers)
             conversation, turn = session.conversation, session.id
-        # Record the steer against the running turn so it survives a reattach
-        # and appears in the durable transcript. Best-effort: the live steer
-        # still reaches the model even if the write fails.
+            offset = len(session.capture_answer() or "")
+        # Record the steer (with the answer position it landed at) against the
+        # running turn, so it survives a reattach and renders in place.
+        # Best-effort: the live steer still reaches the model if the write fails.
         if self._conversations is not None:
             try:
-                self._conversations.record_steer(mycelium_id, conversation, turn, text)
+                self._conversations.record_steer(mycelium_id, conversation, turn, text, offset=offset)
             except (KeyError, OSError, RuntimeError, ValueError, sqlite3.Error):
                 pass
         return {"status": status, "pending": pending}
