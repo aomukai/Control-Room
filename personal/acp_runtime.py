@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import stat
 import time
@@ -58,6 +59,30 @@ def _tool_detail(update):
     elif isinstance(raw, str) and raw.strip():
         parts.append(raw.strip()[:800])
     return "\n".join(parts)[:1600]
+
+
+def _zvec_grep_mcp():
+    """The zvec-grep hybrid code-search MCP server, if its host daemon is running.
+
+    zg (ripgrep + BM25 + vector search) runs as a shared loopback daemon. The
+    sandbox shares the host network (bwrap ``--share-net``), so the agent reaches
+    it over HTTP — the same transport as ``mind_memory``. The server is only
+    advertised when the daemon actually answers a TCP connect, so a stopped
+    daemon never breaks session setup.
+    """
+    host = os.environ.get("CONTROL_ROOM_ZVEC_GREP_HOST", "127.0.0.1")
+    try:
+        port = int(os.environ.get("CONTROL_ROOM_ZVEC_GREP_PORT", "7999"))
+    except ValueError:
+        return None
+    if not (0 < port < 65536) or shutil.which("zg") is None:
+        return None
+    try:
+        with socket.create_connection((host, port), timeout=0.25):
+            pass
+    except OSError:
+        return None
+    return {"type": "http", "name": "zvec_grep", "url": f"http://{host}:{port}/mcp", "headers": []}
 
 
 class ACPRuntime(Runtime):
@@ -237,6 +262,9 @@ class ACPRuntime(Runtime):
                         "args": ["/runtime/recall_stdio.py"],
                         "env": [{"name": "CONTROL_ROOM_RECALL_URL", "value": endpoint}],
                     })
+            zvec = _zvec_grep_mcp()
+            if zvec is not None:
+                mcp.append(zvec)
             setup = {"cwd": "/workspace", "mcpServers": mcp, **self._session_options(session)}
             if session.thread_id:
                 if not (init.get("agentCapabilities") or {}).get("loadSession"):

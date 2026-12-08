@@ -54,6 +54,9 @@ data/*.wav
 *.cache
 *.log
 
+# zvec-grep code-search index (per-workspace, generated; see the zg MCP wiring)
+.zvec-grep/
+
 # -------------------------
 # Logs
 # -------------------------
