@@ -22,7 +22,7 @@ def identity_anchor(identity):
         not isinstance(identity, dict) or not isinstance(identity.get("id"), str)
         or not ID.fullmatch(identity["id"]) or not isinstance(identity.get("name"), str)
     ):
-        raise InputError("Choose a valid Mycelium identity.")
+        raise InputError("Choose a valid mind identity.")
     name = clean_name(identity["name"])
     return f"You are {name}. Figure the rest out on your own."
 

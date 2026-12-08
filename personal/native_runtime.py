@@ -35,11 +35,11 @@ RPC_TIMEOUT = 25
 TURN_TIMEOUT = 90 * 60  # A deliberately long exploration can exceed half an hour; Stop still cancels sooner.
 CANCEL_TIMEOUT = 15
 SETUP_ERROR = (
-    "Could not start isolated Codex. Check that the standalone Codex CLI, "
+    "Could not start the isolated runtime. Check that the runtime CLI, "
     "Bubblewrap, and unprivileged Linux user namespaces are available."
 )
 TURN_ERROR = (
-    "Codex could not complete the turn. Check the isolated host's "
+    "The core could not complete the turn. Check the isolated host's "
     "provider settings and workspace access, then try again."
 )
 SANDBOX_CWD = "/workspace"
@@ -125,7 +125,7 @@ class _AppServer:
         while pending:
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not select.select([], [fd], [], remaining)[1]:
-                raise RuntimeError("Writing to Codex timed out.")
+                raise RuntimeError("Writing to the runtime timed out.")
             try:
                 pending = pending[os.write(fd, pending):]
             except BlockingIOError:
@@ -145,17 +145,17 @@ class _AppServer:
                 continue
             if "method" not in message and message.get("id") == request_id:
                 if "result" not in message:
-                    raise RuntimeError("Codex RPC failed.")
+                    raise RuntimeError("The runtime RPC failed.")
                 return message["result"]
             dispatch(message)
-        raise RuntimeError("Codex RPC timed out.")
+        raise RuntimeError("The runtime RPC timed out.")
 
     def receive(self):
         try:
             return self.inbox.get(timeout=0.15)
         except queue.Empty:
             if self.stopped.is_set():
-                raise RuntimeError("Codex connection closed.") from None
+                raise RuntimeError("The runtime connection closed.") from None
             return None
 
     def terminate(self):
@@ -286,7 +286,7 @@ class _Session:
         ]
         summary = tool_summary + approval_summary
         if self.capture_diff:
-            summary.append("Codex reported workspace changes")
+            summary.append("The runtime reported workspace changes")
         return "; ".join(summary) or None
 
 
@@ -394,7 +394,7 @@ class Runtime:
         if model and not re.fullmatch(r"[a-zA-Z0-9._:/-]{1,128}", model):
             raise ValueError("Set CONTROL_ROOM_CODEX_MODEL to a valid model ID.")
         if effort and effort not in {"none", "minimal", "low", "medium", "high", "xhigh", "max"}:
-            raise ValueError("Set CONTROL_ROOM_CODEX_REASONING_EFFORT to a supported Codex effort.")
+            raise ValueError("Set CONTROL_ROOM_CODEX_REASONING_EFFORT to a supported effort.")
         return endpoint, model, effort
 
     def _conversation_db(self):
@@ -522,7 +522,7 @@ class Runtime:
               *, provider="configured", model=None, editor_context=None, identity=None, core_preset=None,
               effort=None, memory_grant=None):
         if not isinstance(question, str) or not question.strip():
-            raise ValueError("Enter a question for Codex.")
+            raise ValueError("Enter a question.")
         if len(question) > MAX_QUESTION_CHARS:
             raise ValueError(f"Keep the question to {MAX_QUESTION_CHARS:,} characters or fewer.")
         if workspace_id is None and workspace_path is None:
@@ -530,7 +530,7 @@ class Runtime:
             workspace_id = path = ""
         else:
             if not isinstance(workspace_id, str) or not workspace_id or not workspace_path:
-                raise ValueError("Select a granted workspace for Codex.")
+                raise ValueError("Select a granted workspace.")
             try:
                 granted = Path(workspace_path).resolve(strict=True)
             except OSError:
@@ -569,14 +569,14 @@ class Runtime:
         excerpts = [] if identity_text else memory_excerpts(memories)
         with self._lock:
             if self._closing:
-                raise RuntimeError("The Codex runtime is shutting down.")
+                raise RuntimeError("The runtime is shutting down.")
             active = [s for s in self._sessions.values() if s.status not in TERMINAL]
             if path and any(s.path == path for s in active):
-                raise RuntimeError("A Codex turn is still active in this workspace.")
+                raise RuntimeError("A turn is still active in this workspace.")
             if conversation_id and any(s.conversation == conversation_id for s in active):
-                raise RuntimeError("A Codex turn is still active in this conversation.")
+                raise RuntimeError("A turn is still active in this conversation.")
             if len(active) >= MAX_ACTIVE:
-                raise RuntimeError("The Codex runtime is busy. Try again when a turn ends.")
+                raise RuntimeError("The runtime is busy. Try again when a turn ends.")
             for old_id, old in list(self._sessions.items()):
                 if len(self._sessions) < MAX_RETAINED:
                     break
@@ -609,7 +609,7 @@ class Runtime:
                     else:
                         db.execute("INSERT INTO conversation_providers VALUES (?,?)", (conversation_id, route))
             except sqlite3.Error:
-                raise RuntimeError("Could not open the Codex conversation store.") from None
+                raise RuntimeError("Could not open the conversation store.") from None
             session = _Session(uuid.uuid4().hex, *binding, conversation_id, thread_id,
                                provider=provider, model=model, effort=effort, identity_text=identity_text,
                                identity_name=identity["name"] if identity else None,
@@ -647,7 +647,7 @@ class Runtime:
     def _get(self, mycelium, session_id):
         session = self._sessions.get(session_id)
         if session is None or session.mycelium != mycelium:
-            raise ValueError("Unknown Codex turn for this Mycelium.")
+            raise ValueError("Unknown turn for this conversation.")
         return session
 
     def events(self, mycelium_id, session_id, after):
@@ -669,11 +669,11 @@ class Runtime:
         if decision not in ("approve", "decline"):
             raise ValueError("Choose approve or decline.")
         if not isinstance(request_id, str):
-            raise ValueError("This Codex approval is no longer pending.")
+            raise ValueError("This approval is no longer pending.")
         with self._lock:
             session = self._get(mycelium_id, session_id)
             if session.status != "approval" or request_id not in session.approvals:
-                raise ValueError("This Codex approval is no longer pending.")
+                raise ValueError("This approval is no longer pending.")
             rpc_id = session.approvals.pop(request_id)
             session.decisions.append((rpc_id, decision))
             session.capture_approvals["approved" if decision == "approve" else "declined"] += 1
@@ -749,7 +749,7 @@ class Runtime:
                 )
                 thread = setup["thread"]
                 if thread["id"] != session.thread_id:
-                    raise RuntimeError("Codex returned the wrong thread.")
+                    raise RuntimeError("The runtime returned the wrong thread.")
             else:
                 setup = server.call("thread/start", thread_params, dispatch)
                 thread = setup["thread"]
@@ -787,7 +787,7 @@ class Runtime:
                 # A resumed thread can emit notifications about an earlier turn.
                 # The turn/start response is the authority for the new turn ID.
                 if len(deferred) >= 64:
-                    raise RuntimeError("Codex emitted too many events before starting a turn.")
+                    raise RuntimeError("The runtime emitted too many events before starting a turn.")
                 deferred.append(message)
 
             result = server.call(
@@ -909,11 +909,11 @@ class Runtime:
             error = session.capture_error
             if session.closing and status == "cancelled":
                 state = "interrupted"
-                error = "The host stopped this Codex turn."
+                error = "The host stopped this core turn."
             outcome = {
-                "canceled": "The user canceled the Codex turn.",
-                "failed": "The Codex turn ended in error.",
-                "interrupted": "The host interrupted the Codex turn.",
+                "canceled": "The user canceled the core turn.",
+                "failed": "The core turn ended in error.",
+                "interrupted": "The host interrupted the core turn.",
             }.get(state)
             if outcome:
                 activity = f"{activity}\n{outcome}" if activity else outcome
@@ -954,12 +954,12 @@ class Runtime:
                 server.send({"id": rpc_id, "result": {"decision": "accept" if decision == "approve" else "decline"}})
             now = time.monotonic()
             if now > deadline or (session.interrupt_deadline and now > session.interrupt_deadline):
-                raise RuntimeError("Codex turn timed out.")
+                raise RuntimeError("The core turn timed out.")
             message = server.receive()
             if message is None:
                 continue
             if interrupt_id is not None and message.get("id") == interrupt_id and "error" in message:
-                raise RuntimeError("Codex interrupt failed.")
+                raise RuntimeError("The interrupt failed.")
             dispatch(message)
 
     def _dispatch(self, session, server, message):
@@ -1003,7 +1003,7 @@ class Runtime:
             details["network"] = f"{network.get('protocol', '')} {network.get('host', '')}"
         if not details or any(len(value) > 4_000 for value in details.values()) or len(session.approvals) >= 16:
             server.send({"id": rpc_id, "result": {"decision": "decline"}})
-            session.emit("error", message="Codex requested a permission that could not be displayed for review.")
+            session.emit("error", message="The runtime requested a permission that could not be displayed for review.")
             return
         session.approvals[request_id] = rpc_id
         session.emit(

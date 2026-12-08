@@ -94,7 +94,7 @@ def _tunnel_identity(unit):
         if b"LoadState=loaded" not in result.stdout.splitlines() or len(result.stdout) > 256_000:
             raise RuntimeError()
     except (OSError, subprocess.SubprocessError, RuntimeError):
-        raise ValueError("The Oh My Pi model tunnel settings are unavailable.") from None
+        raise ValueError("The model tunnel settings are unavailable.") from None
     # systemd also reports transient process state in ExecStart after its argv.
     stable = re.sub(rb" ; (?:ignore_errors|start_time|stop_time|pid|code|status)=.*", b"",
                     result.stdout)
@@ -159,7 +159,7 @@ class MemoryModels:
                 transport = OmpWorkbenchRuntime(agent)
                 provider_id, model_id = transport._model_selection()
                 if not provider_id or not model_id:
-                    raise ValueError("Choose an Oh My Pi core with an explicitly configured model.")
+                    raise ValueError("Choose a core with an explicitly configured model.")
                 from omp_tunnel import mapped_tunnel
 
                 config = dict(agent.config)
@@ -167,14 +167,13 @@ class MemoryModels:
                 destination = agent.memory_destination(provider)
                 unit = mapped_tunnel(config)
                 tunnel = _tunnel_identity(unit)
-                label = f"Oh My Pi model tunnel {unit} at {endpoint}" if unit else (
-                    endpoint or (destination[1] if destination else "Oh My Pi on this computer")
+                label = f"Model tunnel {unit} at {endpoint}" if unit else (
+                    endpoint or (destination[1] if destination else "on this computer")
                 )
                 snapshot = (agent._omp_binary(), config, unit, tunnel, provider_id, model_id)
                 return ("omp", f"{model_id} · {label}", destination is not None or unit is not None,
                         [transport._configured_binding(), destination, endpoint, tunnel], snapshot)
-        raise ValueError("Memory processing supports configured Oh My Pi, Codex API, ChatGPT plan and "
-                         "OpenAI-compatible cores.")
+        raise ValueError("Memory processing supports cores with a configured provider.")
 
     @staticmethod
     def _info(chosen, local, *, host=None, remote_binding=None):
@@ -343,7 +342,7 @@ class MemoryModels:
         omp, config, unit, tunnel, provider, model = options
         prepare_tunnel(config, lambda: False, expected_unit=unit)
         if _tunnel_identity(unit) != tunnel:
-            raise ValueError("The Oh My Pi model tunnel changed. Review its destination before continuing.")
+            raise ValueError("The model tunnel changed. Review its destination before continuing.")
         binary, sdk_env, mounts = sdk_launch(omp)
         env = {"HOME": "/profile", "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", **sdk_env,
                "CONTROL_ROOM_OMP_MODEL": model, "CONTROL_ROOM_OMP_PROVIDER": provider,
