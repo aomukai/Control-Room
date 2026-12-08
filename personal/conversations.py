@@ -23,7 +23,8 @@ CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY,title TEXT NOT NULL,created
 CREATE TABLE IF NOT EXISTS turns(
  id TEXT PRIMARY KEY,chat TEXT NOT NULL REFERENCES chats(id),created TEXT NOT NULL,
  question TEXT NOT NULL,answer TEXT,error TEXT,core TEXT NOT NULL,state TEXT NOT NULL,
- capture INTEGER NOT NULL,evidence TEXT NOT NULL DEFAULT '[]');
+ capture INTEGER NOT NULL,evidence TEXT NOT NULL DEFAULT '[]',
+ steers TEXT NOT NULL DEFAULT '[]');
 CREATE UNIQUE INDEX IF NOT EXISTS active_turn ON turns(chat) WHERE state='running';
 CREATE TABLE IF NOT EXISTS chat_kinds(
  id TEXT PRIMARY KEY REFERENCES chats(id),
@@ -70,6 +71,14 @@ def transcript_text(text, limit=None):
     # Protocol text is supplied by an external process and may contain isolated surrogates.
     clean = text[:limit].encode("utf-8", errors="replace").decode("utf-8")
     return clean or None
+
+
+def migrate_conversations(db):
+    """Additive, idempotent migration: tolerate a turns table created before
+    mid-turn steering was recorded."""
+    columns = {row["name"] for row in db.execute("PRAGMA table_info(turns)")}
+    if "steers" not in columns:
+        db.execute("ALTER TABLE turns ADD COLUMN steers TEXT NOT NULL DEFAULT '[]'")
 
 
 class Conversations:
@@ -134,6 +143,7 @@ class Conversations:
             db.execute("PRAGMA foreign_keys=ON")
             db.executescript(SCHEMA)
             migrate_processing(db)
+            migrate_conversations(db)
             self.recover(db, scope)
             with db:
                 yield db
@@ -182,6 +192,7 @@ class Conversations:
                 if snapshot is not None:
                     turn["provenance"] = json.loads(snapshot)
                 turn["evidence"] = json.loads(turn["evidence"])
+                turn["steers"] = json.loads(turn["steers"] or "[]")
                 turn["receipts"] = [dict(row) for row in db.execute(
                     "SELECT role,part,state,error,receipt FROM outbox WHERE turn=? ORDER BY rowid", (t["id"],))]
                 turns.append(turn)
@@ -471,6 +482,20 @@ class Conversations:
                 db.execute("UPDATE turns SET answer=? WHERE id=?", (answer, turn_id))
             if activity is not None:
                 db.execute("UPDATE native_details SET activity=? WHERE turn=?", (activity, turn_id))
+
+    def record_steer(self, scope, conversation_id, turn_id, message):
+        """Append a mid-turn steering message to the running turn's record, so
+        it survives a reattach and appears in the durable transcript."""
+        text = clean_text(message, label="Steering message", max_bytes=MAX_MESSAGE_BYTES, strip=False)
+        with self.db(scope) as db:
+            db.execute("BEGIN IMMEDIATE")
+            turn = self.native_turn(db, conversation_id, turn_id)
+            if turn["state"] != "running":
+                return
+            steers = json.loads(turn["steers"] or "[]")
+            steers.append(text)
+            db.execute("UPDATE turns SET steers=? WHERE id=?", (json.dumps(steers), turn_id))
+        return len(steers)
 
     def finish_native(self, scope, conversation_id, turn_id, state, answer=None, *, activity=None,
                       error=None, observed=None):
