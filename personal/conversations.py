@@ -421,7 +421,7 @@ class Conversations:
                      provenance=None, identity=UNSET):
         if not all(isinstance(value, str) and re.fullmatch(ID, value)
                    for value in (conversation_id, turn_id)):
-            raise InputError("Invalid Codex conversation or turn ID.")
+            raise InputError("Invalid conversation or turn ID.")
         question = clean_text(question, label="Message", max_bytes=MAX_MESSAGE_BYTES, strip=False)
         runtime_name = transcript_text(runtime_name, 64) or "Codex"
         at = now()
@@ -500,7 +500,7 @@ class Conversations:
     def finish_native(self, scope, conversation_id, turn_id, state, answer=None, *, activity=None,
                       error=None, observed=None):
         if state not in ("complete", "failed", "interrupted", "canceled"):
-            raise InputError("Invalid final Codex state.")
+            raise InputError("Invalid final turn state.")
         with self.db(scope) as db:
             db.execute("BEGIN IMMEDIATE")
             turn = self.native_turn(db, conversation_id, turn_id)

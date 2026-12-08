@@ -732,7 +732,7 @@ async function pollNative(view) {
   } catch (error) {
     if (view !== nativeView) return;
     const missing = error.status === 404 || (error.status === 400 && [
-      "Unknown Codex turn for this Mycelium.", "Unknown agent turn in this mycelium.",
+      "Unknown turn for this conversation.",
     ].includes(error.serverMessage || error.message));
     if (missing) {
       state.sessionId = null;
