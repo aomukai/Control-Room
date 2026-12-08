@@ -616,9 +616,11 @@ function applyNativeEvent(view, state, event) {
   switch (event.type) {
     case "message": {
       if (state.replayAnswer === false) break;
-      const turn = state.turns.at(-1);
+      // A mid-turn steer can be queued as a trailing { steered } turn; the
+      // running answer always belongs to the last non-steer turn.
+      const turn = [...state.turns].reverse().find(({ steered }) => steered === undefined);
       if (!turn) break;
-      turn.answer += event.text;
+      turn.answer = (turn.answer ?? "") + event.text;
       showLatestAnswer(turn.answer);
       break;
     }
@@ -671,7 +673,10 @@ function applyNativeEvent(view, state, event) {
 function showLatestAnswer(text) {
   const history = element("chat-history");
   const nearEnd = history.scrollHeight - history.clientHeight - history.scrollTop < 36;
-  const answer = element("native-history").lastElementChild;
+  // Target the running assistant bubble, not simply the last child — a steer
+  // marker can trail it, and it must not become the stream target.
+  const answers = element("native-history").querySelectorAll(".chat-message.assistant");
+  const answer = answers[answers.length - 1];
   const content = answer?.querySelector(".memory-text");
   if (content) {
     if (content.classList.contains("markdown-body") && window.Markdown) window.Markdown.renderInto(content, text);
