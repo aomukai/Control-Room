@@ -256,7 +256,17 @@ class ACPRuntime(Runtime):
             if len(session.steers) >= MAX_STEERS:
                 raise InputError("Too many steering messages are waiting.")
             session.steers.append(text)
-            return {"status": session.status, "pending": len(session.steers)}
+            status, pending = session.status, len(session.steers)
+            conversation, turn = session.conversation, session.id
+        # Record the steer against the running turn so it survives a reattach
+        # and appears in the durable transcript. Best-effort: the live steer
+        # still reaches the model even if the write fails.
+        if self._conversations is not None:
+            try:
+                self._conversations.record_steer(mycelium_id, conversation, turn, text)
+            except (KeyError, OSError, RuntimeError, ValueError, sqlite3.Error):
+                pass
+        return {"status": status, "pending": pending}
 
     def _run(self, session, command, question, excerpts):
         server = None

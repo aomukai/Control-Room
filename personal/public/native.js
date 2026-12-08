@@ -369,6 +369,7 @@ async function loadNativeHistory(view) {
 function savedTurn(turn) {
   return {
     question: turn.question, answer: turn.state === "running" ? "" : turn.answer || "",
+    steers: turn.steers || [],
     evidence: turn.evidence, error: turn.error, provenance: turn.provenance, core: turn.core,
   };
 }
@@ -426,7 +427,14 @@ async function steerNativeTurn(view, state, question) {
   try {
     await request(`${view.base}/${encodeURIComponent(state.sessionId)}/steer`, { body: { message: question } });
     if (view === nativeView && currentConversation() === state) {
-      state.turns.push({ steered: question });
+      // Attach the steer to the running turn so it renders inline and matches
+      // the persisted record (which the runtime writes on accept).
+      const turn = [...state.turns].reverse()
+        .find((entry) => entry.question !== undefined || entry.answer !== undefined);
+      if (turn) {
+        turn.steers = turn.steers || [];
+        turn.steers.push(question);
+      }
       renderNativeTranscript(state);
     }
   } catch (error) {
@@ -517,6 +525,11 @@ function addNativeTurn(turn) {
     return;
   }
   if (turn.question !== undefined) history.append(block("You", turn.question, "chat-message user", "div", { markdown: true }));
+  // Mid-turn steers render as their own lines, grouped with the question and
+  // ahead of the answer, so a reattach shows what was steered with.
+  for (const steer of turn.steers || []) {
+    history.append(block("You · steered into the running turn", steer, "chat-message user steered", "div", { markdown: true }));
+  }
   const runtime = runtimeOptions.find(({ id }) => id === nativeView?.runtimeId)?.name || "Agent";
   const source = turn.core === "codex-native" ? "Codex" : turn.core || runtime;
   const answer = block(recordedSpeaker(turn.provenance) || turn.speaker || source,
