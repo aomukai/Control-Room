@@ -181,6 +181,7 @@ body[data-has-mind="false"] #mind-setup-heading { margin-bottom: 1.25rem; }
 #native-runtime-error:not(:empty), #native-history-error:not(:empty), #native-error:not(:empty) { padding: 0 .6rem; }
 #chat-history { min-height: 0; }
 .chat-message h3 { font-size: .84rem; margin-bottom: .25rem; }
+.chat-time { display: block; color: var(--muted); font-size: .72rem; font-variant-numeric: tabular-nums; margin: -.15rem 0 .3rem; }
 .chat-message.assistant .steer-note { margin: .5rem 0; padding: .25rem .6rem; border-left: 2px solid var(--accent-color); color: var(--muted); font-size: .82rem; white-space: pre-wrap; }
 .native-approvals { display: grid; gap: .5rem; }
 .activity-time { color: var(--muted); font-size: .72rem; font-variant-numeric: tabular-nums; margin-right: .45rem; }
@@ -196,6 +197,7 @@ body[data-has-mind="false"] #mind-setup-heading { margin-bottom: 1.25rem; }
 .native-activity-strip .strip-status { color: var(--muted); white-space: nowrap; }
 .native-activity-strip.is-running .strip-status { color: var(--text-bright); }
 .native-activity-strip .strip-status:empty { display: none; }
+.native-activity-strip .native-elapsed { color: var(--muted); font-variant-numeric: tabular-nums; }
 .native-activity-strip .strip-last { margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 48%; font-size: .74rem; }
 .native-activity-strip .strip-last:empty { display: none; }
 .native-activity-strip .strip-pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--accent-color); flex: 0 0 auto; }

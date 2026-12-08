@@ -367,6 +367,7 @@ function savedTurn(turn) {
     question: turn.question, answer: turn.state === "running" ? "" : turn.answer || "",
     steers: turn.steers || [],
     evidence: turn.evidence, error: turn.error, provenance: turn.provenance, core: turn.core,
+    created: turn.created,
   };
 }
 
@@ -464,6 +465,81 @@ function block(title, text, className, tag = "div", options = {}) {
   return container;
 }
 
+// Compact per-message timestamp (local HH:MM, or "Mon D HH:MM" off today) with
+// the full timestamp in the tooltip.
+function appendChatTime(container, created, anchor) {
+  const when = created ? new Date(created) : null;
+  if (!when || Number.isNaN(when.getTime())) return;
+  const time = document.createElement("time");
+  time.className = "chat-time";
+  time.dateTime = when.toISOString();
+  time.title = when.toLocaleString();
+  const today = new Date();
+  const clock = when.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  time.textContent = when.toDateString() === today.toDateString()
+    ? clock
+    : `${when.toLocaleDateString([], { month: "short", day: "numeric" })} ${clock}`;
+  if (anchor) anchor.after(time);
+  else container.append(time);
+}
+
+// A running turn can sit silent for minutes; a live elapsed readout makes it
+// read as progressing rather than dead. The start comes from the moment we sent
+// the turn, falling back to the last turn's persisted `created` on reattach.
+function formatNativeElapsed(ms) {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  if (hours) return `${hours}h ${minutes}m ${seconds}s`;
+  if (minutes) return `${minutes}m ${seconds}s`;
+  return `${seconds}s`;
+}
+
+function nativeTurnStarted(state) {
+  if (state.startedAt) return state.startedAt;
+  const created = state.turns.at(-1)?.created;
+  const parsed = created ? Date.parse(created) : NaN;
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
+function setNativeStatus(state) {
+  const node = element("native-status");
+  if (state.starting) {
+    node.textContent = "Starting…";
+    return;
+  }
+  if (state.status === "running") {
+    const started = nativeTurnStarted(state);
+    node.textContent = `${nativeView.mindName} is working…`;
+    if (started) {
+      const elapsed = document.createElement("span");
+      elapsed.className = "native-elapsed";
+      elapsed.textContent = ` ${formatNativeElapsed(Date.now() - started)}`;
+      node.append(elapsed);
+    }
+    return;
+  }
+  node.textContent = nativeLabels[state.status] || (nativeView.available ? "" : "Choose an available CLI runtime.");
+}
+
+let nativeElapsedTimer = null;
+
+function syncNativeElapsedTimer() {
+  const state = currentConversation();
+  const ticking = Boolean(state && state.status === "running" && !state.starting && nativeTurnStarted(state));
+  if (ticking && !nativeElapsedTimer) {
+    nativeElapsedTimer = window.setInterval(() => {
+      const current = currentConversation();
+      if (current && current.status === "running" && !current.starting) setNativeStatus(current);
+      else syncNativeElapsedTimer();
+    }, 1000);
+  } else if (!ticking && nativeElapsedTimer) {
+    window.clearInterval(nativeElapsedTimer);
+    nativeElapsedTimer = null;
+  }
+}
+
 function refreshNativeControls(state) {
   const running = turnRunning(state);
   element("native-new").disabled = running && !state.needsTranscript;
@@ -476,9 +552,8 @@ function refreshNativeControls(state) {
     : state.conversationId ? "Continue conversation" : "Send";
   element("native-send").title = running
     ? "Send into the running turn — it lands at the model's next step" : "";
-  const status = state.status === "running" ? `${nativeView.mindName} is working…` : nativeLabels[state.status];
-  show("native-status", state.starting ? "Starting…" : status
-    || (nativeView.available ? "" : "Choose an available CLI runtime."));
+  setNativeStatus(state);
+  syncNativeElapsedTimer();
   show("native-error", state.error);
   const queued = state.queued?.length || 0;
   show("native-capture", queued
@@ -546,7 +621,11 @@ function addNativeTurn(turn) {
     history.append(block("You · steered into the running turn", turn.steered, "chat-message user steered", "div", { markdown: true }));
     return;
   }
-  if (turn.question !== undefined) history.append(block("You", turn.question, "chat-message user", "div", { markdown: true }));
+  if (turn.question !== undefined) {
+    const userBlock = block("You", turn.question, "chat-message user", "div", { markdown: true });
+    appendChatTime(userBlock, turn.created, userBlock.querySelector("h3"));
+    history.append(userBlock);
+  }
   const runtime = runtimeOptions.find(({ id }) => id === nativeView?.runtimeId)?.name || "Agent";
   const source = turn.core === "codex-native" ? "Codex" : turn.core || runtime;
   const answer = document.createElement("div");
@@ -554,6 +633,7 @@ function addNativeTurn(turn) {
   const heading = document.createElement("h3");
   heading.textContent = recordedSpeaker(turn.provenance) || turn.speaker || source;
   answer.append(heading);
+  appendChatTime(answer, turn.created, heading);
   // Interleave the answer with the steers at the positions they landed: each
   // answer slice is its own markdown segment so a steer line can sit between.
   for (const piece of steerPieces(turn)) {
@@ -943,7 +1023,8 @@ async function startNativeTurn(view, previous, question, { editorContext, fresh 
     state.replayAnswer = true;
     state.draft = "";
     savedNativeDrafts.delete(nativeDraftKey(view, conversationId));
-    state.turns.push({ question, answer: "", speaker: view.mindName });
+    state.startedAt = Date.now();
+    state.turns.push({ question, answer: "", speaker: view.mindName, created: new Date(state.startedAt).toISOString() });
   } catch (error) {
     if (error.status === 404) {
       window.clearStaleWorkspace?.();
