@@ -483,17 +483,22 @@ class Conversations:
             if activity is not None:
                 db.execute("UPDATE native_details SET activity=? WHERE turn=?", (activity, turn_id))
 
-    def record_steer(self, scope, conversation_id, turn_id, message):
-        """Append a mid-turn steering message to the running turn's record, so
-        it survives a reattach and appears in the durable transcript."""
+    def record_steer(self, scope, conversation_id, turn_id, message, *, offset=0):
+        """Append a mid-turn steering message to the running turn's record, with
+        the answer position it landed at, so it survives a reattach and renders
+        in place in the durable transcript."""
         text = clean_text(message, label="Steering message", max_bytes=MAX_MESSAGE_BYTES, strip=False)
+        try:
+            offset = max(0, int(offset))
+        except (TypeError, ValueError):
+            offset = 0
         with self.db(scope) as db:
             db.execute("BEGIN IMMEDIATE")
             turn = self.native_turn(db, conversation_id, turn_id)
             if turn["state"] != "running":
                 return
             steers = json.loads(turn["steers"] or "[]")
-            steers.append(text)
+            steers.append({"text": text, "offset": offset})
             db.execute("UPDATE turns SET steers=? WHERE id=?", (json.dumps(steers), turn_id))
         return len(steers)
 

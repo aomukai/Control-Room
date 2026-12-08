@@ -71,15 +71,15 @@ class SteeringMethodTest(unittest.TestCase):
             def __init__(self):
                 self.calls = []
 
-            def record_steer(self, scope, conversation, turn, message):
-                self.calls.append((scope, conversation, turn, message))
+            def record_steer(self, scope, conversation, turn, message, *, offset=0):
+                self.calls.append((scope, conversation, turn, message, offset))
                 return 1
 
         recorder = Recorder()
         runtime, session = self._runtime(recorder)
         session.steering_supported = True
         runtime.steer("m1", "s1", "also add risk")
-        self.assertEqual(recorder.calls, [("m1", "c", "s1", "also add risk")])
+        self.assertEqual(recorder.calls, [("m1", "c", "s1", "also add risk", 0)])
 
 
 class SteerRecordTest(unittest.TestCase):
@@ -111,11 +111,13 @@ class SteerRecordTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_record_steer_appends_and_read_exposes_it(self):
-        self.assertEqual(self.store.record_steer(self.scope, self.chat, self.turn, "also check LOS"), 1)
-        self.assertEqual(self.store.record_steer(self.scope, self.chat, self.turn, "and the cast range"), 2)
+    def test_record_steer_appends_with_position_and_read_exposes_it(self):
+        self.assertEqual(self.store.record_steer(self.scope, self.chat, self.turn, "also check LOS", offset=12), 1)
+        self.assertEqual(self.store.record_steer(self.scope, self.chat, self.turn, "and the cast range", offset=40), 2)
         conversation = self.store.read(self.scope, self.chat)
-        self.assertEqual(conversation["turns"][0]["steers"], ["also check LOS", "and the cast range"])
+        self.assertEqual(conversation["turns"][0]["steers"],
+                         [{"text": "also check LOS", "offset": 12},
+                          {"text": "and the cast range", "offset": 40}])
 
     def test_record_steer_ignores_a_finished_turn(self):
         with self.store.db(self.scope) as db:

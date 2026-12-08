@@ -429,7 +429,7 @@ async function steerNativeTurn(view, state, question) {
         .find((entry) => entry.question !== undefined || entry.answer !== undefined);
       if (turn) {
         turn.steers = turn.steers || [];
-        turn.steers.push(question);
+        turn.steers.push({ text: question, offset: (turn.answer || "").length });
       }
       renderNativeTranscript(state);
     }
@@ -514,6 +514,32 @@ function renderApprovals(state) {
   for (const approval of state.approvals.values()) addApproval(nativeView, state, approval);
 }
 
+function steerPieces(turn) {
+  // Split the answer at each steer's offset so a mid-turn steer renders where it
+  // actually landed — between the answer text on either side of it.
+  const answer = turn.answer || "";
+  const steers = (turn.steers || [])
+    .map((steer) => (typeof steer === "string" ? { text: steer, offset: 0 } : steer))
+    .sort((a, b) => (a.offset || 0) - (b.offset || 0));
+  const pieces = [];
+  let cursor = 0;
+  for (const steer of steers) {
+    const at = Math.max(cursor, Math.min(steer.offset || 0, answer.length));
+    pieces.push({ kind: "answer", text: answer.slice(cursor, at) });
+    pieces.push({ kind: "steer", text: steer.text });
+    cursor = at;
+  }
+  pieces.push({ kind: "answer", text: answer.slice(cursor) });
+  return pieces;
+}
+
+function latestAnswerTail(turn) {
+  const answer = turn.answer || "";
+  const last = (turn.steers || []).reduce(
+    (max, steer) => Math.max(max, Math.min((typeof steer === "string" ? 0 : steer.offset) || 0, answer.length)), 0);
+  return answer.slice(last);
+}
+
 function addNativeTurn(turn) {
   const history = element("native-history");
   if (turn.steered !== undefined) {
@@ -521,15 +547,29 @@ function addNativeTurn(turn) {
     return;
   }
   if (turn.question !== undefined) history.append(block("You", turn.question, "chat-message user", "div", { markdown: true }));
-  // Mid-turn steers render as their own lines, grouped with the question and
-  // ahead of the answer, so a reattach shows what was steered with.
-  for (const steer of turn.steers || []) {
-    history.append(block("You · steered into the running turn", steer, "chat-message user steered", "div", { markdown: true }));
-  }
   const runtime = runtimeOptions.find(({ id }) => id === nativeView?.runtimeId)?.name || "Agent";
   const source = turn.core === "codex-native" ? "Codex" : turn.core || runtime;
-  const answer = block(recordedSpeaker(turn.provenance) || turn.speaker || source,
-    turn.answer, "chat-message assistant", "div", { markdown: true });
+  const answer = document.createElement("div");
+  answer.className = "chat-message assistant";
+  const heading = document.createElement("h3");
+  heading.textContent = recordedSpeaker(turn.provenance) || turn.speaker || source;
+  answer.append(heading);
+  // Interleave the answer with the steers at the positions they landed: each
+  // answer slice is its own markdown segment so a steer line can sit between.
+  for (const piece of steerPieces(turn)) {
+    if (piece.kind === "steer") {
+      const steer = document.createElement("p");
+      steer.className = "steer-note";
+      steer.textContent = `↳ You steered: ${piece.text}`;
+      answer.append(steer);
+      continue;
+    }
+    const segment = document.createElement("div");
+    segment.className = "memory-text markdown-body answer-segment";
+    if (window.Markdown) window.Markdown.renderInto(segment, piece.text);
+    else segment.textContent = piece.text;
+    answer.append(segment);
+  }
   if (turn.error) {
     const error = document.createElement("p");
     error.className = "error";
@@ -631,7 +671,7 @@ function applyNativeEvent(view, state, event) {
       const turn = [...state.turns].reverse().find(({ steered }) => steered === undefined);
       if (!turn) break;
       turn.answer = (turn.answer ?? "") + event.text;
-      showLatestAnswer(turn.answer);
+      showLatestAnswer(turn);
       break;
     }
     case "status":
@@ -680,15 +720,15 @@ function applyNativeEvent(view, state, event) {
   }
 }
 
-function showLatestAnswer(text) {
+function showLatestAnswer(turn) {
   const history = element("chat-history");
   const nearEnd = history.scrollHeight - history.clientHeight - history.scrollTop < 36;
-  // Target the running assistant bubble, not simply the last child — a steer
-  // marker can trail it, and it must not become the stream target.
-  const answers = element("native-history").querySelectorAll(".chat-message.assistant");
-  const answer = answers[answers.length - 1];
-  const content = answer?.querySelector(".memory-text");
+  // Patch the trailing answer segment of the running turn (the text after the
+  // last steer) instead of re-rendering the whole transcript on every chunk.
+  const segments = element("native-history").querySelectorAll(".chat-message.assistant .answer-segment");
+  const content = segments[segments.length - 1];
   if (content) {
+    const text = latestAnswerTail(turn);
     if (content.classList.contains("markdown-body") && window.Markdown) window.Markdown.renderInto(content, text);
     else content.textContent = text;
   }
