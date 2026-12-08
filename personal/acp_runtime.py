@@ -16,11 +16,19 @@ from uuid import uuid4
 
 from agent_sandbox import sandbox_command
 from yolo import yolo_enabled
-from memories import InputError, checked_path
+from memories import InputError, checked_path, clean_text, MAX_MESSAGE_BYTES
 from omp_catalog import OmpCatalog
 from omp_tunnel import prepare_tunnel
 from native_runtime import Runtime, _AppServer, DISPLAY_MESSAGE_CHARS, MAX_EVENTS, TURN_TIMEOUT, CANCEL_TIMEOUT, TERMINAL
 from runtime_discovery import RUNTIME_ID, RuntimeSettings, custom_row, discovered, executable
+
+# Mid-turn steering extension (claude-agent-acp / codex-acp; ACP spec proposal
+# `session/inject`, still open). Advertised via top-level `_meta.steering.supported`
+# in the `initialize` response; params carry {sessionId, prompt: ContentBlock[]}.
+# Delivery defaults to the steering queue (lands at the turn's next step); the
+# `_meta.steering.queue: "followUp"` variant would route to the next-turn queue.
+SESSION_STEERING_METHOD = "_session/steering"
+MAX_STEERS = 16
 
 
 class ACPConnection(_AppServer):
@@ -206,6 +214,25 @@ class ACPRuntime(Runtime):
         parts.append({"type": "text", "text": question})
         return parts
 
+    def steer(self, mycelium_id, session_id, message):
+        """Inject a message into the running turn at its next step (ACP
+        `_session/steering`). Rejected when the turn is not live, the runtime
+        did not advertise steering, or the queue is full — callers fall back to
+        queueing a follow-up for the next turn."""
+        text = clean_text(message, label="Message", max_bytes=MAX_MESSAGE_BYTES, strip=False)
+        if not text.strip():
+            raise InputError("Enter a message.")
+        with self._lock:
+            session = self._get(mycelium_id, session_id)
+            if not session.steering_supported:
+                raise InputError("This runtime does not support mid-turn steering.")
+            if session.status in TERMINAL or not session.started_turn:
+                raise InputError("That turn is no longer running.")
+            if len(session.steers) >= MAX_STEERS:
+                raise InputError("Too many steering messages are waiting.")
+            session.steers.append(text)
+            return {"status": session.status, "pending": len(session.steers)}
+
     def _run(self, session, command, question, excerpts):
         server = None
         permissions = {}
@@ -254,6 +281,8 @@ class ACPRuntime(Runtime):
                 "clientInfo": {"name": "control-room", "version": "1"}}, dispatch)
             if init.get("protocolVersion") != 1:
                 raise ValueError("This agent does not support ACP v1.")
+            session.steering_supported = bool(
+                ((init.get("_meta") or {}).get("steering") or {}).get("supported"))
             mcp = []
             if session.recall_server is not None and not self._uses_omp_memory_skill():
                 endpoint = session.recall_server.url
@@ -308,8 +337,22 @@ class ACPRuntime(Runtime):
                         selected = opts.get("allow_once" if decision == "approve" else "reject_once")
                         outcome = {"outcome": "selected", "optionId": selected} if selected else {"outcome": "cancelled"}
                         server.send({"id": rpc, "result": {"outcome": outcome}})
+                    while session.steers:
+                        text = session.steers.popleft()
+                        steer_id = server.request(SESSION_STEERING_METHOD, {
+                            "sessionId": session.thread_id,
+                            "prompt": [{"type": "text", "text": text}],
+                        })
+                        session.steer_requests[steer_id] = text
+                        session.emit("steer", text=text, status="sent")
                 message = server.receive()
                 if message is None:
+                    continue
+                if "method" not in message and message.get("id") in session.steer_requests:
+                    text = session.steer_requests.pop(message["id"])
+                    result = message.get("result") or {}
+                    outcome = "failed" if "error" in message else str(result.get("outcome") or "injected")
+                    session.emit("steer", text=text, status=outcome)
                     continue
                 if "method" not in message and message.get("id") == prompt:
                     if "error" in message:

@@ -230,6 +230,9 @@ class _Session:
     checkpoint_activity: str | None = None
     checkpoint_at: float = field(default_factory=time.monotonic)
     capture_error: str | None = None
+    steers: deque = field(default_factory=deque)
+    steer_requests: dict = field(default_factory=dict)
+    steering_supported: bool = False
 
     def emit(self, event_type, **fields):
         self.cursor += 1
@@ -678,6 +681,13 @@ class Runtime:
             if not session.approvals:
                 session.set_status("running")
             return {"status": session.status}
+
+    def steer(self, mycelium_id, session_id, message) -> dict:
+        """Inject a message into the running turn at its next step.
+
+        Runtimes without mid-turn steering reject this, so callers fall back to
+        queueing a follow-up for the next turn."""
+        raise RuntimeError("This runtime does not support mid-turn steering.")
 
     def cancel(self, mycelium_id, session_id):
         with self._lock:

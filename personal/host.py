@@ -35,7 +35,7 @@ OPENAI_ROUTE = re.compile(r"/api/openai-providers(?:/([a-f0-9]{32}))?")
 EXPLORE_ROUTE = re.compile(r"/api/mycelia/([a-f0-9]{32})/memories/([^/]{1,2048})")
 WORKSPACE_ROUTE = re.compile(r"/api/workspaces/([a-zA-Z0-9_-]{1,128})/(files|file|search)")
 NATIVE_ROUTE = re.compile(
-    r"/api/mycelia/([a-f0-9]{32})/native/(start|history|([a-zA-Z0-9_-]{1,128})/(events|decide|cancel))"
+    r"/api/mycelia/([a-f0-9]{32})/native/(start|history|([a-zA-Z0-9_-]{1,128})/(events|decide|cancel|steer))"
 )
 MAX_BODY = 2 * 1024 * 1024
 PAIR_PAGE = b"""<!doctype html>
@@ -415,6 +415,9 @@ class Handler(BaseHTTPRequestHandler):
         elif operation == "cancel" and self.command == "POST":
             self.body()
             self.json(200, runtime.cancel(mycelium_id, session_id))
+        elif operation == "steer" and self.command == "POST":
+            data = self.body(("message",))
+            self.json(200, runtime.steer(mycelium_id, session_id, data["message"]))
         else:
             raise KeyError(target.path)
 
