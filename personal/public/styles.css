@@ -198,6 +198,8 @@ body[data-has-mind="false"] #mind-setup-heading { margin-bottom: 1.25rem; }
 .native-activity-strip.is-running .strip-status { color: var(--text-bright); }
 .native-activity-strip .strip-status:empty { display: none; }
 .native-activity-strip .native-elapsed { color: var(--muted); font-variant-numeric: tabular-nums; }
+.native-activity-strip .strip-sep { color: var(--muted); opacity: .55; }
+.native-activity-strip .strip-item.is-hot b { color: var(--warning-color, #e0873a); }
 .native-activity-strip .strip-last { margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 48%; font-size: .74rem; }
 .native-activity-strip .strip-last:empty { display: none; }
 .native-activity-strip .strip-pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--accent-color); flex: 0 0 auto; }

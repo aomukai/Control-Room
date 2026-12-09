@@ -70,9 +70,10 @@ SECRET_PATTERN = re.compile(
 
 
 def _usage_tokens(payload):
-    """Pull input/output token counts from a runtime usage payload, tolerating
-    camelCase (ACP/OMP) and snake_case (Codex app-server) spellings, and looking
-    one level into a nested usage object."""
+    """Pull token counts from a runtime usage payload — per-turn input/output
+    and/or context-window consumption (used/size) — tolerating camelCase
+    (ACP/OMP) and snake_case (Codex app-server) spellings, and looking one level
+    into a nested usage object. Returns None when nothing recognisable is found."""
     if not isinstance(payload, dict):
         return None
 
@@ -83,15 +84,25 @@ def _usage_tokens(payload):
                 return int(value)
         return None
 
+    found: dict = {}
     for candidate in (payload, payload.get("usage"), payload.get("token_usage"),
                       payload.get("tokenUsage"), payload.get("last_token_usage")):
         if not isinstance(candidate, dict):
             continue
-        up = pick(candidate, "inputTokens", "input_tokens")
-        down = pick(candidate, "outputTokens", "output_tokens")
+        up = pick(candidate, "inputTokens", "input_tokens", "promptTokens", "prompt_tokens")
+        down = pick(candidate, "outputTokens", "output_tokens", "completionTokens", "completion_tokens")
         if up is not None or down is not None:
-            return {"input": up or 0, "output": down or 0}
-    return None
+            found.setdefault("input", up or 0)
+            found.setdefault("output", down or 0)
+        # ACP's usage_update reports context-window consumption (used/size), not
+        # per-turn input/output; surface it so the strip can show a window gauge.
+        used = pick(candidate, "used", "contextUsed", "context_used", "tokensUsed")
+        size = pick(candidate, "size", "contextSize", "context_size", "contextWindow", "context_window")
+        if used is not None:
+            found.setdefault("context_used", used)
+        if size is not None:
+            found.setdefault("context_size", size)
+    return found or None
 
 
 def _text(value, maximum=2000):

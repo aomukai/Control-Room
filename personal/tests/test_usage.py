@@ -31,6 +31,20 @@ class UsageTokensTest(unittest.TestCase):
         self.assertIsNone(_usage_tokens(None))
         self.assertIsNone(_usage_tokens("nope"))
 
+    def test_reads_acp_context_window(self):
+        self.assertEqual(
+            _usage_tokens({"sessionUpdate": "usage_update", "used": 4096, "size": 131072}),
+            {"context_used": 4096, "context_size": 131072})
+
+    def test_combines_input_output_and_context(self):
+        self.assertEqual(
+            _usage_tokens({"inputTokens": 100, "outputTokens": 20, "used": 50, "size": 200}),
+            {"input": 100, "output": 20, "context_used": 50, "context_size": 200})
+
+    def test_reads_prompt_completion_aliases(self):
+        self.assertEqual(_usage_tokens({"prompt_tokens": 30, "completion_tokens": 12}),
+                         {"input": 30, "output": 12})
+
 
 if __name__ == "__main__":
     unittest.main()

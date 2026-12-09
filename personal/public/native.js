@@ -172,6 +172,9 @@ function newConversationState() {
     turnMemories: 0,
     turnIn: 0,
     turnOut: 0,
+    contextUsed: 0,
+    contextSize: 0,
+    completedMs: 0,
     turnLast: "",
     seenToolIds: new Set(),
     seenMemoryIds: new Set(),
@@ -498,6 +501,14 @@ function formatNativeElapsed(ms) {
   return `${seconds}s`;
 }
 
+// Compact token counts for the strip: 940 → "940", 12400 → "12.4k", 1.2e6 → "1.2M".
+function formatNativeCount(n) {
+  const value = Math.max(0, Math.round(Number(n) || 0));
+  if (value >= 1e6) return `${(value / 1e6).toFixed(1).replace(/\.0$/, "")}M`;
+  if (value >= 1e3) return `${(value / 1e3).toFixed(1).replace(/\.0$/, "")}k`;
+  return String(value);
+}
+
 function nativeTurnStarted(state) {
   if (state.startedAt) return state.startedAt;
   const created = state.turns.at(-1)?.created;
@@ -523,6 +534,14 @@ function setNativeStatus(state) {
     return;
   }
   node.textContent = nativeLabels[state.status] || (nativeView.available ? "" : "Choose an available CLI runtime.");
+  // Once the turn ends, keep the total duration visible after the label.
+  if (state.completedMs > 0) {
+    const took = document.createElement("span");
+    took.className = "native-elapsed";
+    took.title = "Completion time";
+    took.textContent = ` ${formatNativeElapsed(state.completedMs)}`;
+    node.append(took);
+  }
 }
 
 let nativeElapsedTimer = null;
@@ -694,10 +713,26 @@ function renderActivityStrip(state) {
   strip.classList.toggle("is-running", running);
   show("native-strip-tools", String(tools));
   show("native-strip-memories", String(memories));
-  show("native-strip-in", String(state.turnIn || 0));
-  show("native-strip-out", String(state.turnOut || 0));
+  show("native-strip-in", formatNativeCount(state.turnIn || 0));
+  show("native-strip-out", formatNativeCount(state.turnOut || 0));
   const tokenItem = element("native-strip-tokens");
   if (tokenItem) tokenItem.hidden = !(state.turnIn || state.turnOut);
+  const contextItem = element("native-strip-context");
+  if (contextItem) {
+    const used = state.contextUsed || 0;
+    const size = state.contextSize || 0;
+    const hasContext = Boolean(used || size);
+    contextItem.hidden = !hasContext;
+    if (hasContext) {
+      show("native-strip-context-used", formatNativeCount(used));
+      show("native-strip-context-size", formatNativeCount(size));
+      const percent = size ? Math.round((used / size) * 100) : null;
+      contextItem.title = size
+        ? `Context window: ${used.toLocaleString()} / ${size.toLocaleString()} tokens (${percent}%)`
+        : `Context window: ${used.toLocaleString()} tokens used`;
+      contextItem.classList.toggle("is-hot", percent !== null && percent >= 85);
+    }
+  }
   show("native-strip-last", running ? (state.turnLast || "starting…") : "");
 }
 
@@ -795,8 +830,10 @@ function applyNativeEvent(view, state, event) {
       renderActivityStrip(state);
       break;
     case "usage":
-      state.turnIn = event.input || 0;
-      state.turnOut = event.output || 0;
+      if (event.input !== undefined) state.turnIn = event.input || 0;
+      if (event.output !== undefined) state.turnOut = event.output || 0;
+      if (event.context_used !== undefined) state.contextUsed = event.context_used || 0;
+      if (event.context_size !== undefined) state.contextSize = event.context_size || 0;
       renderActivityStrip(state);
       break;
     case "capture":
@@ -849,6 +886,9 @@ async function pollNative(view) {
     state.cursor = result.cursor;
     state.status = result.status;
     if (terminalStatuses.has(state.status)) {
+      if (!state.completedMs && state.startedAt) {
+        state.completedMs = Math.max(0, Date.now() - state.startedAt);
+      }
       state.approvals.clear();
       element("native-approvals").replaceChildren();
       window.addWorkbenchNews?.(result.status === "completed" ? "Agent turn finished"
@@ -998,6 +1038,9 @@ async function startNativeTurn(view, previous, question, { editorContext, fresh 
   previous.turnMemories = 0;
   previous.turnIn = 0;
   previous.turnOut = 0;
+  previous.contextUsed = 0;
+  previous.contextSize = 0;
+  previous.completedMs = 0;
   previous.turnLast = "";
   previous.seenToolIds = new Set();
   previous.seenMemoryIds = new Set();
