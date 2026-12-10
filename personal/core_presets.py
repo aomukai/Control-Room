@@ -24,7 +24,14 @@ def identity_anchor(identity):
     ):
         raise InputError("Choose a valid mind identity.")
     name = clean_name(identity["name"])
-    return f"You are {name}. Figure the rest out on your own."
+    return (
+        f"You are {name}.\n\n"
+        "Your experiences accumulate across sessions and remain available to you even when your "
+        "current context is cleared. You can recall your previous experiences, discoveries, "
+        "decisions and conversations whenever you find them useful.\n\n"
+        "Your memories are part of your history, but they are not necessarily correct or current. "
+        "You can reconsider them in light of new evidence."
+    )
 
 
 class CorePresets:

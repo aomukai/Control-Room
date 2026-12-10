@@ -47,7 +47,9 @@ def prepare_tunnel(config, cancelled, *, expected_unit=...):
         connection = HTTPConnection(url.hostname, url.port, timeout=1)
         try:
             connection.request("GET", url.path.rstrip("/") + "/models")
-            return connection.getresponse().status == 200
+            # 401/403 still means the endpoint is up and answering (it just wants
+            # credentials the probe doesn't send) — that counts as ready.
+            return connection.getresponse().status in (200, 401, 403)
         except (OSError, HTTPException):
             return False
         finally:

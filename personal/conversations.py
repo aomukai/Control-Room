@@ -503,7 +503,7 @@ class Conversations:
         return len(steers)
 
     def finish_native(self, scope, conversation_id, turn_id, state, answer=None, *, activity=None,
-                      error=None, observed=None):
+                      error=None, observed=None, capture=None):
         if state not in ("complete", "failed", "interrupted", "canceled"):
             raise InputError("Invalid final turn state.")
         with self.db(scope) as db:
@@ -520,9 +520,15 @@ class Conversations:
                       if key in {"runtime", "runtimeName", "provider", "modelProvider", "model", "effort"}
                       and isinstance(value, str) and value.strip()}
             self.complete_provenance(db, turn_id, **actual)
-            self.queue(db, conversation_id, turn_id, turn["question"], answer, activity)
-            if self.memory_processing is not None and state == "complete" and answer:
-                self.memory_processing.enqueue(db, turn_id)
+            # The mycelium holds the agent's experience, not infrastructure
+            # failures. Capture complete turns and turns that did substantive
+            # work (e.g. a timeout); a request rejected before inference, or an
+            # auth/quota failure, did no work and stays in the infrastructure log.
+            remember = capture if capture is not None else state == "complete"
+            if remember:
+                self.queue(db, conversation_id, turn_id, turn["question"], answer, activity)
+                if self.memory_processing is not None and answer:
+                    self.memory_processing.enqueue(db, turn_id)
         self.wake.set()
 
     def retry(self, scope, chat):

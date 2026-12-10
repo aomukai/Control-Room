@@ -78,9 +78,14 @@ function renderNativeProviderControls() {
   runtime.value = preset?.runtimeId || (runtimeOptions.some(({ id }) => id === selectedRuntime) ? selectedRuntime : firstAvailable || "");
   runtime.disabled = !firstAvailable;
   model.replaceChildren(nativeOption("", "Runtime default"),
-    ...planModels.map(({id, name}) => nativeOption(id, `${name} · Using ChatGPT plan`)));
+    ...planModels.map(({id, name}) => {
+      const option = nativeOption(id, `${name} · Using ChatGPT plan`);
+      option.disabled = true;
+      return option;
+    }));
   const selectedModel = preset ? preset.model : modelChoices[nativeMode];
-  model.value = planModels.some(({ id }) => id === selectedModel) ? selectedModel : "";
+  model.value = "";  // plan models are disabled; Codex uses its own config
+  model.title = "Select your model — unavailable with Codex: set your model configuration inside Codex.";
   element("native-plan-control").hidden = runtime.value !== "codex" || !planModels.length;
 }
 

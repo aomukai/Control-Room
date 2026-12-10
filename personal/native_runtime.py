@@ -42,6 +42,47 @@ TURN_ERROR = (
     "The core could not complete the turn. Check the isolated host's "
     "provider settings and workspace access, then try again."
 )
+USAGE_LIMIT_ERROR = "Usage limit reached. Try again once your allowance resets."
+RATE_LIMIT_ERROR = "Temporarily rate-limited. Try again shortly."
+AUTH_ERROR = "Authentication failed. Check the runtime credentials."
+ACCESS_ERROR = "Access denied. Check permissions."
+PROVIDER_ERROR = "The provider or upstream service returned an error. Try again shortly."
+
+
+def _error_text(value):
+    """Best-effort error string from a Codex turn or error payload."""
+    if isinstance(value, dict):
+        for key in ("message", "detail", "description", "error"):
+            inner = value.get(key)
+            if isinstance(inner, str) and inner.strip():
+                return inner
+            if isinstance(inner, dict):
+                nested = inner.get("message")
+                if isinstance(nested, str) and nested.strip():
+                    return nested
+        return ""
+    return value if isinstance(value, str) else ""
+
+
+def _turn_error_message(turn, params):
+    """Map a failed Codex turn to a user-facing message."""
+    turn = turn if isinstance(turn, dict) else {}
+    params = params if isinstance(params, dict) else {}
+    text = _error_text(turn.get("error")) or _error_text(params.get("error")) or _error_text(turn)
+    low = text.lower()
+    if "429" in low:
+        return RATE_LIMIT_ERROR if "rate" in low else USAGE_LIMIT_ERROR
+    if "401" in low or "unauthorized" in low or "authentication" in low:
+        return AUTH_ERROR
+    if "403" in low or "forbidden" in low or "access denied" in low:
+        return ACCESS_ERROR
+    if re.search(r"\b5\d\d\b", low) or "bad gateway" in low or "upstream" in low:
+        return PROVIDER_ERROR
+    if text.strip():
+        return f"The runtime failed: {text.strip()[:300]}"
+    return TURN_ERROR
+
+
 SANDBOX_CWD = "/workspace"
 APPROVAL_METHODS = {
     "item/commandExecution/requestApproval": "command",
@@ -348,6 +389,12 @@ class Runtime:
             companion = installed.with_name(name)
             if companion.is_file():
                 settings.append((companion, f"/{name}"))
+        if session.provider != "chatgpt-plan":
+            # A configured Codex runs on its own host configuration and login.
+            for name in ("config.toml", "auth.json"):
+                source = Path.home() / ".codex" / name
+                if source.is_file():
+                    settings.append((source, f"/profile/.codex/{name}"))
         shell_env = 'PATH="/usr/bin:/bin"'
         if session.recall_server is not None:
             settings += [
@@ -401,12 +448,8 @@ class Runtime:
                 "-c", 'model_providers.control_room_local={ name="Control Room localhost", '
                 f'base_url={json.dumps(endpoint)}, wire_api="responses", requires_openai_auth=false }}',
             ]
-        else:
-            args += ["-c", 'forced_login_method="api"', "-c", 'model_provider="openai"']
-            env["OPENAI_BASE_URL"] = "https://api.openai.com/v1"
-            api_key = os.environ.get("CONTROL_ROOM_CODEX_API_KEY")
-            if api_key:
-                env["OPENAI_API_KEY"] = api_key
+        # A configured Codex (no local endpoint) runs on its own ~/.codex
+        # configuration and login, mounted above.
         if model:
             args += ["-c", f"model={json.dumps(model)}"]
         if effort:
@@ -954,9 +997,11 @@ class Runtime:
             if outcome:
                 activity = f"{activity}\n{outcome}" if activity else outcome
         try:
+            work = bool(session.capture_tools) or session.capture_size > 0
             self._conversations.finish_native(
                 session.mycelium, session.conversation, session.id,
                 state, answer, activity=activity, error=error, observed=session.observed,
+                capture=work,
             )
         except (KeyError, OSError, RuntimeError, ValueError, sqlite3.Error):
             with self._lock:
@@ -1119,6 +1164,6 @@ class Runtime:
             elif status == "completed":
                 session.final_status = "completed"
             else:
-                session.capture_error = TURN_ERROR
+                session.capture_error = _turn_error_message(params.get("turn"), params)
                 session.emit("error", message=session.capture_error)
                 session.final_status = "failed"
