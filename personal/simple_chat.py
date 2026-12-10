@@ -451,7 +451,17 @@ class SimpleChat:
                  for entry in entries if (entry.get("text") or entry.get("excerpt"))]
         if not found:
             return "No matching memories were found."
-        return json.dumps(found, ensure_ascii=False)[:8000]
+        kept, used = [], 0
+        for item in found:
+            size = len(json.dumps(item, ensure_ascii=False))
+            if used + size > 8000:
+                break
+            kept.append(item)
+            used += size + 1
+        result = {"memories": kept, "truncated": len(kept) < len(found)}
+        if result["truncated"]:
+            result["note"] = f"{len(found) - len(kept)} further matches omitted to fit the reply budget."
+        return json.dumps(result, ensure_ascii=False)
 
     def _memory_preamble(self, scope, question):
         """Orientation + identity anchor as ONE leading system message.

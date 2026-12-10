@@ -46,11 +46,17 @@ def loopback_base_url(base_url: str) -> str:
 def memory_excerpts(memories):
     excerpts = []
     for memory in memories[:MAX_MEMORIES]:
+        text = memory["text"]
         excerpt = {
             "id": memory["id"][:256],
-            "text": memory["text"][:MAX_EXCERPT_CHARS],
+            "text": text[:MAX_EXCERPT_CHARS],
             "createdAt": memory["createdAt"][:128],
         }
+        # A clipped excerpt is marked so a reader can tell "nothing more stored"
+        # from "stored but truncated" -- the clip is otherwise silent.
+        if len(text) > MAX_EXCERPT_CHARS:
+            excerpt["text"] = excerpt["text"] + "\u2026"
+            excerpt["truncated"] = True
         # The reader supplies the public origin of this sealed experience.
         if memory.get("provenance"):
             excerpt["provenance"] = memory["provenance"]
