@@ -124,21 +124,54 @@ class CorePresetsCompatibleTest(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.presets = CorePresets(Path(directory.name), None, None)
+        self.root = Path(directory.name)
+        self.store = OpenAICompatible(self.root)
+        self.provider_id = self.store.configure(
+            {"name": "OpenRouter", "baseUrl": "https://openrouter.ai/api/v1", "apiKey": "sk-or-test"})["id"]
+        self.agents = _Agents()
+        self.presets = CorePresets(self.root, self.agents, None, self.store)
 
-    def test_openai_compatible_card_requires_provider_and_model(self):
-        provider_id = uuid4().hex
-        card = self.presets.create({"name": "OpenRouter writer", "runtimeId": provider_id,
-                                    "provider": "openai-compatible", "model": MODEL})
-        self.assertEqual(card["provider"], "openai-compatible")
+    def test_name_only_card_is_valid(self):
+        card = self.presets.create({"name": "Just a name"})
+        self.assertEqual(card["name"], "Just a name")
+        self.assertIsNone(card["endpoint"])
+        self.assertIsNone(card["model"])
+        self.assertIsNone(card["cli"])
+        self.assertIsNone(card["runtimeId"])
+        self.assertIsNone(card["provider"])
+
+    def test_endpoint_card_maps_to_three_axes(self):
+        card = self.presets.create({"name": "OpenRouter writer", "endpoint": self.provider_id,
+                                    "model": MODEL, "cli": "oh-my-pi"})
+        self.assertEqual(card["endpoint"], self.provider_id)
         self.assertEqual(card["model"], MODEL)
-        self.assertEqual(card["runtimeId"], provider_id)
+        self.assertEqual(card["cli"], "oh-my-pi")
+        # Compatibility projection keeps the chat/IDE surfaces working.
+        self.assertEqual(card["runtimeId"], self.provider_id)
+        self.assertEqual(card["provider"], "openai-compatible")
+
+    def test_unknown_endpoint_and_cli_are_rejected(self):
         with self.assertRaises(InputError):
-            self.presets.create({"name": "No model", "runtimeId": provider_id,
-                                 "provider": "openai-compatible", "model": ""})
+            self.presets.create({"name": "Bad endpoint", "endpoint": uuid4().hex, "model": MODEL})
         with self.assertRaises(InputError):
-            self.presets.create({"name": "Bad provider id", "runtimeId": "not an id!",
-                                 "provider": "openai-compatible", "model": MODEL})
+            self.presets.create({"name": "Bad cli", "cli": "not-a-runtime"})
+
+    def test_cli_only_card_and_coding_assignment(self):
+        card = self.presets.create({"name": "Qwen", "cli": "oh-my-pi"})
+        self.assertIsNone(card["endpoint"])
+        self.assertEqual(card["provider"], "configured")
+        self.presets.assign("coding", card["id"])
+        self.assertEqual(self.presets.assignments()["coding"], card["id"])
+        bare = self.presets.create({"name": "Bare"})
+        with self.assertRaises(InputError):
+            self.presets.assign("coding", bare["id"])
+
+
+class _Agents:
+    """Minimal stand-in for AgentRuntimes.choices()."""
+
+    def choices(self, *, refresh=False):
+        return [{"id": "oh-my-pi", "name": "Oh My Pi", "available": True}]
 
 
 class MemoryModelsChatTest(unittest.TestCase):

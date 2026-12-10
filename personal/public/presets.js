@@ -202,13 +202,15 @@
   }
 
   function available(preset) {
-    if (preset.runtimeId === "chatgpt-plan") return planModels.some(({ id }) => id === preset.model);
-    if (preset.provider === "openai-compatible") {
-      return providerList().some(({ id }) => id === preset.runtimeId);
+    if (preset.provider === "chatgpt-plan") return planModels.some(({ id }) => id === preset.model);
+    if (preset.endpoint) {
+      return providerList().some(({ id }) => id === preset.endpoint);
     }
-    const cli = runtimeOptions.find(({ id }) => id === preset.runtimeId);
-    if (!cli || cli.available === false) return false;
-    return true;
+    if (preset.cli) {
+      const cli = runtimeOptions.find(({ id }) => id === preset.cli);
+      return !cli || cli.available !== false;
+    }
+    return false; // A name-only card is not yet usable.
   }
 
   function preference(surfaceName) {
@@ -247,14 +249,14 @@
   function renderAssignments() {
     for (const task of ["conversation", "coding"]) {
       const field = element(`core-default-${task}`);
-      const options = presets.filter(({ runtimeId }) => task !== "coding" || runtimeId !== "chatgpt-plan");
+      const options = presets.filter((preset) => task !== "coding" || preset.cli);
       field.replaceChildren(option("", task === "coding" ? "Same as conversation" : "No default"),
         ...options.map(({ id, name }) => option(id, name)));
       field.value = assignments[task] || "";
       field.disabled = assignmentBusy;
     }
     const inherited = presets.find(({ id }) => id === assignments.conversation);
-    show("coding-core-note", !assignments.coding && inherited?.runtimeId === "chatgpt-plan"
+    show("coding-core-note", !assignments.coding && inherited && !inherited.cli
       ? "The conversation core works without a workspace. Choose an IDE runtime for coding."
       : "");
   }
@@ -265,14 +267,13 @@
     }));
     for (const cli of runtimeOptions) {
       if (!cli.available || cli.aliasFor || (cli.family === "oh-my-pi" && !cli.model)) continue;
-      if (entries.some(({ preset }) => preset?.runtimeId === cli.id && preset.provider === "configured")) continue;
-      entries.push({ value: `runtime:${cli.id}`, label: cli.model && !cli.name.includes(cli.model) ? `${cli.name} · ${cli.model}` : cli.name, runtimeId: cli.id, provider: "configured" });
+      if (entries.some(({ preset }) => preset?.cli === cli.id && !preset?.endpoint)) continue;
+      entries.push({ value: `runtime:${cli.id}`, label: cli.model && !cli.name.includes(cli.model) ? `${cli.name} · ${cli.model}` : cli.name, cli: cli.id });
     }
     for (const plan of planModels) {
-      if (entries.some(({ preset }) => preset?.runtimeId === "chatgpt-plan" && preset.model === plan.id)) continue;
+      if (entries.some(({ preset }) => preset?.provider === "chatgpt-plan" && preset.model === plan.id)) continue;
       entries.push({
-        value: `plan:${plan.id}`, label: `${plan.name} · ChatGPT plan`, runtimeId: "chatgpt-plan",
-        provider: "chatgpt-plan", model: plan.id,
+        value: `plan:${plan.id}`, label: `${plan.name} · ChatGPT plan`, cli: "codex", model: plan.id,
       });
     }
     return entries;
@@ -311,7 +312,7 @@
       const existing = new Set(presets.map(({ name }) => name.toLowerCase()));
       for (let copy = 2; existing.has(name.toLowerCase()); copy++) name = `${chosen.label.slice(0, 46)} ${copy}`;
       preset = await request("/api/core-presets", {
-        body: { name, runtimeId: chosen.runtimeId, provider: chosen.provider, model: chosen.model || null },
+        body: { name, endpoint: chosen.endpoint || null, model: chosen.model || null, cli: chosen.cli || null },
       });
       presets.push(preset);
     }
@@ -341,8 +342,10 @@
 
   function renderSelector() {
     const current = preference(surface());
+    // Cards without a CLI are chat-only: they never appear in the IDE/workspace picker.
+    const choices = surface() === "files-view" ? presets.filter((preset) => preset.cli) : presets;
     selector.replaceChildren(option("", "Manual selection"),
-      ...presets.map((preset) => {
+      ...choices.map((preset) => {
         const opensWorkbench = mode === "files-view" && preset.runtimeId === "chatgpt-plan";
         const suffix = !available(preset) ? " (unavailable)" : opensWorkbench ? " (opens Workbench)" : "";
         return option(preset.id, preset.name + suffix, !available(preset));
@@ -433,17 +436,24 @@
 
   function cardSubtitle(preset) {
     if (preset.provider === "chatgpt-plan") return "ChatGPT plan";
-    if (preset.provider === "openai-compatible") {
-      const endpoint = providerList().find(({ id }) => id === preset.runtimeId);
+    if (preset.endpoint) {
+      const endpoint = providerList().find(({ id }) => id === preset.endpoint);
       const model = preset.model ? ` · ${preset.model}` : "";
-      return `${endpoint?.name || "OpenAI-compatible endpoint"}${model}`;
+      const cli = preset.cli
+        ? ` · ${runtimeOptions.find(({ id }) => id === preset.cli)?.name || preset.cli}` : "";
+      return `${endpoint?.name || "OpenAI-compatible endpoint"}${model}${cli}`;
     }
-    const cli = runtimeOptions.find(({ id }) => id === preset.runtimeId);
-    return cli?.name || preset.runtimeId;
+    if (preset.cli) {
+      const cli = runtimeOptions.find(({ id }) => id === preset.cli);
+      return `${cli?.name || preset.cli} · local`;
+    }
+    return "Not configured yet";
   }
 
   function renderCards(current) {
-    const rows = sortByOrder(presets).map((preset) => {
+    // In the IDE/workspace surface, chat-only cards (no CLI) are hidden entirely.
+    const list = surface() === "files-view" ? presets.filter((preset) => preset.cli) : presets;
+    const rows = sortByOrder(list).map((preset) => {
       const active = current?.id === preset.id;
       const ready = available(preset);
       const row = node("div", `agent-card${active ? " active" : ""}${ready ? "" : " is-disabled"}`);
@@ -473,8 +483,8 @@
         "<circle cx='5' cy='8' r='1.3'/><circle cx='11' cy='8' r='1.3'/>" +
         "<circle cx='5' cy='12' r='1.3'/><circle cx='11' cy='12' r='1.3'/></svg>";
       bar.append(grip);
-      const cli = runtimeOptions.find(({ id }) => id === preset.runtimeId);
-      const status = preset.model || cli?.model || (preset.provider === "openai-compatible" ? "" : "CLI default");
+      const cli = runtimeOptions.find(({ id }) => id === preset.cli);
+      const status = preset.model || cli?.model || (preset.endpoint ? "" : preset.cli ? "CLI default" : "");
       if (status) bar.append(node("span", "agent-status-pill", status));
       const settings = button("Settings", "core-card-settings", () => openEditor(preset.id));
       settings.setAttribute("aria-label", `Settings for ${preset.name}`);
@@ -584,7 +594,7 @@
       errorNote.textContent = "Choose a saved endpoint to delete, or use New endpoint.";
       return;
     }
-    const inUse = presets.filter((preset) => preset.provider === "openai-compatible" && preset.runtimeId === id);
+    const inUse = presets.filter((preset) => preset.endpoint === id);
     if (inUse.length && !window.confirm(`“${endpoint.name}” is used by ${inUse.length} core card(s). Delete the endpoint anyway?`)) return;
     if (!inUse.length && !window.confirm(`Delete the endpoint “${endpoint.name}”?`)) return;
     try {
@@ -696,7 +706,7 @@
     errorNote.textContent = "";
     nameField.value = preset?.name || "";
     apiKeyField.value = "";
-    modelField.value = "";
+    modelField.value = preset?.model || "";
     endpointEditId = null;
     renderEndpointChoices();
     const planCard = preset?.provider === "chatgpt-plan";
@@ -712,9 +722,8 @@
       updateKeyHint();
       return;
     }
-    if (preset?.provider === "openai-compatible") {
-      modelField.value = preset.model || "";
-      const endpoint = providerList().find((item) => item.id === preset.runtimeId);
+    if (preset?.endpoint) {
+      const endpoint = providerList().find((item) => item.id === preset.endpoint);
       if (endpoint) loadEndpoint(endpoint.id);
       else {
         presetSelect.value = "custom";
@@ -722,20 +731,17 @@
         updatePresetNote();
         updateKeyHint();
       }
-      // Endpoint cards run in the IDE through the Oh My Pi harness.
-      renderCliChoices(ompHarnessId());
-    } else if (preset?.provider === "configured") {
+      renderEndpointChoices(preset.endpoint);
+      // Endpoint cards run in the IDE through a CLI harness; default to Oh My Pi.
+      renderCliChoices(preset.cli || ompHarnessId());
+    } else {
+      // New card, or a CLI-only / chat-only card: nothing is prefilled, so a
+      // name-only save stays valid and chat-only.
       presetSelect.value = "custom";
       baseUrlField.value = "";
-      renderCliChoices(preset.runtimeId);
       updatePresetNote();
       updateKeyHint();
-    } else {
-      presetSelect.value = "openai";
-      baseUrlField.value = PROVIDER_PRESETS[0].baseUrl;
-      renderCliChoices(ompHarnessId());
-      updatePresetNote();
-      updateKeyHint();
+      renderCliChoices(preset?.cli || ompHarnessId());
     }
   }
 
@@ -901,7 +907,7 @@
     const name = nameField.value.trim();
     const baseUrl = baseUrlField.value.trim();
     const modelId = modelField.value.trim();
-    const cliId = cliSelect.value;
+    const cliId = cliSelect.value || null;
     const prior = presets.find(({ id }) => id === edit.value);
     errorNote.textContent = "";
     if (prior && prior.provider === "chatgpt-plan") return;
@@ -909,40 +915,31 @@
       errorNote.textContent = "Enter a card name.";
       return;
     }
-    const endpointMode = Boolean(baseUrl && modelId);
-    if (!endpointMode && !cliId) {
-      errorNote.textContent = "Enter a base URL and model, or choose a CLI under “Run in IDE via”.";
-      return;
-    }
     const activeSurfaces = prior ? ["chat-workbench", "files-view", "direct"]
       .filter((destination) => preference(destination)?.id === prior.id) : [];
     saving = true;
     save.disabled = true;
     try {
-      let runtimeId;
-      let provider;
-      let model;
-      if (endpointMode) {
-        const body = { name, baseUrl, models: [modelId] };
+      // Write the endpoint through to the OpenAI-compatible store only when a base
+      // URL is present. A card may be saved with no endpoint, no model and no CLI.
+      let endpointId = endpointEditId;
+      if (baseUrl) {
+        const existing = endpointEditId ? providerList().find((item) => item.id === endpointEditId) : null;
+        const body = { name: existing?.name || name, baseUrl };
+        if (modelId) body.models = [modelId];
         if (apiKeyField.value.trim()) body.apiKey = apiKeyField.value.trim();
         const endpoint = endpointEditId
           ? await request(`/api/openai-providers/${encodeURIComponent(endpointEditId)}`, { method: "PUT", body })
           : await request("/api/openai-providers", { body });
         document.dispatchEvent(new CustomEvent("openai-providers-reload"));
-        runtimeId = endpoint.id;
-        provider = "openai-compatible";
-        model = modelId;
-      } else {
-        runtimeId = cliId;
-        provider = "configured";
-        model = null;
+        endpointId = endpoint.id;
       }
       const preset = await request(prior ? `/api/core-presets/${encodeURIComponent(prior.id)}` : "/api/core-presets", {
         method: prior ? "PUT" : "POST",
-        body: { name, runtimeId, provider, model },
+        body: { name, endpoint: endpointId || null, model: modelId || null, cli: cliId },
       });
       if (prior) {
-        if (["runtimeId", "provider", "model", "effort"].some((key) => preset[key] !== prior[key])) {
+        if (["endpoint", "model", "cli"].some((key) => preset[key] !== prior[key])) {
           window.releaseCardMemoryGrant(prior.id);
           for (const destination of activeSurfaces) {
             savePreference(destination, "");
@@ -958,7 +955,7 @@
       renderCatalog();
       document.dispatchEvent(new CustomEvent("core-preset-ready"));
       const routeChanged = prior && activeSurfaces.length
-        && ["runtimeId", "provider", "model", "effort"].some((key) => preset[key] !== prior[key]);
+        && ["endpoint", "model", "cli"].some((key) => preset[key] !== prior[key]);
       show("core-preset-status", routeChanged
         ? `Saved ${preset.name}. Select the card again to use its updated destination.` : `Saved ${preset.name}.`);
     } catch (error) {

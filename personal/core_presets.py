@@ -1,4 +1,10 @@
-"""Local named execution presets and interactive task defaults."""
+"""Local named execution presets and interactive task defaults.
+
+A core card (preset) is now the clean three-axis model: an optional
+OpenAI-compatible ``endpoint``, an optional ``model`` and an optional ``cli``
+(an IDE/agent runtime id). Only ``name`` is required; every other axis may be
+left blank and filled in later.
+"""
 
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -10,9 +16,21 @@ from memories import InputError, checked_database, clean_name, clean_text, name_
 
 DIRECT_PLAN = "chatgpt-plan"
 TASKS = ("conversation", "coding")
-FIELDS = {"name", "runtimeId", "provider", "model", "effort"}
+FIELDS = {"name", "endpoint", "model", "cli"}
 ID = re.compile(r"[a-f0-9]{32}")
+MODEL = re.compile(r"[A-Za-z0-9._:/-]{1,128}")
 MAX_PRESETS = 128
+
+# The columns the pre-three-axis schema used. Their presence means the table
+# still needs the versioned migration below.
+_LEGACY_COLUMNS = {"runtime", "provider", "model", "effort"}
+
+_NEW_TABLE = """
+    CREATE TABLE IF NOT EXISTS presets(
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL UNIQUE,
+        endpoint TEXT, model TEXT, cli TEXT
+    );
+"""
 
 
 def identity_anchor(identity):
@@ -35,23 +53,25 @@ def identity_anchor(identity):
 
 
 class CorePresets:
-    """One small registry per Control Room host, with no endpoint or secrets."""
+    """One small registry per Control Room host, with no endpoint secrets of its own.
 
-    def __init__(self, data_root, agents, plan):
+    The OpenAI-compatible provider store (base URLs and keys) lives elsewhere; a
+    card only names a provider id (``endpoint``), a model and a CLI.
+    """
+
+    def __init__(self, data_root, agents, plan, providers=None):
         self._path = Path(data_root) / "core-presets.sqlite3"
         self.agents = agents
         self.plan = plan
+        self.providers = providers
 
     @contextmanager
     def _db(self):
         with closing(sqlite3.connect(checked_database(self._path), timeout=5)) as db:
             db.row_factory = sqlite3.Row
+            self._migrate(db)
             db.execute("PRAGMA foreign_keys=ON")
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS presets(
-                    id TEXT PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL UNIQUE,
-                    runtime TEXT NOT NULL, provider TEXT NOT NULL, model TEXT, effort TEXT
-                );
+            db.executescript(_NEW_TABLE + """
                 CREATE TABLE IF NOT EXISTS assignments(
                     task TEXT PRIMARY KEY, preset TEXT NOT NULL REFERENCES presets(id) ON DELETE CASCADE
                 );
@@ -60,12 +80,75 @@ class CorePresets:
                 yield db
 
     @staticmethod
+    def _mapped(row):
+        """Map one legacy preset row to (endpoint, model, cli)."""
+        provider = row.get("provider")
+        runtime = row.get("runtime")
+        model = row.get("model")
+        if provider == "openai-compatible":
+            return runtime, model, "oh-my-pi"
+        if provider == "configured":
+            return None, None, runtime
+        if provider == "chatgpt-plan":
+            return None, model, "codex"
+        return runtime, model, None
+
+    def _migrate(self, db):
+        """Rebuild a legacy presets table in place. Safe to run repeatedly.
+
+        Serialized with a write lock so concurrent connections cannot both
+        rebuild: the loser blocks, then re-reads the (now current) schema and
+        returns without touching the already-migrated rows.
+        """
+        if "runtime" not in {row["name"] for row in db.execute("PRAGMA table_info(presets)")}:
+            return
+        db.execute("PRAGMA foreign_keys=OFF")
+        db.execute("BEGIN IMMEDIATE")
+        # Re-check under the write lock: a concurrent connection may have just finished.
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(presets)")}
+        if "runtime" not in columns:
+            db.commit()
+            return
+        db.execute("""CREATE TABLE presets_new(
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL UNIQUE,
+            endpoint TEXT, model TEXT, cli TEXT
+        )""")
+        for row in db.execute("SELECT * FROM presets").fetchall():
+            endpoint, model, cli = self._mapped(dict(row))
+            db.execute(
+                "INSERT INTO presets_new(id,name,name_key,endpoint,model,cli) VALUES (?,?,?,?,?,?)",
+                (row["id"], row["name"], row["name_key"], endpoint, model, cli),
+            )
+        # Rebuild assignments against the new table so no stale FK survives the swap.
+        db.execute("""CREATE TABLE assignments_new(
+            task TEXT PRIMARY KEY, preset TEXT NOT NULL REFERENCES presets_new(id) ON DELETE CASCADE
+        )""")
+        db.execute("INSERT INTO assignments_new SELECT task, preset FROM assignments")
+        db.execute("DROP TABLE assignments")
+        db.execute("DROP TABLE presets")
+        db.execute("ALTER TABLE presets_new RENAME TO presets")
+        db.execute("ALTER TABLE assignments_new RENAME TO assignments")
+        db.commit()
+
+    @staticmethod
     def _preset(row):
         if row is None:
             raise KeyError("Unknown core preset.")
+        endpoint, model, cli = row["endpoint"], row["model"], row["cli"]
+        # Compatibility projection for the chat/IDE surfaces that still route by
+        # a (runtimeId, provider) pair. Derived, never stored.
+        if endpoint:
+            runtime_id, provider = endpoint, "openai-compatible"
+        elif cli == "codex" and model:
+            runtime_id, provider = "chatgpt-plan", "chatgpt-plan"
+        elif cli:
+            runtime_id, provider = cli, "configured"
+        else:
+            runtime_id, provider = None, None
         return {
-            "id": row["id"], "name": row["name"], "runtimeId": row["runtime"],
-            "provider": row["provider"], "model": row["model"], "effort": row["effort"],
+            "id": row["id"], "name": row["name"],
+            "endpoint": endpoint, "model": model, "cli": cli,
+            "runtimeId": runtime_id, "provider": provider, "effort": None,
         }
 
     @staticmethod
@@ -74,54 +157,50 @@ class CorePresets:
             raise InputError("Choose a saved core preset.")
         return value
 
+    @staticmethod
+    def _optional(value, label):
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise InputError(f"Enter a valid {label}.")
+        value = value.strip()
+        return value or None
+
+    def _known_endpoint(self, endpoint):
+        if self.providers is None:
+            return bool(endpoint)
+        try:
+            self.providers.get(endpoint)
+            return True
+        except InputError:
+            return False
+
+    def _known_cli(self, cli):
+        if self.agents is None:
+            return bool(cli)
+        try:
+            choices = self.agents.choices()
+        except ValueError:
+            return False
+        return any(choice.get("id") == cli for choice in choices)
+
     def _validate(self, row, old=None):
         if not isinstance(row, dict) or row.keys() - FIELDS:
-            raise InputError("A preset needs a name and supported runtime settings.")
+            raise InputError("A preset needs a name; endpoint, model and CLI are optional.")
         settings = {**(old or {}), **row}
         name = clean_text(settings.get("name"), label="Preset name", max_bytes=120)
         if any(ord(char) < 32 or ord(char) == 127 for char in name):
             raise InputError("The preset name cannot contain control characters.")
-        runtime = settings.get("runtimeId")
-        provider = settings.get("provider")
-        if old and (provider, runtime) != (old["provider"], old["runtimeId"]):
-            for field in ("model", "effort"):
-                if field not in row:
-                    settings[field] = None
-        model = settings.get("model")
-        effort = settings.get("effort")
-        if not isinstance(runtime, str) or provider not in ("configured", "chatgpt-plan", "openai-compatible"):
-            raise InputError("Choose a runtime and supported provider.")
-        if old and all(settings.get(field) == old[field] for field in FIELDS - {"name"}):
-            return name, name_key(name), runtime, provider, model, effort
-        if provider == "openai-compatible":
-            if not isinstance(model, str) or not model.strip() or effort is not None:
-                raise InputError("Choose a model for the OpenAI-compatible core.")
-            if re.fullmatch(r"[A-Za-z0-9._:/-]{1,128}", runtime) is None:
-                raise InputError("Choose a configured OpenAI-compatible provider.")
-            return name, name_key(name), runtime, provider, model, effort
-        choices = {choice["id"]: choice for choice in self.agents.choices()}
-        choice = choices.get(runtime)
-        if runtime != DIRECT_PLAN and (choice is None or not choice["available"]):
-            raise InputError("Choose an installed runtime.")
-        if runtime == DIRECT_PLAN and provider != "chatgpt-plan":
-            raise InputError("ChatGPT plan chat requires the ChatGPT plan provider.")
-        if provider == "configured":
-            if model is not None or effort is not None:
-                raise InputError("Configured CLI presets use that runtime's own model settings.")
-        else:
-            if runtime != DIRECT_PLAN and not choice.get("planSupported", runtime == "codex"):
-                raise InputError("This runtime cannot use the ChatGPT plan provider.")
-            if not isinstance(model, str):
-                raise InputError("Choose a ChatGPT plan model.")
-            selected = next((option for option in self.plan.models() if option["id"] == model), None)
-            if selected is None:
-                raise InputError("Choose a model from your ChatGPT plan catalog.")
-            if effort is not None and (
-                runtime == DIRECT_PLAN or not choice.get("supportsReasoningEffort", runtime == "codex")
-                or not isinstance(effort, str) or effort not in selected.get("reasoningEfforts", ())
-            ):
-                raise InputError("Choose a reasoning effort advertised by the selected Codex model.")
-        return name, name_key(name), runtime, provider, model, effort
+        endpoint = self._optional(settings.get("endpoint"), "endpoint")
+        model = self._optional(settings.get("model"), "model")
+        cli = self._optional(settings.get("cli"), "CLI")
+        if model is not None and MODEL.fullmatch(model) is None:
+            raise InputError("Enter a valid model ID, for example deepseek/deepseek-v4.1-flash.")
+        if endpoint is not None and not self._known_endpoint(endpoint):
+            raise InputError("Choose a saved OpenAI-compatible endpoint.")
+        if cli is not None and not self._known_cli(cli):
+            raise InputError("Choose an available CLI runtime.")
+        return name, name_key(name), endpoint, model, cli
 
     def list(self):
         with self._db() as db:
@@ -140,7 +219,7 @@ class CorePresets:
                 db.execute("BEGIN IMMEDIATE")
                 if db.execute("SELECT COUNT(*) FROM presets").fetchone()[0] >= MAX_PRESETS:
                     raise InputError("Control Room already has the maximum number of core presets.")
-                db.execute("INSERT INTO presets VALUES (?,?,?,?,?,?,?)", (preset_id, *settings))
+                db.execute("INSERT INTO presets VALUES (?,?,?,?,?,?)", (preset_id, *settings))
                 return self._preset(db.execute("SELECT * FROM presets WHERE id=?", (preset_id,)).fetchone())
         except sqlite3.IntegrityError:
             raise InputError("A core preset with that name already exists.") from None
@@ -155,12 +234,12 @@ class CorePresets:
                 current = self._preset(db.execute("SELECT * FROM presets WHERE id=?", (preset_id,)).fetchone())
                 if prior != current:
                     raise InputError("The preset changed. Reload it before editing.")
-                if settings[2] == DIRECT_PLAN and db.execute(
+                if settings[4] is None and db.execute(
                     "SELECT 1 FROM assignments WHERE task='coding' AND preset=?", (preset_id,),
                 ).fetchone():
-                    raise InputError("The coding assignment requires a native runtime.")
+                    raise InputError("The coding assignment requires a card with a CLI runtime.")
                 db.execute(
-                    "UPDATE presets SET name=?,name_key=?,runtime=?,provider=?,model=?,effort=? WHERE id=?",
+                    "UPDATE presets SET name=?,name_key=?,endpoint=?,model=?,cli=? WHERE id=?",
                     (*settings, preset_id),
                 )
                 return self._preset(db.execute("SELECT * FROM presets WHERE id=?", (preset_id,)).fetchone())
@@ -194,8 +273,8 @@ class CorePresets:
                 preset = self._preset(db.execute(
                     "SELECT * FROM presets WHERE id=?", (self._key(preset_id),),
                 ).fetchone())
-                if task == "coding" and preset["runtimeId"] == DIRECT_PLAN:
-                    raise InputError("The coding assignment requires a native runtime.")
+                if task == "coding" and preset["cli"] is None:
+                    raise InputError("The coding assignment requires a card with a CLI runtime.")
                 db.execute(
                     "INSERT INTO assignments VALUES (?,?) ON CONFLICT(task) DO UPDATE SET preset=excluded.preset",
                     (task, preset_id),

@@ -258,9 +258,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "GET" and key is None:
                 self.json(200, {"presets": presets.list()})
             elif self.command == "POST" and key is None:
-                self.json(201, presets.create(self.body(("name", "runtimeId", "provider"), ("model", "effort"))))
+                self.json(201, presets.create(self.body(("name",), ("endpoint", "model", "cli"))))
             elif self.command == "PUT" and key is not None:
-                self.json(200, presets.update(key, self.body(("name", "runtimeId", "provider"), ("model", "effort"))))
+                self.json(200, presets.update(key, self.body(("name",), ("endpoint", "model", "cli"))))
             elif self.command == "DELETE" and key is not None:
                 deleted = presets.delete(key)
                 library.memory_access.forget(key)
@@ -675,7 +675,7 @@ def main():
             server.openai_providers = OpenAICompatible(library.root)
             server.agents = AgentRuntimes(library.root, server.conversations, server.runtime,
                                           args.agent_runtimes, args.omp_model, server.openai_providers)
-            server.presets = CorePresets(library.root, server.agents, server.plan)
+            server.presets = CorePresets(library.root, server.agents, server.plan, server.openai_providers)
             server.conversations.presets = server.presets
             server.conversations.memory_processing = MemoryProcessing(
                 server.conversations, server.presets,

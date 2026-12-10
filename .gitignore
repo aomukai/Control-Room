@@ -93,3 +93,8 @@ __pycache__/
 # under legacy/ (voice models, Java source, node_modules) is ignored.
 # -------------------------
 legacy/
+
+# -------------------------
+# Local verification artifacts (screenshots, ad-hoc scripts)
+# -------------------------
+.verify/

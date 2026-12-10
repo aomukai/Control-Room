@@ -42,7 +42,7 @@
     const li = document.createElement("li");
     const info = document.createElement("span");
     const models = item.models || [];
-    info.textContent = `${item.name} · ${item.baseUrl}${item.hasKey ? "" : " · no key"}`
+    info.textContent = `${item.name} · ${item.baseUrl}${item.hasKey ? " · key set" : " · no key"}`
       + (models.length ? ` · ${models.length} runtime${models.length === 1 ? "" : "s"}` : "");
     const actions = document.createElement("span");
     const edit = document.createElement("button");
