@@ -24,6 +24,7 @@ stay in one place.
 """
 
 import base64
+import logging
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import hashlib
@@ -34,6 +35,8 @@ import re
 import sqlite3
 
 from memory_models import chat_completion, chat_completion_message
+
+logger = logging.getLogger(__name__)
 from core_presets import identity_anchor
 from memories import InputError, MAX_MESSAGE_BYTES, checked_database, clean_text
 
@@ -370,7 +373,9 @@ class SimpleChat:
 
         block, sources = search_and_fetch(question)
         if not block:
+            logger.warning("Card-chat web search returned no results; a search engine may be blocked.")
             return "", sources
+        logger.info("Card-chat web search fired: %d source(s).", len(sources))
         return ("Web search results (fetched top pages)\n\n" + block), sources
 
     @staticmethod
