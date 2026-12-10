@@ -172,6 +172,32 @@ class SimpleChatTest(unittest.TestCase):
         resumed = self.service.conversation(SCOPE, CARD)
         self.assertEqual(len(resumed["turns"]), 4)
 
+    def test_image_attachment_is_sent_as_a_vision_part(self):
+        import base64
+        png = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 48).decode()
+        result = self.service.turn(SCOPE, {
+            "presetId": CARD, "question": "what is this?",
+            "files": [{"name": "shot.png", "mime": "image/png", "data": png}],
+        })
+        self.assertEqual(result["reply"], "canned reply")
+        user = [m for m in self.provider.requests[-1][2]["messages"] if m["role"] == "user"][-1]
+        self.assertIsInstance(user["content"], list)
+        self.assertEqual([p["type"] for p in user["content"]], ["text", "image_url"])
+        self.assertEqual(user["content"][0]["text"], "what is this?")
+        url = user["content"][1]["image_url"]["url"]
+        self.assertTrue(url.startswith("data:image/png;base64,"))
+        self.assertTrue(url.endswith(png))
+
+    def test_text_attachment_still_injected_as_text(self):
+        self.service.turn(SCOPE, {
+            "presetId": CARD, "question": "summarize",
+            "files": [{"name": "notes.txt", "mime": "text/plain", "text": "hello notes"}],
+        })
+        messages = self.provider.requests[-1][2]["messages"]
+        self.assertIn("hello notes", json.dumps(messages))
+        user = [m for m in messages if m["role"] == "user"][-1]
+        self.assertEqual(user["content"], "summarize")
+
     def test_clear_empties_the_card(self):
         self.service.turn(SCOPE, {"presetId": CARD, "question": "hi"})
         self.service.clear(SCOPE, CARD)

@@ -43,7 +43,7 @@ NATIVE_ROUTE = re.compile(
 SIMPLE_CHAT_ROUTE = re.compile(
     r"/api/mycelia/([a-f0-9]{32})/simple-chat(?:/([a-f0-9]{32}))?(?:/(memory-consent))?"
 )
-MAX_BODY = 2 * 1024 * 1024
+MAX_BODY = 8 * 1024 * 1024
 PAIR_PAGE = b"""<!doctype html>
 <html lang="en">
 <meta charset="utf-8">
@@ -461,14 +461,14 @@ class Handler(BaseHTTPRequestHandler):
         name = re.sub(r"[^A-Za-z0-9._ -]", "_", name).strip() or "attachment"
         mime = clean_text(data["mime"], label="Attachment type", max_bytes=120)
         raw = data["data"]
-        if not isinstance(raw, str) or len(raw) > 2 * 1024 * 1024:
+        if not isinstance(raw, str) or len(raw) > 5 * 1024 * 1024:
             raise InputError("Attachment data is too large.")
         try:
             blob = base64.b64decode(raw, validate=True)
         except ValueError as error:
             raise InputError("Attachment data is not valid base64.") from error
-        if not blob or len(blob) > 1024 * 1024:
-            raise InputError("Attachments may be at most 1 MiB.")
+        if not blob or len(blob) > 3 * 1024 * 1024:
+            raise InputError("Attachments may be at most 3 MiB.")
         workspace_id = data.get("workspaceId")
         base = self.server.library.root / "attachments"
         if workspace_id:

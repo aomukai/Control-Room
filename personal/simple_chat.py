@@ -51,6 +51,13 @@ DEFAULT_COMPACT_TOKENS = 6000
 DEFAULT_KEEP_RECENT = 2
 # Total injected attachment text budget (across all files on a turn).
 FILE_CHAR_CAP = 20000
+# Attached images are delivered to the model as vision content parts. Bound how
+# many ride a single turn and how large each may be, so one message cannot
+# balloon the request.
+MAX_IMAGE_ATTACHMENTS = 6
+MAX_IMAGE_BASE64 = 8 * 1024 * 1024  # per-image base64 cap (~6 MB decoded)
+# Rough per-image token cost for the context-budget estimate (vision tokens).
+IMAGE_TOKEN_ESTIMATE = 1200
 
 TEXT_EXTENSIONS = {
     "txt", "md", "markdown", "rst", "csv", "tsv", "json", "yaml", "yml", "toml",
@@ -412,6 +419,32 @@ class SimpleChat:
     # --- turn-building helpers -------------------------------------------------
 
     @staticmethod
+    def _split_attachments(files):
+        """Split attached files into (text_files, images).
+
+        An image is an entry whose ``mime`` starts with ``image/`` and that
+        carries base64 ``data``; it is returned as ``(mime, base64)`` to be sent
+        to the model as a vision content part. Everything else stays a
+        text/document file, handled by ``_file_context``.
+        """
+        if files is None:
+            return [], []
+        if not isinstance(files, list):
+            raise InputError("Attached files must be a list.")
+        text_files, images = [], []
+        for entry in files:
+            if not isinstance(entry, dict):
+                raise InputError("Each attached file must have a name and its text.")
+            mime = str(entry.get("mime") or "")
+            data = entry.get("data")
+            if mime.startswith("image/") and isinstance(data, str) and data:
+                if len(data) <= MAX_IMAGE_BASE64:
+                    images.append((mime, data))
+            else:
+                text_files.append(entry)
+        return text_files, images[:MAX_IMAGE_ATTACHMENTS]
+
+    @staticmethod
     def _file_context(files):
         if files is None:
             return ""
@@ -445,7 +478,20 @@ class SimpleChat:
 
     @staticmethod
     def _estimate_tokens(messages):
-        return sum(len(m["content"]) for m in messages) // CHARS_PER_TOKEN
+        total = 0
+        for message in messages:
+            content = message.get("content")
+            if isinstance(content, str):
+                total += len(content)
+            elif isinstance(content, list):
+                for part in content:
+                    if not isinstance(part, dict):
+                        continue
+                    if part.get("type") == "text":
+                        total += len(part.get("text") or "")
+                    elif part.get("type") == "image_url":
+                        total += IMAGE_TOKEN_ESTIMATE * CHARS_PER_TOKEN
+        return total // CHARS_PER_TOKEN
 
     def _compact(self, base_url, model, api_key, summary, recent):
         """Fold all but the last keep_recent turns into the running summary."""
@@ -574,14 +620,24 @@ class SimpleChat:
 
         web_search = preset.get("internet", True)
         files = data.get("files")
+        text_files, images = self._split_attachments(files)
 
         injected, sources = [], []
         injected.extend(self._memory_preamble(scope, question))
-        file_block = self._file_context(files)
+        file_block = self._file_context(text_files)
         if file_block:
             injected.append({"role": "system", "content": file_block})
             if api_key and api_key in file_block:
                 raise InputError("The message contains credential material.")
+
+        # Deliver attached images as vision content parts (the card's core sees
+        # them directly). With no images the user message stays a plain string.
+        user_content: object = question
+        if images:
+            parts: list[dict] = [{"type": "text", "text": question}]
+            for mime, base64_data in images:
+                parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{base64_data}"}})
+            user_content = parts
 
         with self._db() as db:
             all_turns = self._turns(db, scope, preset_id)
@@ -598,7 +654,7 @@ class SimpleChat:
             if summary:
                 preview.append({"role": "system", "content": "Summary of earlier conversation:\n" + summary})
             preview += [{"role": t["role"], "content": t["text"]} for t in recent]
-            preview.append({"role": "user", "content": question})
+            preview.append({"role": "user", "content": user_content})
             if self._estimate_tokens(preview) > self.compact_tokens and len(recent) > self.keep_recent:
                 summary, folded_to = self._compact(base_url, model, api_key, summary, recent)
                 if folded_to is not None:
@@ -615,7 +671,7 @@ class SimpleChat:
             if summary:
                 messages.append({"role": "system", "content": "Summary of earlier conversation:\n" + summary})
             messages += [{"role": t["role"], "content": t["text"]} for t in recent]
-            messages.append({"role": "user", "content": question})
+            messages.append({"role": "user", "content": user_content})
             messages = self._merge_system(messages)
 
             tools = []

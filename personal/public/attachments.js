@@ -8,8 +8,41 @@
 // uploaded to the loopback host, which returns an on-disk path the agent can
 // open when it lives inside a granted workspace.
 (() => {
-  const MAX_UPLOAD_BYTES = 1024 * 1024;      // hard per-file cap (server enforces the same)
-  const MAX_INLINE_IMAGE_BYTES = 600 * 1024; // larger images fall back to a path reference
+  const MAX_UPLOAD_BYTES = 3 * 1024 * 1024;        // hard per-file cap (server enforces the same)
+  const MAX_INLINE_IMAGE_BYTES = 2 * 1024 * 1024;  // images larger than this are downscaled to fit
+  const MAX_IMAGE_EDGE = 2048;                     // long-edge target when downscaling
+
+  // Downscale an oversized image so it fits the inline budget. Returns the
+  // original file when it already fits, when it is unusable on a canvas, or
+  // when downscaling would not shrink it. Keeps PNG as PNG (crisp screenshots)
+  // and re-encodes everything else as JPEG.
+  async function fitImage(file, maxBytes) {
+    if (!file || !file.type.startsWith("image/") || file.size <= maxBytes) return file;
+    let bitmap;
+    try {
+      bitmap = await createImageBitmap(file);
+    } catch {
+      return file;
+    }
+    const type = file.type === "image/png" ? "image/png" : "image/jpeg";
+    const long = Math.max(bitmap.width, bitmap.height) || 1;
+    try {
+      for (let edge = Math.min(MAX_IMAGE_EDGE, long); edge >= 512; edge = Math.round(edge * 0.8)) {
+        const scale = Math.min(1, edge / long);
+        const w = Math.max(1, Math.round(bitmap.width * scale));
+        const h = Math.max(1, Math.round(bitmap.height * scale));
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        canvas.getContext("2d").drawImage(bitmap, 0, 0, w, h);
+        const blob = await new Promise((res) => canvas.toBlob(res, type, 0.9));
+        if (blob && blob.size <= maxBytes) return new File([blob], file.name || "image", { type });
+      }
+    } finally {
+      bitmap.close && bitmap.close();
+    }
+    return file;
+  }
 
   function formatSize(bytes) {
     if (bytes < 1024) return `${bytes} B`;
@@ -116,16 +149,17 @@
       const lines = [];
       try {
         for (const item of items) {
-          const base64 = await readBase64(item.file);
+          const file = item.kind === "image" ? await fitImage(item.file, MAX_INLINE_IMAGE_BYTES) : item.file;
+          const base64 = await readBase64(file);
           const uploaded = await request("/api/attachments", {
             body: {
-              name: item.file.name || "attachment",
-              mime: item.file.type || "application/octet-stream",
+              name: file.name || "attachment",
+              mime: file.type || "application/octet-stream",
               data: base64,
               workspaceId: workspaceId || null,
             },
           });
-          if (item.kind === "image" && item.file.size <= MAX_INLINE_IMAGE_BYTES) {
+          if (item.kind === "image" && file.size <= MAX_INLINE_IMAGE_BYTES) {
             lines.push(`![${uploaded.name}](data:${uploaded.mime};base64,${base64})`);
           }
           lines.push(`- ${uploaded.name} (${uploaded.mime}, ${formatSize(uploaded.size)}): ${uploaded.path}`);
@@ -150,13 +184,14 @@
     async function resolveFiles() {
       const files = [];
       for (const item of items) {
-        const name = item.file.name || "attachment";
-        const mime = item.file.type || "";
+        const file = item.kind === "image" ? await fitImage(item.file, MAX_INLINE_IMAGE_BYTES) : item.file;
+        const name = file.name || "attachment";
+        const mime = file.type || "";
         try {
-          if (isTextLike(item.file)) {
-            files.push({ name, mime, text: await readText(item.file) });
+          if (isTextLike(file)) {
+            files.push({ name, mime, text: await readText(file) });
           } else {
-            files.push({ name, mime, data: await readBase64(item.file) });
+            files.push({ name, mime, data: await readBase64(file) });
           }
         } catch (failure) {
           error = failure.message || `Could not read ${name}.`;
