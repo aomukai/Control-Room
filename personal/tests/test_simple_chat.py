@@ -156,13 +156,15 @@ class SimpleChatTest(unittest.TestCase):
         self.assertEqual(auth, "Bearer sk-test")
         self.assertEqual(body["model"], MODEL)
         self.assertFalse(body["stream"])
-        self.assertEqual([m["role"] for m in body["messages"]], ["user"])
+        # A single orientation system message leads every turn.
+        self.assertEqual([m["role"] for m in body["messages"]], ["system", "user"])
+        self.assertEqual(body["messages"][-1]["content"], "hello")
 
         # A second turn includes the first exchange in its context.
         self.service.turn(SCOPE, {"presetId": CARD, "question": "again"})
         body = self.provider.requests[-1][2]
-        self.assertEqual([m["role"] for m in body["messages"]], ["user", "assistant", "user"])
-        self.assertEqual(body["messages"][0]["content"], "hello")
+        self.assertEqual([m["role"] for m in body["messages"]], ["system", "user", "assistant", "user"])
+        self.assertEqual(body["messages"][1]["content"], "hello")
 
         resumed = self.service.conversation(SCOPE, CARD)
         self.assertEqual(len(resumed["turns"]), 4)
@@ -208,8 +210,9 @@ class SimpleChatTest(unittest.TestCase):
         service = SimpleChat(self.root, FakeLibrary(self.root), FakePresets({CARD: offline}), self.store)
         result = service.turn(SCOPE, {"presetId": CARD, "question": "quantum reactor demo"})
         body = self.provider.requests[-1][2]
-        # No system context was injected and no sources recorded.
-        self.assertEqual([m["role"] for m in body["messages"]], ["user"])
+        # Only the orientation system message; no web context, no sources.
+        self.assertEqual([m["role"] for m in body["messages"]], ["system", "user"])
+        self.assertNotIn("Web search results", body["messages"][0]["content"])
         self.assertEqual(result["sources"], [])
 
     def test_unknown_scope_and_card(self):
