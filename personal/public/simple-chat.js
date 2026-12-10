@@ -11,7 +11,7 @@
 // native.js: it renders and persists its own turns and never touches approvals,
 // auto-approve or the agent event stream.
 (() => {
-  const active = { card: null, cardId: null, turns: [], sending: false, controller: null, remember: true };
+  const active = { card: null, cardId: null, turns: [], sending: false, controller: null, remember: false };
   let attachments = null;
 
   const view = () => element("simple-chat-view");
