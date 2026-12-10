@@ -170,12 +170,18 @@
       return;
     }
     show("simple-chat-error");
+    // Show the user's own message immediately, before the reply arrives.
+    const optimistic = { role: "user", text: question, created: new Date().toISOString() };
+    active.turns.push(optimistic);
+    renderTranscript();
     // Reading an attached file counts as "thinking" too.
     if (attachmentsCtl().items.length) setStatus("Thinking...", "busy");
     const resolved = attachmentsCtl().items.length
       ? await attachmentsCtl().resolveFiles()
       : { files: [], error: "" };
     if (resolved.error) {
+      active.turns = active.turns.filter((t) => t !== optimistic);
+      renderTranscript();
       show("simple-chat-error", resolved.error);
       if (active.cardId === card.id) setStatus("Ready", "ready");
       return;
@@ -199,7 +205,11 @@
       attachmentsCtl().clear();
     } catch (err) {
       if (err.name === "AbortError") return;
-      if (active.cardId === card.id) show("simple-chat-error", err.message);
+      if (active.cardId === card.id) {
+        active.turns = active.turns.filter((t) => t !== optimistic);
+        renderTranscript();
+        show("simple-chat-error", err.message);
+      }
     } finally {
       if (active.cardId === card.id) {
         setBusy(false);
