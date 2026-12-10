@@ -37,6 +37,16 @@
     element("simple-chat-question").readOnly = busy;
   }
 
+  // One simple status at a time in the slim bar above the composer:
+  // "Searching..." (web search/fetch), "Thinking..." (model call or reading an
+  // attachment) or "Ready" (idle). `state` drives the dot colour/animation.
+  function setStatus(text, state) {
+    const bar = element("simple-chat-statusbar");
+    const label = element("simple-chat-status");
+    if (label) label.textContent = text;
+    if (bar) bar.dataset.state = state || "ready";
+  }
+
   function renderSources(sources) {
     if (!Array.isArray(sources) || !sources.length) return null;
     const list = document.createElement("ul");
@@ -122,7 +132,7 @@
     scope.textContent = card?.name || "Chat";
     scope.title = card?.name || "";
     show("simple-chat-error");
-    element("simple-chat-status").textContent = "";
+    setStatus("Ready", "ready");
     element("simple-chat-question").value = "";
     view().hidden = false;
     const chat = element("native-view");
@@ -160,18 +170,21 @@
       return;
     }
     show("simple-chat-error");
+    // Reading an attached file counts as "thinking" too.
+    if (attachmentsCtl().items.length) setStatus("Thinking...", "busy");
     const resolved = attachmentsCtl().items.length
       ? await attachmentsCtl().resolveFiles()
       : { files: [], error: "" };
     if (resolved.error) {
       show("simple-chat-error", resolved.error);
+      if (active.cardId === card.id) setStatus("Ready", "ready");
       return;
     }
     const webSearch = !!element("simple-chat-websearch").checked;
     const controller = new AbortController();
     active.controller = controller;
     setBusy(true);
-    element("simple-chat-status").textContent = webSearch ? "Searching the web…" : "Thinking…";
+    setStatus(webSearch ? "Searching..." : "Thinking...", "busy");
     try {
       const data = await request(base(), {
         body: { presetId: card.id, question, webSearch, files: resolved.files },
@@ -184,17 +197,12 @@
       element("simple-chat-question").value = "";
       attachmentsCtl().clear();
     } catch (err) {
-      if (err.name === "AbortError") {
-        element("simple-chat-status").textContent = "Stopped.";
-        return;
-      }
+      if (err.name === "AbortError") return;
       if (active.cardId === card.id) show("simple-chat-error", err.message);
     } finally {
       if (active.cardId === card.id) {
         setBusy(false);
-        if (element("simple-chat-status").textContent !== "Stopped.") {
-          element("simple-chat-status").textContent = "";
-        }
+        setStatus("Ready", "ready");
         element("simple-chat-question").focus();
       }
     }
@@ -214,7 +222,7 @@
       renderTranscript();
       populateConversations();
       show("simple-chat-error");
-      element("simple-chat-status").textContent = "";
+      setStatus("Ready", "ready");
     } catch (error) {
       show("simple-chat-error", error.message);
     }

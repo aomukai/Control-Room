@@ -604,6 +604,10 @@
               <p class="error" id="simple-chat-error" role="alert"></p>
               <div id="simple-chat-history" class="simple-chat-history" aria-label="Conversation"></div>
               <form id="simple-chat-form" class="chat-input-container">
+                <div class="chat-status-bar" id="simple-chat-statusbar" role="status" aria-live="polite" data-state="ready">
+                  <span class="status-dot" aria-hidden="true"></span>
+                  <span class="status-text" id="simple-chat-status">Ready</span>
+                </div>
                 <label class="sr-only" id="simple-chat-question-label" for="simple-chat-question">Message</label>
                 <textarea id="simple-chat-question" placeholder="Write a message…" name="question" rows="3" aria-describedby="simple-chat-status"></textarea>
                 <div class="attachment-chips" id="simple-chat-chips" aria-live="polite" hidden></div>
@@ -616,7 +620,6 @@
                     <input type="checkbox" id="simple-chat-websearch">
                     <span>Web search</span>
                   </label>
-                  <p class="status" id="simple-chat-status" role="status"></p>
                   <button type="submit" class="primary" id="simple-chat-send">Send</button>
                 </div>
               </form>
