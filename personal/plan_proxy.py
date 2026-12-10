@@ -158,7 +158,9 @@ class _Handler(BaseHTTPRequestHandler):
                 if response.status != 200:
                     self._remote_error(proxy, response)
                     return
-                if response.headers.get_content_type() != "text/event-stream":
+                # The plan endpoint streams SSE but sometimes omits the
+                # Content-Type, so only treat an explicit JSON body as an error.
+                if response.headers.get_content_type() == "application/json":
                     self._error(502, "The ChatGPT plan endpoint returned an unreadable stream.")
                     return
                 self._headers(200, "text/event-stream")

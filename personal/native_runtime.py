@@ -42,6 +42,47 @@ TURN_ERROR = (
     "The core could not complete the turn. Check the isolated host's "
     "provider settings and workspace access, then try again."
 )
+USAGE_LIMIT_ERROR = "Usage limit reached. Try again once your allowance resets."
+RATE_LIMIT_ERROR = "Temporarily rate-limited. Try again shortly."
+AUTH_ERROR = "Authentication failed. Check the runtime credentials."
+ACCESS_ERROR = "Access denied. Check permissions."
+PROVIDER_ERROR = "The provider or upstream service returned an error. Try again shortly."
+
+
+def _error_text(value):
+    """Best-effort error string from a Codex turn or error payload."""
+    if isinstance(value, dict):
+        for key in ("message", "detail", "description", "error"):
+            inner = value.get(key)
+            if isinstance(inner, str) and inner.strip():
+                return inner
+            if isinstance(inner, dict):
+                nested = inner.get("message")
+                if isinstance(nested, str) and nested.strip():
+                    return nested
+        return ""
+    return value if isinstance(value, str) else ""
+
+
+def _turn_error_message(turn, params):
+    """Map a failed Codex turn to a user-facing message."""
+    turn = turn if isinstance(turn, dict) else {}
+    params = params if isinstance(params, dict) else {}
+    text = _error_text(turn.get("error")) or _error_text(params.get("error")) or _error_text(turn)
+    low = text.lower()
+    if "429" in low:
+        return RATE_LIMIT_ERROR if "rate" in low else USAGE_LIMIT_ERROR
+    if "401" in low or "unauthorized" in low or "authentication" in low:
+        return AUTH_ERROR
+    if "403" in low or "forbidden" in low or "access denied" in low:
+        return ACCESS_ERROR
+    if re.search(r"\b5\d\d\b", low) or "bad gateway" in low or "upstream" in low:
+        return PROVIDER_ERROR
+    if text.strip():
+        return f"The runtime failed: {text.strip()[:300]}"
+    return TURN_ERROR
+
+
 SANDBOX_CWD = "/workspace"
 APPROVAL_METHODS = {
     "item/commandExecution/requestApproval": "command",
@@ -67,6 +108,42 @@ SECRET_PATTERN = re.compile(
     r"""(?:"[^"]*"|'[^']*'|[^\s,;&]+)""",
     re.IGNORECASE,
 )
+
+
+def _usage_tokens(payload):
+    """Pull token counts from a runtime usage payload — per-turn input/output
+    and/or context-window consumption (used/size) — tolerating camelCase
+    (ACP/OMP) and snake_case (Codex app-server) spellings, and looking one level
+    into a nested usage object. Returns None when nothing recognisable is found."""
+    if not isinstance(payload, dict):
+        return None
+
+    def pick(source, *names):
+        for name in names:
+            value = source.get(name)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                return int(value)
+        return None
+
+    found: dict = {}
+    for candidate in (payload, payload.get("usage"), payload.get("token_usage"),
+                      payload.get("tokenUsage"), payload.get("last_token_usage")):
+        if not isinstance(candidate, dict):
+            continue
+        up = pick(candidate, "inputTokens", "input_tokens", "promptTokens", "prompt_tokens")
+        down = pick(candidate, "outputTokens", "output_tokens", "completionTokens", "completion_tokens")
+        if up is not None or down is not None:
+            found.setdefault("input", up or 0)
+            found.setdefault("output", down or 0)
+        # ACP's usage_update reports context-window consumption (used/size), not
+        # per-turn input/output; surface it so the strip can show a window gauge.
+        used = pick(candidate, "used", "contextUsed", "context_used", "tokensUsed")
+        size = pick(candidate, "size", "contextSize", "context_size", "contextWindow", "context_window")
+        if used is not None:
+            found.setdefault("context_used", used)
+        if size is not None:
+            found.setdefault("context_size", size)
+    return found or None
 
 
 def _text(value, maximum=2000):
@@ -312,6 +389,12 @@ class Runtime:
             companion = installed.with_name(name)
             if companion.is_file():
                 settings.append((companion, f"/{name}"))
+        if session.provider != "chatgpt-plan":
+            # A configured Codex runs on its own host configuration and login.
+            for name in ("config.toml", "auth.json"):
+                source = Path.home() / ".codex" / name
+                if source.is_file():
+                    settings.append((source, f"/profile/.codex/{name}"))
         shell_env = 'PATH="/usr/bin:/bin"'
         if session.recall_server is not None:
             settings += [
@@ -365,12 +448,8 @@ class Runtime:
                 "-c", 'model_providers.control_room_local={ name="Control Room localhost", '
                 f'base_url={json.dumps(endpoint)}, wire_api="responses", requires_openai_auth=false }}',
             ]
-        else:
-            args += ["-c", 'forced_login_method="api"', "-c", 'model_provider="openai"']
-            env["OPENAI_BASE_URL"] = "https://api.openai.com/v1"
-            api_key = os.environ.get("CONTROL_ROOM_CODEX_API_KEY")
-            if api_key:
-                env["OPENAI_API_KEY"] = api_key
+        # A configured Codex (no local endpoint) runs on its own ~/.codex
+        # configuration and login, mounted above.
         if model:
             args += ["-c", f"model={json.dumps(model)}"]
         if effort:
@@ -918,9 +997,11 @@ class Runtime:
             if outcome:
                 activity = f"{activity}\n{outcome}" if activity else outcome
         try:
+            work = bool(session.capture_tools) or session.capture_size > 0
             self._conversations.finish_native(
                 session.mycelium, session.conversation, session.id,
                 state, answer, activity=activity, error=error, observed=session.observed,
+                capture=work,
             )
         except (KeyError, OSError, RuntimeError, ValueError, sqlite3.Error):
             with self._lock:
@@ -1065,6 +1146,9 @@ class Runtime:
             if not session.approvals and session.status == "approval":
                 session.set_status("running")
         elif method == "turn/completed" and isinstance(params.get("turn"), dict):
+            tokens = _usage_tokens(params["turn"]) or _usage_tokens(params)
+            if tokens is not None:
+                session.emit("usage", **tokens)
             status = params["turn"].get("status")
             for item in params["turn"].get("items") or ():
                 if isinstance(item, dict) and item.get("type") == "agentMessage":
@@ -1080,6 +1164,6 @@ class Runtime:
             elif status == "completed":
                 session.final_status = "completed"
             else:
-                session.capture_error = TURN_ERROR
+                session.capture_error = _turn_error_message(params.get("turn"), params)
                 session.emit("error", message=session.capture_error)
                 session.final_status = "failed"

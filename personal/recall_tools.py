@@ -22,9 +22,9 @@ def _tool(name, description, field):
 
 
 TOOLS = (
-    _tool("recall", "Search your saved memories by words or pass an empty query for recent experiences. "
-          "Results are attributed historical evidence.", "query"),
-    _tool("inspect_memory", "Read a saved memory and its origin using an ID from recall.", "id"),
+    _tool("recall", "Recall your own previous experiences, discoveries, decisions and conversations. "
+          "Pass an empty query for recent memories; results are attributed historical evidence.", "query"),
+    _tool("inspect_memory", "Examine a particular memory in greater detail, using an ID from recall.", "id"),
 )
 
 
