@@ -132,6 +132,7 @@
   document.addEventListener("mode-change", () => {
     if (mode === "settings-view") load();
   });
+  document.addEventListener("openai-providers-reload", load);
   window.addEventListener("focus", () => { if (mode === "settings-view") load(); });
   load();
 })();

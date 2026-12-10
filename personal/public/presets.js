@@ -2,10 +2,6 @@
 
 (() => {
   const selector = element("core-preset-select");
-  const runtime = element("core-preset-runtime");
-  const edit = element("core-preset-edit");
-  const model = element("core-preset-model");
-  const effort = element("core-preset-effort");
   const form = element("core-preset-form");
   const cardList = element("agent-list");
   const cardFooter = element("workbench-agent-footer");
@@ -16,7 +12,6 @@
   let selectionRequest = 0;
   let assignmentBusy = false;
   let workbenchSurfaceChosen = false;
-  let routeTouched = false;
 
   function node(tag, className, text = "") {
     const item = document.createElement(tag);
@@ -32,6 +27,14 @@
     return item;
   }
 
+  function option(value, label, disabled = false) {
+    const row = document.createElement("option");
+    row.value = value;
+    row.textContent = label;
+    row.disabled = disabled;
+    return row;
+  }
+
   function modalRow(label, field) {
     const row = node("div", "modal-row");
     const caption = node("label", "modal-label", label);
@@ -40,85 +43,119 @@
     return row;
   }
 
+  function inlineRow(label, ...fields) {
+    const row = node("div", "modal-row");
+    const caption = node("label", "modal-label", label);
+    const line = node("div", "agent-settings-inline");
+    line.append(...fields);
+    row.append(caption, line);
+    return row;
+  }
+
+  // ---- Provider presets: each prefills the endpoint base URL -----------------
+  // Anthropic speaks its own Messages API, so it is offered only as a template
+  // with a note — Control Room cannot chat over it without a compatible gateway.
+  const PROVIDER_PRESETS = [
+    { key: "openai", label: "OpenAI", baseUrl: "https://api.openai.com/v1" },
+    { key: "deepseek", label: "DeepSeek", baseUrl: "https://api.deepseek.com/v1" },
+    { key: "qwen", label: "Qwen (Alibaba Cloud)", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1" },
+    { key: "openrouter", label: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1" },
+    { key: "anthropic", label: "Anthropic", baseUrl: "https://api.anthropic.com",
+      note: "Anthropic uses its own API and needs a compatible gateway. This is a template only." },
+    { key: "custom", label: "Custom", baseUrl: "" },
+  ];
+
+  // ---- Wizard dialog ---------------------------------------------------------
   const dialog = node("dialog", "core-settings-dialog");
   dialog.setAttribute("aria-labelledby", "core-settings-title");
   const modal = node("div", "modal agent-settings-modal");
-  const heading = node("h2", "modal-title", "Core settings");
+  const heading = node("h2", "modal-title", "New core card");
   heading.id = "core-settings-title";
   const modalBody = node("div", "modal-body agent-settings-body");
   const modalButtons = node("div", "modal-buttons");
   const errorNote = node("p", "modal-hint modal-error-hint");
   errorNote.setAttribute("role", "alert");
-  const provider = node("select", "modal-select");
-  provider.id = "core-settings-provider";
-  provider.append(option("configured", "Configured CLI"), option("chatgpt-plan", "ChatGPT plan"),
-    option("openai-compatible", "OpenAI-compatible"));
-  const endpoint = node("input", "modal-input");
-  endpoint.id = "core-settings-endpoint";
-  endpoint.readOnly = true;
-  const endpointChoice = node("select", "modal-select");
-  endpointChoice.id = "core-settings-omp-endpoint";
-  const endpointRow = modalRow("Base URL", endpoint);
-  const endpointChoiceRow = modalRow("Base URL", endpointChoice);
-  endpointChoiceRow.hidden = true;
-  const search = node("input", "modal-input");
-  search.type = "search";
-  search.placeholder = "Search models…";
-  search.setAttribute("aria-label", "Search models");
-  const refresh = button("Refresh", "modal-btn modal-btn-secondary", refreshCatalog);
-  const reset = element("core-memory-reset");
-  const save = element("core-preset-save");
+
+  const edit = element("core-preset-edit");
+  edit.classList.add("modal-select");
   const nameField = element("core-preset-name");
-  const modelRow = element("core-preset-model-row");
-  const modelText = element("core-preset-model-text");
-  const modelTextRow = element("core-preset-model-text-row");
-  const effortRow = element("core-preset-effort-row");
-  const modelLabel = node("label", "modal-label", "Model");
-  modelLabel.htmlFor = model.id;
-  const modelListRow = node("div", "agent-settings-inline");
-  const modelHint = node("p", "modal-hint");
-  const remove = button("Delete core", "modal-btn modal-btn-secondary", deleteCore);
-  const ideCorePicker = node("div", "ide-core-picker");
-  const ideCoreList = node("div", "ide-core-options");
-  ideCoreList.id = "agent-select";
-  ideCoreList.hidden = true;
-  ideCoreList.setAttribute("role", "listbox");
-  ideCoreList.setAttribute("aria-label", "Saved coding cores");
-  const ideCoreAvatar = node("span", "agent-avatar-placeholder", "?");
-  ideCoreAvatar.setAttribute("aria-hidden", "true");
-  const ideCoreButton = button("", "agent-avatar-btn", toggleIdeCorePicker);
-  ideCoreButton.id = "agent-avatar-btn";
-  ideCoreButton.setAttribute("aria-haspopup", "listbox");
-  ideCoreButton.setAttribute("aria-expanded", "false");
-  ideCoreButton.setAttribute("aria-controls", ideCoreList.id);
-  ideCoreButton.append(ideCoreAvatar);
-  const ideCoreSummary = node("div", "ide-core-summary");
-  const ideCoreName = node("span", "ide-core-name");
-  const ideCoreModel = node("span", "ide-core-model");
-  ideCoreSummary.append(ideCoreName, ideCoreModel);
-  ideCorePicker.append(ideCoreButton, ideCoreSummary, ideCoreList);
-  ideCorePicker.hidden = true;
-  // The IDE core picker is retired: the chat header shows only the runtime
-  // dropdown, so the picker is never mounted into the DOM.
-  const legacyForm = form.parentElement;
-  form.className = "core-settings-form";
   nameField.classList.add("modal-input");
-  for (const select of [edit, runtime, model, effort]) select.classList.add("modal-select");
-  modelText.classList.add("modal-input");
-  for (const row of [modelRow, modelTextRow, effortRow]) row.classList.add("modal-row");
-  modelListRow.append(model, refresh);
-  modelRow.replaceChildren(modelLabel, search, modelListRow, modelHint);
-  effortRow.querySelector("label").classList.add("modal-label");
-  reset.classList.add("modal-btn", "modal-btn-secondary");
+
+  const presetSelect = node("select", "modal-select");
+  presetSelect.id = "core-wizard-preset";
+  presetSelect.append(...PROVIDER_PRESETS.map(({ key, label }) => option(key, label)));
+
+  const presetNote = node("p", "modal-hint");
+  presetNote.hidden = true;
+
+  const baseUrlField = node("input", "modal-input");
+  baseUrlField.id = "core-wizard-baseurl";
+  baseUrlField.autocomplete = "off";
+  baseUrlField.spellcheck = false;
+  baseUrlField.placeholder = "https://api.openai.com/v1";
+
+  const modelField = node("input", "modal-input");
+  modelField.id = "core-wizard-model";
+  modelField.autocomplete = "off";
+  modelField.spellcheck = false;
+  modelField.setAttribute("list", "core-wizard-model-list");
+  modelField.placeholder = "deepseek/deepseek-v4.1-flash";
+  const modelList = node("datalist", "");
+  modelList.id = "core-wizard-model-list";
+  const fetchModels = button("Fetch models", "modal-btn modal-btn-secondary", doFetchModels);
+
+  const apiKeyField = node("input", "modal-input");
+  apiKeyField.id = "core-wizard-key";
+  apiKeyField.type = "password";
+  apiKeyField.autocomplete = "off";
+  apiKeyField.spellcheck = false;
+  const keyHint = node("p", "modal-hint");
+
+  const endpointSelect = node("select", "modal-select");
+  endpointSelect.id = "core-wizard-endpoint";
+  const newEndpoint = button("New endpoint", "modal-btn modal-btn-secondary", () => beginNewEndpoint());
+  const deleteEndpoint = button("Delete endpoint", "modal-btn modal-btn-secondary", doDeleteEndpoint);
+
+  const cliSelect = node("select", "modal-select");
+  cliSelect.id = "core-wizard-cli";
+  const browseCli = button("Browse…", "modal-btn modal-btn-secondary", openCliBrowse);
+  const cliNote = node("p", "modal-hint", "Leave blank for chat-only.");
+
+  const save = element("core-preset-save");
+  const reset = element("core-memory-reset");
+  const remove = button("Delete core", "modal-btn modal-btn-secondary", deleteCore);
   save.classList.add("modal-btn", "modal-btn-primary");
-  modalBody.append(modalRow("Core to edit", edit), modalRow("Name", nameField),
-    modalRow("Provider", provider), modalRow("Runtime", runtime), endpointRow, endpointChoiceRow,
-    modelRow, modelTextRow, effortRow, errorNote, reset);
+  reset.classList.add("modal-btn", "modal-btn-secondary");
+
+  const endpointRow = inlineRow("Saved endpoint", endpointSelect, newEndpoint, deleteEndpoint);
+  const modelInline = node("div", "agent-settings-inline");
+  modelInline.append(modelField, fetchModels);
+  const modelLabel = node("label", "modal-label", "Model");
+  modelLabel.htmlFor = modelField.id;
+  const modelRowEl = node("div", "modal-row");
+  modelRowEl.append(modelLabel, modelInline, modelList);
+  const keyRow = node("div", "modal-row");
+  const keyLabel = node("label", "modal-label", "API key");
+  keyLabel.htmlFor = apiKeyField.id;
+  keyRow.append(keyLabel, apiKeyField, keyHint);
+
+  modalBody.append(
+    modalRow("Core to edit", edit),
+    modalRow("Card name", nameField),
+    modalRow("Provider preset", presetSelect), presetNote,
+    modalRow("Base URL", baseUrlField),
+    modelRowEl, keyRow, endpointRow,
+    inlineRow("Run in IDE via (optional)", cliSelect, browseCli), cliNote,
+    errorNote, reset,
+  );
   modalButtons.append(remove, button("Cancel", "modal-btn modal-btn-secondary", () => dialog.close()), save);
   form.replaceChildren(modalBody, modalButtons);
   modal.append(heading, form);
   dialog.append(modal);
   document.body.append(dialog);
+
+  // Replace the legacy details form with a launch button, and add the card-list entry.
+  const legacyForm = element("core-preset-settings");
   if (legacyForm?.tagName === "DETAILS") {
     legacyForm.replaceWith(button("Manage core cards", "modal-btn modal-btn-secondary", () => openEditor()));
   }
@@ -131,14 +168,26 @@
     if (caption) caption.hidden = true;
   }
 
-  function option(value, label, disabled = false) {
-    const row = document.createElement("option");
-    row.value = value;
-    row.textContent = label;
-    row.disabled = disabled;
-    return row;
+  // ---- CLI browse dialog (declared in index.html) ----------------------------
+  const cliBrowseDialog = element("cli-browse-dialog");
+  const cliBrowsePath = element("cli-browse-path");
+  const cliBrowseList = element("cli-folder-list");
+  const cliBrowseUp = element("cli-browse-up");
+  const cliBrowseHome = element("cli-browse-home");
+  const cliBrowseAdd = element("cli-browse-add");
+  const cliBrowseCancel = element("cli-browse-cancel");
+  const cliBrowseFile = element("cli-browse-file");
+  const cliBrowseName = element("cli-browse-name");
+  const cliBrowseArgs = element("cli-browse-args");
+  let browsePath = null;
+  if (cliBrowseDialog) {
+    cliBrowseUp.addEventListener("click", () => loadBrowse(cliBrowseUp.dataset.parent || null));
+    cliBrowseHome.addEventListener("click", () => loadBrowse(null));
+    cliBrowseCancel.addEventListener("click", () => cliBrowseDialog.close());
+    cliBrowseAdd.addEventListener("click", addCliFromBrowse);
   }
 
+  // ---- helpers ---------------------------------------------------------------
   function surface() {
     if (mode === "files-view") return mode;
     return workbenchAgent === "direct" ? "direct" : "chat-workbench";
@@ -148,16 +197,18 @@
     return `control-room.core.${surfaceName}`;
   }
 
+  function providerList() {
+    return window.openAICompatibleProviders?.() || [];
+  }
+
   function available(preset) {
     if (preset.runtimeId === "chatgpt-plan") return planModels.some(({ id }) => id === preset.model);
     if (preset.provider === "openai-compatible") {
-      return (window.openAICompatibleProviders?.() || []).some(({ id }) => id === preset.runtimeId);
+      return providerList().some(({ id }) => id === preset.runtimeId);
     }
     const cli = runtimeOptions.find(({ id }) => id === preset.runtimeId);
     if (!cli || cli.available === false) return false;
-    if (preset.provider !== "chatgpt-plan") return true;
-    const selectedModel = planModels.find(({ id }) => id === preset.model);
-    return Boolean(selectedModel && (!preset.effort || selectedModel.reasoningEfforts?.includes(preset.effort)));
+    return true;
   }
 
   function preference(surfaceName) {
@@ -298,63 +349,10 @@
       }));
     selector.value = current?.id || "";
     if (cardList) renderCards(current);
-    renderIdeCorePicker();
     show("core-preset-status", current
       ? available(current) ? "Matching sessions can resume." : "This core is unavailable. Choose another core."
       : "");
   }
-
-  function closeIdeCorePicker(restoreFocus = false) {
-    if (ideCoreList.hidden) return;
-    ideCoreList.hidden = true;
-    ideCoreButton.setAttribute("aria-expanded", "false");
-    if (restoreFocus && !ideCorePicker.hidden) ideCoreButton.focus();
-  }
-
-  function toggleIdeCorePicker() {
-    if (!ideCoreList.hidden) {
-      closeIdeCorePicker(true);
-      return;
-    }
-    renderIdeCorePicker();
-    ideCoreList.hidden = false;
-    ideCoreButton.setAttribute("aria-expanded", "true");
-    const current = ideCoreList.querySelector('[aria-selected="true"]:not(:disabled)');
-    (current || ideCoreList.querySelector("button:not(:disabled)"))?.focus();
-  }
-
-  function renderIdeCorePicker() {
-    // Retired: the chat header no longer hosts this picker — the runtime
-    // dropdown (#native-runtime) is the single model selector. Kept as a
-    // safe no-op so existing callers (renderSelector) stay valid.
-  }
-
-  ideCorePicker.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && !ideCoreList.hidden) {
-      event.preventDefault();
-      event.stopPropagation();
-      closeIdeCorePicker(true);
-      return;
-    }
-    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
-    event.preventDefault();
-    if (ideCoreList.hidden) {
-      toggleIdeCorePicker();
-      return;
-    }
-    const items = [...ideCoreList.querySelectorAll("button:not(:disabled)")];
-    const active = items.indexOf(document.activeElement);
-    const index = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1
-      : event.key === "ArrowDown" ? (active + 1) % items.length
-        : (active < 0 ? items.length - 1 : (active + items.length - 1) % items.length);
-    items[index]?.focus();
-  });
-  document.addEventListener("pointerdown", (event) => {
-    if (!ideCorePicker.contains(event.target)) closeIdeCorePicker();
-  });
-  document.addEventListener("focusin", (event) => {
-    if (!ideCorePicker.contains(event.target)) closeIdeCorePicker();
-  });
 
   const CORE_ORDER_KEY = "control-room.core-order";
 
@@ -433,16 +431,21 @@
     });
   }
 
+  function cardSubtitle(preset) {
+    if (preset.provider === "chatgpt-plan") return "ChatGPT plan";
+    if (preset.provider === "openai-compatible") {
+      const endpoint = providerList().find(({ id }) => id === preset.runtimeId);
+      const model = preset.model ? ` · ${preset.model}` : "";
+      return `${endpoint?.name || "OpenAI-compatible endpoint"}${model}`;
+    }
+    const cli = runtimeOptions.find(({ id }) => id === preset.runtimeId);
+    return cli?.name || preset.runtimeId;
+  }
+
   function renderCards(current) {
     const rows = sortByOrder(presets).map((preset) => {
       const active = current?.id === preset.id;
       const ready = available(preset);
-      const cli = runtimeOptions.find(({ id }) => id === preset.runtimeId);
-      const label = preset.runtimeId === "chatgpt-plan" ? "ChatGPT plan"
-        : preset.provider === "chatgpt-plan" ? "Codex · ChatGPT plan"
-          : preset.provider === "openai-compatible"
-            ? (window.openAICompatibleProviders?.() || []).find(({ id }) => id === preset.runtimeId)?.name || "OpenAI-compatible"
-            : cli?.name || preset.runtimeId;
       const row = node("div", `agent-card${active ? " active" : ""}${ready ? "" : " is-disabled"}`);
       row.dataset.agentId = preset.id;
       const main = button("", "agent-card-main", () => choosePreset(preset.id));
@@ -455,7 +458,7 @@
       const name = node("div", "agent-card-name", preset.name);
       name.title = preset.name;
       nameRow.append(name);
-      info.append(nameRow, node("div", "agent-card-role", label));
+      info.append(nameRow, node("div", "agent-card-role", cardSubtitle(preset)));
       const led = node("div", `agent-card-led ${ready ? "ready" : "offline"}`);
       led.title = ready ? "Available" : "Unavailable";
       main.append(avatar, info, led);
@@ -470,9 +473,9 @@
         "<circle cx='5' cy='8' r='1.3'/><circle cx='11' cy='8' r='1.3'/>" +
         "<circle cx='5' cy='12' r='1.3'/><circle cx='11' cy='12' r='1.3'/></svg>";
       bar.append(grip);
-      const status = preset.model || cli?.model || "CLI default";
+      const cli = runtimeOptions.find(({ id }) => id === preset.runtimeId);
+      const status = preset.model || cli?.model || (preset.provider === "openai-compatible" ? "" : "CLI default");
       if (status) bar.append(node("span", "agent-status-pill", status));
-      if (preset.effort) bar.append(node("span", "agent-status-pill", preset.effort));
       const settings = button("Settings", "core-card-settings", () => openEditor(preset.id));
       settings.setAttribute("aria-label", `Settings for ${preset.name}`);
       bar.append(settings);
@@ -484,141 +487,263 @@
     cardList.replaceChildren(...rows);
   }
 
-  function routeOptions() {
-    const variants = ompVariants();
-    const choices = runtimeOptions.filter(({ available, family }) => available !== false &&
-      (family !== "oh-my-pi" || !variants.length)).map((cli) => ({
-      key: cli.id, runtimeId: cli.id, provider: "configured",
-      name: cli.model ? `${cli.name} · ${cli.model}` : cli.name,
+  // ---- CLI choices -----------------------------------------------------------
+  // The IDE harness. Existing endpoint cards run through the Oh My Pi (OMP)
+  // harness, and the configured Qwen card IS OMP, so "Oh My Pi" is the default.
+  function ompHarnessId() {
+    const alias = runtimeOptions.find((row) => row.id === "oh-my-pi");
+    if (alias) return alias.id;
+    const row = runtimeOptions.find((item) => item.family === "oh-my-pi" && !item.aliasFor && item.available !== false)
+      || runtimeOptions.find((item) => item.family === "oh-my-pi");
+    return row?.id || "oh-my-pi";
+  }
+
+  function cliChoices() {
+    const rows = runtimeOptions.filter((row) => !row.aliasFor && row.available !== false).map((row) => ({
+      id: row.id,
+      label: (row.family === "oh-my-pi" && !/^oh my pi/i.test(row.name) ? "Oh My Pi · " : "")
+        + (row.model && !row.name.includes(row.model) ? `${row.name} · ${row.model}` : row.name),
     }));
-    if (variants.length) choices.push({
-      key: "omp-family", runtimeId: "oh-my-pi", provider: "configured", name: "Oh My Pi",
-    });
-    for (const item of (window.openAICompatibleProviders?.() || [])) {
-      choices.push({ key: `oc:${item.id}`, runtimeId: item.id, provider: "openai-compatible", name: item.name });
+    const harness = ompHarnessId();
+    if (!rows.some((row) => row.id === harness)) rows.unshift({ id: harness, label: "Oh My Pi" });
+    return rows;
+  }
+
+  function renderCliChoices(preferred = cliSelect.value) {
+    const rows = cliChoices();
+    // Keep the card's own runtime selectable even if the CLI is not currently discovered.
+    if (preferred && !rows.some((row) => row.id === preferred)) {
+      rows.push({ id: preferred, label: `${preferred} (not detected)` });
     }
-    choices.push({ key: "direct-plan", runtimeId: "chatgpt-plan", provider: "chatgpt-plan", name: "Direct conversation" });
-    if (runtimeOptions.some(({ id, planSupported, available }) =>
-      id === "codex" && planSupported && available !== false)) {
-      choices.push({ key: "codex-plan", runtimeId: "codex", provider: "chatgpt-plan", name: "Codex" });
+    cliSelect.replaceChildren(option("", "None — chat only"), ...rows.map((row) => option(row.id, row.label)));
+    if (rows.some((row) => row.id === preferred)) cliSelect.value = preferred;
+  }
+
+  // ---- Endpoint choices ------------------------------------------------------
+  let endpointEditId = null;
+
+  function matchPresetByUrl(url) {
+    const clean = (url || "").replace(/\/+$/, "");
+    return PROVIDER_PRESETS.find(({ baseUrl }) => baseUrl && baseUrl.replace(/\/+$/, "") === clean)?.key || "custom";
+  }
+
+  function renderEndpointChoices(preferred = endpointEditId) {
+    const rows = providerList();
+    endpointSelect.replaceChildren(option("", "— New endpoint —"),
+      ...rows.map((item) => option(item.id, `${item.name} · ${item.baseUrl}`)));
+    if (preferred && rows.some(({ id }) => id === preferred)) endpointSelect.value = preferred;
+    else endpointSelect.value = "";
+  }
+
+  function updateKeyHint() {
+    const endpoint = providerList().find(({ id }) => id === endpointEditId);
+    if (endpoint?.hasKey) {
+      keyHint.textContent = "A key is already saved for this endpoint. Leave blank to keep it.";
+      apiKeyField.placeholder = "Leave blank to keep the saved key";
+    } else {
+      keyHint.textContent = "Saved with the endpoint, never stored in the card.";
+      apiKeyField.placeholder = "Enter the API key";
     }
-    return choices;
   }
 
-  function ompVariants() {
-    return runtimeOptions.filter((cli) => cli.family === "oh-my-pi" && cli.available !== false &&
-      !cli.aliasFor && typeof cli.endpoint === "string" && typeof cli.model === "string");
+  function updatePresetNote() {
+    const preset = PROVIDER_PRESETS.find(({ key }) => key === presetSelect.value);
+    presetNote.textContent = preset?.note || "";
+    presetNote.hidden = !preset?.note;
   }
 
-  function renderModelChoices() {
-    const selectedId = model.value;
-    const savedEffort = effort.value;
-    const route = routeOptions().find(({ key }) => key === runtime.value);
-    const plan = route?.provider === "chatgpt-plan";
-    const omp = route?.key === "omp-family";
-    const compatible = route?.provider === "openai-compatible";
-    endpointRow.hidden = omp;
-    endpointChoiceRow.hidden = !omp;
-    if (omp) {
-      const previous = endpointChoice.value;
-      const endpoints = [...new Set(ompVariants().map((cli) => cli.endpoint))];
-      endpointChoice.replaceChildren(...endpoints.map((url) => option(url, url)));
-      if (endpoints.includes(previous)) endpointChoice.value = previous;
+  function loadEndpoint(id) {
+    const endpoint = providerList().find((item) => item.id === id);
+    if (!endpoint) return;
+    endpointEditId = endpoint.id;
+    endpointSelect.value = endpoint.id;
+    baseUrlField.value = endpoint.baseUrl;
+    presetSelect.value = matchPresetByUrl(endpoint.baseUrl);
+    if (!modelField.value.trim() && endpoint.models?.length) modelField.value = endpoint.models[0];
+    apiKeyField.value = "";
+    updatePresetNote();
+    updateKeyHint();
+  }
+
+  function beginNewEndpoint() {
+    endpointEditId = null;
+    endpointSelect.value = "";
+    baseUrlField.value = "";
+    modelField.value = "";
+    apiKeyField.value = "";
+    presetSelect.value = "custom";
+    updatePresetNote();
+    updateKeyHint();
+    baseUrlField.focus();
+  }
+
+  async function doDeleteEndpoint() {
+    const id = endpointEditId || endpointSelect.value;
+    const endpoint = providerList().find((item) => item.id === id);
+    if (!endpoint) {
+      errorNote.textContent = "Choose a saved endpoint to delete, or use New endpoint.";
+      return;
     }
-    modelRow.hidden = !route || compatible;
-    modelTextRow.hidden = !compatible;
-    search.hidden = !plan && !omp;
-    model.required = (plan || omp) && !compatible;
-    model.disabled = !plan && !omp;
-    const query = search.value.trim().toLowerCase();
-    const models = planModels.filter(({ id, name }) => id === selectedId ||
-      !query || `${name} ${id}`.toLowerCase().includes(query));
-    const cli = runtimeOptions.find(({ id }) => id === route?.runtimeId);
-    const nativeModels = omp ? ompVariants().filter((item) => item.endpoint === endpointChoice.value &&
-      (item.id === selectedId || !query || `${item.model} ${item.modelProvider}`.toLowerCase().includes(query))) : [];
-    model.replaceChildren(option("", plan || omp ? "Choose a model" : cli?.model || "CLI default"),
-      ...(plan ? models.map(({ id, name }) => option(id, name))
-        : nativeModels.map((item) => option(item.id, `${item.model} · ${item.modelProvider}`))));
-    if (Array.from(model.options).some((item) => item.value === selectedId)) model.value = selectedId;
-    const providerItem = compatible
-      ? (window.openAICompatibleProviders?.() || []).find(({ id }) => id === route.runtimeId) : null;
-    endpoint.value = plan ? "https://api.openai.com/v1"
-      : compatible ? providerItem?.baseUrl || "OpenAI-compatible endpoint"
-        : cli?.endpoint || "Configured by the CLI";
-    modelHint.textContent = compatible
-      ? "Enter the model ID, for example deepseek/deepseek-v4.1-flash."
-      : plan && !planModels.length
-        ? "Connect a ChatGPT account with plan usage to list models."
-        : !plan && !omp && route ? "This runtime selects its model in the CLI configuration." : "";
-    const reasoning = route?.key === "codex-plan" && cli?.supportsReasoningEffort
-      ? planModels.find(({ id }) => id === model.value)?.reasoningEfforts || [] : [];
-    element("core-preset-effort-row").hidden = !reasoning.length;
-    effort.replaceChildren(option("", "Default"), ...reasoning.map((level) => option(level, level)));
-    if (reasoning.includes(savedEffort)) effort.value = savedEffort;
-  }
-
-  function renderRouteChoices(preferred = runtime.value) {
-    const choices = routeOptions().filter((item) => item.provider === provider.value);
-    runtime.replaceChildren(option("", "Choose a runtime"), ...choices.map(({ key, name }) => option(key, name)));
-    if (choices.some(({ key }) => key === preferred)) runtime.value = preferred;
-    else if (choices.length === 1) runtime.value = choices[0].key;
-    renderModelChoices();
-  }
-
-  async function refreshCatalog() {
-    refresh.disabled = true;
-    errorNote.textContent = "";
+    const inUse = presets.filter((preset) => preset.provider === "openai-compatible" && preset.runtimeId === id);
+    if (inUse.length && !window.confirm(`“${endpoint.name}” is used by ${inUse.length} core card(s). Delete the endpoint anyway?`)) return;
+    if (!inUse.length && !window.confirm(`Delete the endpoint “${endpoint.name}”?`)) return;
     try {
-      if (provider.value === "configured") {
-        await loadNativeRuntimes(undefined, { refresh: true });
-      } else if (!planAccountId) {
-        errorNote.textContent = "Connect a ChatGPT account first.";
-      } else {
-        const account = planAccountId;
-        const { models } = await request("/api/chatgpt-auth/models?refresh=1");
-        if (account === planAccountId) {
-          planModels = models;
-          document.dispatchEvent(new CustomEvent("core-catalog-change"));
-          renderNativeProviderControls();
-        }
-      }
+      await request(`/api/openai-providers/${encodeURIComponent(id)}`, { method: "DELETE" });
+      document.dispatchEvent(new CustomEvent("openai-providers-reload"));
+      endpointEditId = null;
+      beginNewEndpoint();
+      show("core-preset-status", `Removed the endpoint ${endpoint.name}.`);
     } catch (error) {
       errorNote.textContent = error.message;
-    } finally {
-      refresh.disabled = false;
     }
   }
 
+  async function doFetchModels() {
+    const baseUrl = baseUrlField.value.trim().replace(/\/+$/, "");
+    if (!baseUrl) {
+      errorNote.textContent = "Enter a base URL first, then fetch its models.";
+      return;
+    }
+    fetchModels.disabled = true;
+    errorNote.textContent = "";
+    try {
+      const headers = {};
+      if (apiKeyField.value.trim()) headers.Authorization = `Bearer ${apiKeyField.value.trim()}`;
+      const response = await fetch(`${baseUrl}/models`, { headers });
+      if (!response.ok) throw new Error(`the endpoint answered ${response.status}`);
+      const data = await response.json();
+      const ids = (Array.isArray(data?.data) ? data.data : Array.isArray(data?.models) ? data.models : [])
+        .map((item) => (typeof item === "string" ? item : item?.id)).filter(Boolean);
+      if (!ids.length) throw new Error("no model list was returned");
+      modelList.replaceChildren(...ids.map((id) => option(id, id)));
+      if (!modelField.value.trim()) modelField.value = ids[0];
+      show("core-preset-status", `Found ${ids.length} model(s). Pick one or type an ID.`);
+    } catch (error) {
+      errorNote.textContent = `Couldn't fetch models from this endpoint (${error.message}). Type the model ID manually.`;
+    } finally {
+      fetchModels.disabled = false;
+    }
+  }
+
+  // ---- CLI browse ------------------------------------------------------------
+  async function openCliBrowse() {
+    if (!cliBrowseDialog) return;
+    show("cli-browse-error");
+    cliBrowseFile.value = "";
+    cliBrowseName.value = "";
+    cliBrowseArgs.value = "";
+    await loadBrowse(null);
+    cliBrowseDialog.showModal();
+    cliBrowseFile.focus();
+  }
+
+  async function loadBrowse(path) {
+    try {
+      const query = path ? `?path=${encodeURIComponent(path)}` : "";
+      const data = await request(`/api/folders${query}`);
+      browsePath = data.path;
+      cliBrowsePath.textContent = data.path;
+      cliBrowseUp.disabled = !data.parent;
+      cliBrowseUp.dataset.parent = data.parent || "";
+      const rows = (data.entries || []).map((entry) => {
+        const li = document.createElement("li");
+        li.append(button(entry.name, "link-button", () => loadBrowse(entry.path)));
+        return li;
+      });
+      if (!rows.length) {
+        const empty = document.createElement("li");
+        empty.textContent = "No subfolders.";
+        rows.push(empty);
+      }
+      cliBrowseList.replaceChildren(...rows);
+    } catch (error) {
+      show("cli-browse-error", error.message);
+    }
+  }
+
+  async function addCliFromBrowse() {
+    const file = cliBrowseFile.value.trim();
+    if (!file) {
+      show("cli-browse-error", "Enter the program name or its absolute path.");
+      return;
+    }
+    const command = file.startsWith("/") ? file : `${browsePath || ""}/${file}`;
+    const name = cliBrowseName.value.trim() || file;
+    const args = cliBrowseArgs.value.trim() ? cliBrowseArgs.value.trim().split(/\s+/).filter(Boolean) : [];
+    cliBrowseAdd.disabled = true;
+    show("cli-browse-error");
+    try {
+      await request("/api/ide-runtimes", { body: { name, command, args } });
+      await loadNativeRuntimes();
+      cliBrowseDialog.close();
+      const added = cliChoices().find((row) => row.label.startsWith(name) || row.label.includes(name));
+      renderCliChoices(added?.id || "");
+      show("core-preset-status", `Added the CLI ${name}.`);
+    } catch (error) {
+      show("cli-browse-error", error.message);
+    } finally {
+      cliBrowseAdd.disabled = false;
+    }
+  }
+
+  // ---- Editor ----------------------------------------------------------------
   function editFields(id) {
     const preset = presets.find((item) => item.id === id);
     edit.value = preset?.id || "";
-    heading.textContent = preset ? `Core settings: ${preset.name}` : "New core";
+    heading.textContent = preset ? `Core card: ${preset.name}` : "New core card";
     reset.hidden = !preset;
     remove.hidden = !preset;
-    search.value = "";
+    errorNote.textContent = "";
     nameField.value = preset?.name || "";
-    provider.value = preset?.provider || "configured";
-    const route = routeOptions().find(({ runtimeId, provider }) =>
-      runtimeId === preset?.runtimeId && provider === preset?.provider);
-    const alias = runtimeOptions.find(({ id }) => id === preset?.runtimeId)?.aliasFor;
-    const cli = ompVariants().find(({ id }) => id === (alias || preset?.runtimeId));
-    renderRouteChoices(cli ? "omp-family" : route?.key || "");
-    if (cli) {
-      endpointChoice.value = cli.endpoint;
-      renderModelChoices();
+    apiKeyField.value = "";
+    modelField.value = "";
+    endpointEditId = null;
+    renderEndpointChoices();
+    const planCard = preset?.provider === "chatgpt-plan";
+    for (const field of [presetSelect, baseUrlField, modelField, fetchModels, apiKeyField,
+      endpointSelect, newEndpoint, deleteEndpoint, cliSelect, browseCli]) field.disabled = planCard;
+    save.disabled = planCard;
+    if (planCard) {
+      errorNote.textContent = "This card uses the ChatGPT plan. Manage it under the ChatGPT connection, not here.";
+      baseUrlField.value = "";
+      presetSelect.value = "custom";
+      renderCliChoices("");
+      updatePresetNote();
+      updateKeyHint();
+      return;
     }
-    model.value = cli?.id || (preset?.provider === "openai-compatible" ? "" : preset?.model) || "";
-    modelText.value = preset?.provider === "openai-compatible" ? preset.model || "" : "";
-    renderModelChoices();
-    effort.value = preset?.effort || "";
-    routeTouched = false;
+    if (preset?.provider === "openai-compatible") {
+      modelField.value = preset.model || "";
+      const endpoint = providerList().find((item) => item.id === preset.runtimeId);
+      if (endpoint) loadEndpoint(endpoint.id);
+      else {
+        presetSelect.value = "custom";
+        baseUrlField.value = "";
+        updatePresetNote();
+        updateKeyHint();
+      }
+      // Endpoint cards run in the IDE through the Oh My Pi harness.
+      renderCliChoices(ompHarnessId());
+    } else if (preset?.provider === "configured") {
+      presetSelect.value = "custom";
+      baseUrlField.value = "";
+      renderCliChoices(preset.runtimeId);
+      updatePresetNote();
+      updateKeyHint();
+    } else {
+      presetSelect.value = "openai";
+      baseUrlField.value = PROVIDER_PRESETS[0].baseUrl;
+      renderCliChoices(ompHarnessId());
+      updatePresetNote();
+      updateKeyHint();
+    }
   }
 
   function openEditor(id = "") {
     errorNote.textContent = "";
     editFields(id);
     if (!dialog.open) dialog.showModal();
-    nameField.focus();
+    if (id) presetSelect.focus(); else nameField.focus();
   }
 
   async function deleteCore() {
@@ -638,12 +763,12 @@
   }
 
   function renderCatalog() {
-    const previous = runtime.value;
     const editing = edit.value;
     edit.replaceChildren(option("", "New card"), ...presets.map(({ id, name }) => option(id, name)));
     if (presets.some(({ id }) => id === editing)) edit.value = editing;
     element("core-memory-reset").hidden = !edit.value;
-    renderRouteChoices(previous);
+    renderEndpointChoices();
+    renderCliChoices();
     renderSelector();
     renderAssignments();
     renderSetupCores();
@@ -708,18 +833,22 @@
   }
   selector.addEventListener("change", () => choosePreset(selector.value));
   edit.addEventListener("change", () => editFields(edit.value));
-  provider.addEventListener("change", () => {
-    routeTouched = true;
-    search.value = "";
-    renderRouteChoices("");
+
+  presetSelect.addEventListener("change", () => {
+    const preset = PROVIDER_PRESETS.find(({ key }) => key === presetSelect.value);
+    if (preset) {
+      endpointEditId = null;
+      endpointSelect.value = "";
+      baseUrlField.value = preset.baseUrl;
+    }
+    updatePresetNote();
+    updateKeyHint();
   });
-  search.addEventListener("input", renderModelChoices);
-  endpointChoice.addEventListener("change", () => {
-    routeTouched = true;
-    search.value = "";
-    model.value = "";
-    renderModelChoices();
+  endpointSelect.addEventListener("change", () => {
+    if (endpointSelect.value) loadEndpoint(endpointSelect.value);
+    else beginNewEndpoint();
   });
+
   element("core-memory-reset").addEventListener("click", async (event) => {
     const card = presets.find(({ id }) => id === edit.value);
     if (!card) return;
@@ -735,10 +864,7 @@
       button.disabled = false;
     }
   });
-  for (const field of [runtime, model]) field.addEventListener("change", () => {
-    routeTouched = true;
-    renderModelChoices();
-  });
+
   document.addEventListener("core-catalog-change", renderCatalog);
   document.addEventListener("openai-providers-change", renderCatalog);
   document.addEventListener("mode-change", renderSelector);
@@ -769,32 +895,51 @@
     });
   }
 
-  element("core-preset-form").addEventListener("submit", async (event) => {
+  form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    const route = routeOptions().find(({ key }) => key === runtime.value);
-    const name = element("core-preset-name").value.trim();
-    const compatible = route?.provider === "openai-compatible";
-    if (saving || !route || !name || ((route.provider === "chatgpt-plan" || route.key === "omp-family") && !model.value)
-        || (compatible && !modelText.value.trim())) return;
+    if (saving) return;
+    const name = nameField.value.trim();
+    const baseUrl = baseUrlField.value.trim();
+    const modelId = modelField.value.trim();
+    const cliId = cliSelect.value;
     const prior = presets.find(({ id }) => id === edit.value);
-    const priorAlias = runtimeOptions.find(({ id }) => id === prior?.runtimeId)?.aliasFor;
-    const selectedRuntime = route.key === "omp-family"
-      ? (!routeTouched && priorAlias === model.value ? prior.runtimeId : model.value)
-      : route.runtimeId;
+    errorNote.textContent = "";
+    if (prior && prior.provider === "chatgpt-plan") return;
+    if (!name) {
+      errorNote.textContent = "Enter a card name.";
+      return;
+    }
+    const endpointMode = Boolean(baseUrl && modelId);
+    if (!endpointMode && !cliId) {
+      errorNote.textContent = "Enter a base URL and model, or choose a CLI under “Run in IDE via”.";
+      return;
+    }
     const activeSurfaces = prior ? ["chat-workbench", "files-view", "direct"]
       .filter((destination) => preference(destination)?.id === prior.id) : [];
     saving = true;
-    element("core-preset-save").disabled = true;
-    show("core-preset-error");
+    save.disabled = true;
     try {
+      let runtimeId;
+      let provider;
+      let model;
+      if (endpointMode) {
+        const body = { name, baseUrl, models: [modelId] };
+        if (apiKeyField.value.trim()) body.apiKey = apiKeyField.value.trim();
+        const endpoint = endpointEditId
+          ? await request(`/api/openai-providers/${encodeURIComponent(endpointEditId)}`, { method: "PUT", body })
+          : await request("/api/openai-providers", { body });
+        document.dispatchEvent(new CustomEvent("openai-providers-reload"));
+        runtimeId = endpoint.id;
+        provider = "openai-compatible";
+        model = modelId;
+      } else {
+        runtimeId = cliId;
+        provider = "configured";
+        model = null;
+      }
       const preset = await request(prior ? `/api/core-presets/${encodeURIComponent(prior.id)}` : "/api/core-presets", {
         method: prior ? "PUT" : "POST",
-        body: {
-          name, runtimeId: selectedRuntime, provider: route.provider,
-          model: route.provider === "chatgpt-plan" ? model.value || null
-            : compatible ? modelText.value.trim() : null,
-          effort: route.key === "codex-plan" ? effort.value || null : null,
-        },
+        body: { name, runtimeId, provider, model },
       });
       if (prior) {
         if (["runtimeId", "provider", "model", "effort"].some((key) => preset[key] !== prior[key])) {
@@ -805,9 +950,10 @@
           }
         }
         presets = presets.map((existing) => existing.id === preset.id ? preset : existing);
+      } else {
+        presets.push(preset);
       }
-      else presets.push(preset);
-      event.target.reset();
+      form.reset();
       dialog.close();
       renderCatalog();
       document.dispatchEvent(new CustomEvent("core-preset-ready"));
@@ -819,7 +965,7 @@
       errorNote.textContent = error.message;
     } finally {
       saving = false;
-      element("core-preset-save").disabled = false;
+      save.disabled = false;
     }
   });
 

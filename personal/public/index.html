@@ -700,5 +700,31 @@
         </div>
       </form>
     </dialog>
+    <dialog id="cli-browse-dialog" aria-labelledby="cli-browse-title">
+      <div class="workspace-add-head">
+        <h2 id="cli-browse-title">Find a CLI program</h2>
+        <p class="status" id="cli-browse-path"></p>
+      </div>
+      <ul id="cli-folder-list" class="file-list"></ul>
+      <div class="modal-row">
+        <label class="modal-label" for="cli-browse-file">Program name or absolute path</label>
+        <input id="cli-browse-file" class="modal-input" autocomplete="off" spellcheck="false" placeholder="opencode">
+      </div>
+      <div class="modal-row">
+        <label class="modal-label" for="cli-browse-name">Display name</label>
+        <input id="cli-browse-name" class="modal-input" autocomplete="off" spellcheck="false" placeholder="My CLI">
+      </div>
+      <div class="modal-row">
+        <label class="modal-label" for="cli-browse-args">Arguments (optional)</label>
+        <input id="cli-browse-args" class="modal-input" autocomplete="off" spellcheck="false" placeholder="acp">
+      </div>
+      <p class="error" id="cli-browse-error" role="alert"></p>
+      <div class="workspace-add-actions">
+        <button type="button" id="cli-browse-up">Up</button>
+        <button type="button" id="cli-browse-home">Home</button>
+        <button type="button" id="cli-browse-add" class="primary">Add CLI</button>
+        <button type="button" id="cli-browse-cancel">Cancel</button>
+      </div>
+    </dialog>
   </body>
 </html>
