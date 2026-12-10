@@ -183,8 +183,30 @@ class SimpleChatTest(unittest.TestCase):
         with self.assertRaises(InputError):
             self.service.turn(SCOPE, {"presetId": CARD, "question": "hi"})
 
-    def test_internet_on_auto_searches_and_injects_context(self):
-        # The card's internet flag (not a request field) drives the search.
+    def test_internet_on_offers_web_tools(self):
+        # The card's internet flag (not a request field) decides whether the web
+        # tools are offered; the model searches itself instead of being fed
+        # results injected from the user's message.
+        online = {**self.card, "internet": True}
+        service = SimpleChat(self.root, FakeLibrary(self.root), FakePresets({CARD: online}), self.store)
+        service.turn(SCOPE, {"presetId": CARD, "question": "hi"})
+        names = [t["function"]["name"] for t in (self.provider.requests[-1][2].get("tools") or [])]
+        self.assertIn("recall_memories", names)
+        self.assertIn("web_search", names)
+        self.assertIn("web_fetch", names)
+        # Context is just the orientation system message + the user turn.
+        self.assertEqual([m["role"] for m in self.provider.requests[-1][2]["messages"]], ["system", "user"])
+
+    def test_internet_off_omits_web_tools(self):
+        offline = {**self.card, "internet": False}
+        service = SimpleChat(self.root, FakeLibrary(self.root), FakePresets({CARD: offline}), self.store)
+        service.turn(SCOPE, {"presetId": CARD, "question": "hi"})
+        names = [t["function"]["name"] for t in (self.provider.requests[-1][2].get("tools") or [])]
+        self.assertNotIn("web_search", names)
+        self.assertNotIn("web_fetch", names)
+        self.assertIn("recall_memories", names)
+
+    def test_web_search_tool_returns_results(self):
         stub = StubSearchServer()
         self.addCleanup(stub.close)
         old = os.environ.get("CONTROL_ROOM_SEARXNG_URL")
@@ -193,30 +215,8 @@ class SimpleChatTest(unittest.TestCase):
                         if old is not None else os.environ.pop("CONTROL_ROOM_SEARXNG_URL", None))
         online = {**self.card, "internet": True}
         service = SimpleChat(self.root, FakeLibrary(self.root), FakePresets({CARD: online}), self.store)
-        result = service.turn(SCOPE, {"presetId": CARD, "question": "quantum reactor demo"})
-        # The first context message is the injected web block, and sources ride along.
-        body = self.provider.requests[-1][2]
-        self.assertEqual(body["messages"][0]["role"], "system")
-        self.assertIn("Web search results", body["messages"][0]["content"])
-        self.assertIn(StubSearchServer.PAGE_TEXT, body["messages"][0]["content"])
-        self.assertTrue(result["sources"])
-        self.assertEqual(result["sources"][0]["url"], f"{stub.base_url}/page")
-
-    def test_internet_off_skips_search(self):
-        stub = StubSearchServer()
-        self.addCleanup(stub.close)
-        old = os.environ.get("CONTROL_ROOM_SEARXNG_URL")
-        os.environ["CONTROL_ROOM_SEARXNG_URL"] = stub.base_url
-        self.addCleanup(lambda: os.environ.__setitem__("CONTROL_ROOM_SEARXNG_URL", old)
-                        if old is not None else os.environ.pop("CONTROL_ROOM_SEARXNG_URL", None))
-        offline = {**self.card, "internet": False}
-        service = SimpleChat(self.root, FakeLibrary(self.root), FakePresets({CARD: offline}), self.store)
-        result = service.turn(SCOPE, {"presetId": CARD, "question": "quantum reactor demo"})
-        body = self.provider.requests[-1][2]
-        # Only the orientation system message; no web context, no sources.
-        self.assertEqual([m["role"] for m in body["messages"]], ["system", "user"])
-        self.assertNotIn("Web search results", body["messages"][0]["content"])
-        self.assertEqual(result["sources"], [])
+        out = service._run_tool_call(SCOPE, "web_search", {"query": "quantum reactor"})
+        self.assertIn(stub.base_url, out)
 
     def test_unknown_scope_and_card(self):
         with self.assertRaises(KeyError):
