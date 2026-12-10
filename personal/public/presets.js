@@ -962,6 +962,8 @@
       setMode("chat-workbench");
     }
     document.dispatchEvent(new CustomEvent("core-preset-change", { detail: { surface: target, preset } }));
+    // A left-click on a card opens the floating workbench chat bound to it.
+    if (target === "chat-workbench") window.openCardChat?.(preset);
     renderSelector();
   }
 

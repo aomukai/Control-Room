@@ -306,3 +306,50 @@ body { line-height: 1.55; }
 form.drop-target { outline: 2px dashed var(--accent); outline-offset: -3px; }
 
 /* ---- Collapsible newsfeed (removed) ---- */
+
+/* ---- Floating card chat panel (workbench) ---------------------------------- */
+/* Reuses the native agent-chat component (#native-view) as a dismissible overlay.
+   Opened by left-clicking a workbench card; the header pill shows the card name
+   and the role reads "Chat". A plain chat approves nothing, so Auto-approve is
+   hidden here. */
+.card-chat-panel {
+  position: fixed;
+  top: 4.6rem;
+  right: 1rem;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  width: min(440px, calc(100vw - 2rem));
+  height: min(620px, calc(100dvh - 6rem));
+  background: var(--bg-light, #1f242b);
+  border: 1px solid var(--border-color);
+  border-radius: .7rem;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, .55);
+  overflow: hidden;
+}
+.card-chat-panel[hidden] { display: none !important; }
+.card-chat-close {
+  position: absolute;
+  top: .3rem;
+  right: .45rem;
+  z-index: 2;
+  width: 1.7rem;
+  height: 1.7rem;
+  padding: 0;
+  line-height: 1;
+  font-size: 1.1rem;
+  background: transparent;
+  border: 0;
+  color: var(--muted);
+  cursor: pointer;
+}
+.card-chat-close:hover { color: var(--text); }
+.card-chat-mount { flex: 1 1 auto; min-height: 0; display: flex; }
+.card-chat-mount #native-view { flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; }
+.card-chat-mount #chat-panel { flex: 1 1 auto; min-width: 0; max-width: none; width: 100%; border-left: 0; display: flex; flex-direction: column; }
+.card-chat-panel .chat-header { padding-right: 2.2rem; }
+.card-chat-panel #native-yolo { display: none; }
+/* The card defines the runtime/model, so hide the runtime selector in the panel;
+   this also frees the header so the "Chat" role and card-name pill read cleanly. */
+.card-chat-panel #native-runtime-control { display: none; }
+.card-chat-panel .chat-header-left { flex: 1 1 auto; }

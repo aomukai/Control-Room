@@ -270,9 +270,13 @@ function changeNativeScope() {
     presetId: preset?.id, effort: preset?.effort || null,
     identityId: activeView.identity?.id || null, mindName: mindDisplayName(), controller: new AbortController(),
   };
-  const scopeLabel = `${workspace?.name || "No workspace"}${model ? " · Using ChatGPT plan" : ""}`;
+  const isWorkbenchChat = nativeMode === "chat-workbench";
+  const scopeLabel = isWorkbenchChat
+    ? (preset?.name || "Chat")
+    : `${workspace?.name || "No workspace"}${model ? " · Using ChatGPT plan" : ""}`;
   show("native-scope", scopeLabel);
   element("native-scope").title = scopeLabel;
+  show("native-heading", isWorkbenchChat ? "Chat" : "Agent chat");
   element("native-runtime-control").hidden = false;
   element("native-plan-control").hidden = runtimeId !== "codex" || !planModels.length;
   const composerLabel = `Message to ${mindDisplayName()}`;

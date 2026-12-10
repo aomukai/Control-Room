@@ -461,8 +461,8 @@ element("ask-form").addEventListener("submit", (event) => {
     return;
   }
   workbenchAgent = "codex";
-  setWorkbenchPane("chat");
   setMode("chat-workbench");
+  window.openCardChat?.();
   const composer = element("native-question");
   if (!element("native-runtime").value) {
     show("native-error", "Your question is still in Memory. Choose an available CLI runtime first.");
@@ -499,22 +499,25 @@ function renderMode() {
   element("explorer-panel").hidden = !started || !ide;
   element("explorer-resize").hidden = !started || !ide;
   element("left-sidebar").hidden = !started;
-  const showingChat = workbenchPane === "chat";
-  element("workbench-empty").hidden = !showingChat || Boolean(activeView && !activeView.readOnly);
-  // The ChatGPT & history surface is retired: the workbench always shows the native agent chat.
-  element("workbench-direct-slot").hidden = true;
-  element("workbench-native-slot").hidden = !showingChat;
-  element("workbench-widgets").hidden = showingChat;
-  if (ide || mode === "chat-workbench") {
+  // The agent chat is no longer embedded in the workbench: it lives in the IDE
+  // (workspace mode) and, on the workbench, only inside the floating card chat.
+  if (ide || !started) closeCardChat();
+  if (ide) {
     const chat = element("native-view");
-    const slot = element(ide ? "ide-native-slot" : "workbench-native-slot");
+    const slot = element("ide-native-slot");
     if (chat.parentElement !== slot) slot.append(chat);
     chat.hidden = false;
     const activity = element("native-activity-widget");
-    const activitySlot = element(ide ? "ide-activity-slot" : "workbench-activity-slot");
+    const activitySlot = element("ide-activity-slot");
     if (activity.parentElement !== activitySlot) activitySlot.append(activity);
-    if (ide) activity.open = true;
+    activity.open = true;
     show("native-heading", "Agent chat");
+  } else if (started) {
+    // Keep the agent-activity widget inside the (parked) native chat so it rides
+    // along into the floating panel when a card is opened.
+    const activity = element("native-activity-widget");
+    const activitySlot = element("workbench-activity-slot");
+    if (activity && activitySlot && activity.parentElement !== activitySlot) activitySlot.append(activity);
   }
 }
 
@@ -650,6 +653,102 @@ function setWorkbenchPane(pane) {
 
 document.addEventListener("core-preset-change", ({ detail }) => {
   if (detail.preset && ["direct", "chat-workbench"].includes(detail.surface)) setWorkbenchPane("chat");
+});
+
+// ---- Floating card chat (workbench) ---------------------------------------
+// Reuses the single native agent-chat component (#native-view). Left-clicking a
+// card on the workbench opens it as a floating overlay bound to that card's core
+// via the same activeCorePreset("chat-workbench") path the IDE chat uses. The
+// native chat keys state per card (preset), so each card keeps and resumes its
+// own session; click-outside only hides the panel — it never clears a session.
+let cardChatOpen = false;
+
+// Per-card "last conversation" pointer, so reopening a card (even after a full
+// page reload, when the native component's own sessionStorage pointer is gone)
+// auto-resumes that card's most recent conversation. The conversations themselves
+// are stored durably by the server; this only remembers which one to reselect.
+const CARD_CHAT_STORE = "control-room.card-chat-last";
+function readCardChatStore() {
+  try { return JSON.parse(localStorage.getItem(CARD_CHAT_STORE) || "{}") || {}; } catch { return {}; }
+}
+function writeCardChatStore(map) {
+  try { localStorage.setItem(CARD_CHAT_STORE, JSON.stringify(map)); } catch { /* memory only */ }
+}
+function floatingCardId() {
+  return window.activeCorePreset?.("chat-workbench")?.id || null;
+}
+function saveFloatingCardChat() {
+  const panel = element("card-chat-panel");
+  if (!panel || panel.hidden) return;
+  const cardId = floatingCardId();
+  if (!cardId) return;
+  const cid = element("native-conversations")?.value || "";
+  const map = readCardChatStore();
+  if (cid) map[cardId] = cid; else delete map[cardId];
+  writeCardChatStore(map);
+}
+// After the native chat rebinds to a card, wait for its history list to load and
+// select the remembered conversation for that card.
+function restoreFloatingCardChat(cardId) {
+  const target = readCardChatStore()[cardId];
+  if (!target) return;
+  let tries = 0;
+  const tick = () => {
+    if (!cardChatOpen || floatingCardId() !== cardId) return;
+    const sel = element("native-conversations");
+    if (!sel) return;
+    if (sel.value === target) return;
+    if ([...sel.options].some((option) => option.value === target)) {
+      sel.value = target;
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+      return;
+    }
+    if (++tries < 40) setTimeout(tick, 120);
+  };
+  tick();
+}
+
+function openCardChat(preset) {
+  const panel = element("card-chat-panel");
+  if (!panel) return;
+  const chat = element("native-view");
+  const mount = element("card-chat-mount");
+  if (chat && mount && chat.parentElement !== mount) mount.appendChild(chat);
+  if (chat) chat.hidden = false;
+  panel.hidden = false;
+  cardChatOpen = true;
+  const composer = element("native-question");
+  if (composer && !composer.readOnly) composer.focus();
+  const cardId = preset?.id || floatingCardId();
+  if (cardId) restoreFloatingCardChat(cardId);
+}
+window.openCardChat = openCardChat;
+
+function closeCardChat() {
+  const panel = element("card-chat-panel");
+  if (!panel) return;
+  saveFloatingCardChat();
+  panel.hidden = true;
+  cardChatOpen = false;
+}
+window.closeCardChat = closeCardChat;
+
+element("card-chat-close")?.addEventListener("click", () => closeCardChat());
+element("native-conversations")?.addEventListener("change", () => saveFloatingCardChat());
+window.addEventListener("beforeunload", () => saveFloatingCardChat());
+
+// Click outside hides the panel without ending the session. Clicks on a card
+// (inside #agent-list) and inside modal dialogs are excluded so switching cards
+// and the memory-access prompt do not dismiss it.
+document.addEventListener("mousedown", (event) => {
+  if (!cardChatOpen) return;
+  const panel = element("card-chat-panel");
+  if (!panel || panel.hidden) return;
+  const target = event.target;
+  if (panel.contains(target)) return;
+  if (element("agent-list")?.contains(target)) return;
+  if (target.closest?.("dialog")) return;
+  closeCardChat();
 });
 
 renderMode();

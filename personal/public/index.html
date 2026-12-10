@@ -21,7 +21,6 @@
     <script src="/memory-access.js" defer></script>
     <script src="/workspace.js" defer></script>
     <script src="/native.js" defer></script>
-    <script src="/conversations.js" defer></script>
     <script src="/presets.js" defer></script>
     <script src="/memory-settings.js" defer></script>
     <script src="/openai-providers.js" defer></script>
@@ -168,51 +167,7 @@
                     <div id="workbench-agent-footer" class="workbench-agent-footer"></div>
                   </div>
                   <div id="workbench-canvas">
-                    <div id="workbench-chat-pane">
-                    <div id="workbench-chat-content">
-                      <p id="workbench-empty" class="status">Start a mind to chat.</p>
-                      <div id="workbench-direct-slot" hidden>
-                        <section class="panel workbench-conference-panel" id="personal-conversations" aria-labelledby="personal-chat-heading" hidden>
-                          <h2 id="personal-chat-heading">Conversations</h2>
-                          <div class="personal-chat-toolbar">
-                            <div>
-                              <label for="personal-chat-select">Conversation</label>
-                              <select id="personal-chat-select"></select>
-                            </div>
-                            <button type="button" id="personal-chat-new">New conversation</button>
-                            <button type="button" id="personal-chat-refresh">Refresh</button>
-                          </div>
-                          <p id="personal-chat-status" class="status" role="status"></p>
-                          <p id="personal-chat-transcript" class="status" hidden></p>
-                          <p id="personal-chat-error" class="error" role="alert"></p>
-                          <div id="personal-chat-turns" class="personal-chat-turns" aria-label="Messages"></div>
-                          <button type="button" id="personal-chat-retry" hidden>Retry memory capture</button>
-                          <form id="personal-chat-form">
-                            <div class="personal-chat-options">
-                              <div>
-                                <label for="personal-chat-core">Model</label>
-                                <select id="personal-chat-core" required></select>
-                              </div>
-                              <p class="status" id="personal-chat-capture"></p>
-                            </div>
-                            <label id="personal-chat-message-label" for="personal-chat-message">Message</label>
-                            <textarea id="personal-chat-message" aria-describedby="personal-chat-capture" rows="3" required></textarea>
-                            <div class="attachment-chips" id="personal-chat-chips" aria-live="polite"></div>
-                            <div class="actions">
-                              <button type="button" class="attach-btn" id="personal-chat-attach" title="Attach files" aria-label="Attach files">
-                                <img src="/original/assets/icons/heroicons_outline/paper-clip.svg" alt="">
-                              </button>
-                              <input type="file" id="personal-chat-files" multiple hidden>
-                              <button type="submit" class="primary" id="personal-chat-send">Send</button>
-                            </div>
-                          </form>
-                          </section>
-                      </div>
-                      <div id="workbench-native-slot"></div>
-                      <div id="workbench-widgets" aria-label="Workbench widgets" role="region"></div>
-                    </div>
-                  </div>
-                  <div id="agent-list" class="agent-list" role="group" aria-label="Core cards"></div>
+                    <div id="agent-list" class="agent-list" role="group" aria-label="Core cards"></div>
                   </div>
                 </div>
               </div>
@@ -625,6 +580,10 @@
         </div>
       </main>
     </div>
+    <aside id="card-chat-panel" class="card-chat-panel" role="dialog" aria-label="Chat" hidden>
+      <button type="button" id="card-chat-close" class="card-chat-close" title="Close chat" aria-label="Close chat">×</button>
+      <div id="card-chat-mount" class="card-chat-mount"></div>
+    </aside>
     <dialog id="memory-processing-dialog" aria-labelledby="memory-processing-confirm-title" aria-describedby="memory-processing-confirm-description">
       <form method="dialog">
         <h2 id="memory-processing-confirm-title">Allow background transcript processing?</h2>
