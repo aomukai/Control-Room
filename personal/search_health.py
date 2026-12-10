@@ -61,29 +61,37 @@ def _expected_present(domains, expected):
     return False
 
 
-def check(count=6):
-    """Return a list of (label, query, reason, domains) failures; empty means healthy."""
+def check(count=6, verbose=True):
+    """Return a list of (label, query, reason, domains) failures; empty means healthy.
+
+    ``verbose=False`` suppresses the human-readable per-check lines (used when
+    this runs inside a model tool call, where only the returned list matters).
+    """
     failures = []
     for query, expected, label in CHECKS:
         try:
             hits = web_search.search(query, count=count)
         except Exception as error:  # noqa: BLE001 — a crash here is itself a loud failure
             failures.append((label, query, f"search raised {type(error).__name__}: {error}", set()))
-            print(f"  [FAIL] {label}: {query!r} -> raised {type(error).__name__}: {error}")
+            if verbose:
+                print(f"  [FAIL] {label}: {query!r} -> raised {type(error).__name__}: {error}")
             continue
         domains = _domains(hits)
         if not hits:
             reason = "ZERO-GHOST: no results at all"
             failures.append((label, query, reason, domains))
-            print(f"  [FAIL] {label}: {query!r} -> ZERO results (zero-ghost)")
+            if verbose:
+                print(f"  [FAIL] {label}: {query!r} -> ZERO results (zero-ghost)")
         elif not _expected_present(domains, expected):
             reason = "JUNK-GHOST: results returned but none from an expected domain"
             failures.append((label, query, reason, domains))
-            print(f"  [FAIL] {label}: {query!r} -> {len(hits)} results, none expected "
-                  f"(junk / wrong-country). got={sorted(domains)}")
+            if verbose:
+                print(f"  [FAIL] {label}: {query!r} -> {len(hits)} results, none expected "
+                      f"(junk / wrong-country). got={sorted(domains)}")
         else:
             hit = sorted(d for d in domains if any(d == e or d.endswith("." + e) for e in expected))
-            print(f"  [ ok ] {label}: {query!r} -> {len(hits)} results; matched {hit[:3]}")
+            if verbose:
+                print(f"  [ ok ] {label}: {query!r} -> {len(hits)} results; matched {hit[:3]}")
     return failures
 
 
