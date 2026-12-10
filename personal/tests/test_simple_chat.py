@@ -6,6 +6,7 @@ Run with PYTHONPATH=personal python3 -m pytest personal/tests -q
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 from threading import Thread
 import unittest
@@ -358,6 +359,162 @@ class MemoryToolTest(unittest.TestCase):
         # the model was offered the tool
         self.assertTrue(any(t.get("function", {}).get("name") == "recall_memories"
                             for t in provider.requests[0].get("tools", [])))
+
+
+class MemoryNoInjectionTest(unittest.TestCase):
+    """Retrieval is the recall_memories tool only — nothing is injected.
+
+    With a memory-backed library but a provider that answers without calling the
+    tool, the model must see ONLY orientation + identity anchor: no passive
+    "Relevant memories" excerpts, and the library is never queried for them.
+    """
+
+    def test_no_passive_memory_injection(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        provider = EchoProvider()
+        self.addCleanup(provider.close)
+        store = OpenAICompatible(root)
+        pid = store.configure({"name": "Local", "baseUrl": provider.base_url, "apiKey": "sk-test"})["id"]
+        card = {"id": CARD, "name": "Chatty", "endpoint": pid, "model": MODEL,
+                "cli": None, "runtimeId": pid, "provider": "openai-compatible",
+                "internet": False, "effort": None}
+        library = MemoryLibrary(root)
+        service = SimpleChat(root, library, FakePresets({CARD: card}), store)
+        service.turn(SCOPE, {"presetId": CARD, "question": "where does Andi live?"})
+        system = provider.requests[-1][2]["messages"][0]
+        self.assertEqual(system["role"], "system")
+        self.assertNotIn("Relevant memories", system["content"])
+        self.assertNotIn("Noda", system["content"])
+        # The provider never called the tool, so the library was never queried
+        # for recalled text (no passive retrieval behind the model's back).
+        self.assertEqual(library.queried, [])
+
+
+class FakeProcessing:
+    """Records enqueue calls without running the writer/reviewer pipeline."""
+
+    def __init__(self):
+        self.enqueued = []
+
+    def enqueue(self, db, turn):
+        self.enqueued.append(turn)
+
+    def close(self):
+        pass
+
+
+class ConversationsLibrary(FakeLibrary):
+    """Minimal library surface a real Conversations needs, with no personal_ai."""
+
+    def identity(self, scope):
+        return None
+
+    def personal_ai(self):
+        return None
+
+    def capture(self, scope, value, *, operation_id=None, source="control-room", provenance=None):
+        return {"id": str(operation_id)}
+
+
+class CardMemoryWriteTest(unittest.TestCase):
+    """A completed card turn lands in the shared Conversations store and is
+    enqueued to memory processing — the same write path the IDE uses."""
+
+    def test_completed_turn_recorded_and_enqueued(self):
+        from conversations import Conversations
+
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        provider = EchoProvider()
+        self.addCleanup(provider.close)
+        store = OpenAICompatible(root)
+        pid = store.configure({"name": "Local", "baseUrl": provider.base_url, "apiKey": "sk-test"})["id"]
+        card = {"id": CARD, "name": "Chatty", "endpoint": pid, "model": MODEL,
+                "cli": None, "runtimeId": pid, "provider": "openai-compatible",
+                "internet": False, "effort": None}
+        library = ConversationsLibrary(root)
+        conversations = Conversations(library, root)
+        self.addCleanup(conversations.close)
+        processing = FakeProcessing()
+        conversations.memory_processing = processing
+
+        service = SimpleChat(root, library, FakePresets({CARD: card}), store,
+                             conversations=conversations)
+        result = service.turn(SCOPE, {"presetId": CARD, "question": "remember this"})
+        self.assertEqual(result["reply"], "canned reply")
+
+        chat_id = SimpleChat._card_chat_id(CARD)
+        with sqlite3.connect(root / f"chat-{SCOPE}.sqlite3") as db:
+            db.row_factory = sqlite3.Row
+            chat = db.execute("SELECT id, title FROM chats WHERE id=?", (chat_id,)).fetchone()
+            self.assertIsNotNone(chat, "a chat row must exist for the card")
+            turn = db.execute("SELECT question, answer, state FROM turns WHERE chat=?",
+                              (chat_id,)).fetchone()
+        self.assertIsNotNone(turn)
+        self.assertEqual(turn["state"], "complete")
+        self.assertEqual(turn["question"], "remember this")
+        self.assertEqual(turn["answer"], "canned reply")
+        # the completed turn was enqueued to memory processing
+        self.assertEqual(len(processing.enqueued), 1)
+
+    def test_successive_turns_share_one_chat(self):
+        from conversations import Conversations
+
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        provider = EchoProvider()
+        self.addCleanup(provider.close)
+        store = OpenAICompatible(root)
+        pid = store.configure({"name": "Local", "baseUrl": provider.base_url, "apiKey": "sk-test"})["id"]
+        card = {"id": CARD, "name": "Chatty", "endpoint": pid, "model": MODEL,
+                "cli": None, "runtimeId": pid, "provider": "openai-compatible",
+                "internet": False, "effort": None}
+        library = ConversationsLibrary(root)
+        conversations = Conversations(library, root)
+        self.addCleanup(conversations.close)
+        conversations.memory_processing = FakeProcessing()
+        service = SimpleChat(root, library, FakePresets({CARD: card}), store,
+                             conversations=conversations)
+        service.turn(SCOPE, {"presetId": CARD, "question": "one"})
+        service.turn(SCOPE, {"presetId": CARD, "question": "two"})
+        with sqlite3.connect(root / f"chat-{SCOPE}.sqlite3") as db:
+            chats = db.execute("SELECT COUNT(*) FROM chats").fetchone()[0]
+            turns = db.execute("SELECT COUNT(*) FROM turns WHERE state='complete'").fetchone()[0]
+        self.assertEqual(chats, 1, "every turn from one card lands in the one chat")
+        self.assertEqual(turns, 2)
+
+    def test_memory_write_failure_does_not_break_reply(self):
+        class BoomProcessing:
+            def enqueue(self, db, turn):
+                raise RuntimeError("memory pipeline down")
+
+            def close(self):
+                pass
+
+        from conversations import Conversations
+
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        provider = EchoProvider()
+        self.addCleanup(provider.close)
+        store = OpenAICompatible(root)
+        pid = store.configure({"name": "Local", "baseUrl": provider.base_url, "apiKey": "sk-test"})["id"]
+        card = {"id": CARD, "name": "Chatty", "endpoint": pid, "model": MODEL,
+                "cli": None, "runtimeId": pid, "provider": "openai-compatible",
+                "internet": False, "effort": None}
+        library = ConversationsLibrary(root)
+        conversations = Conversations(library, root)
+        self.addCleanup(conversations.close)
+        conversations.memory_processing = BoomProcessing()
+        service = SimpleChat(root, library, FakePresets({CARD: card}), store,
+                             conversations=conversations)
+        result = service.turn(SCOPE, {"presetId": CARD, "question": "still works?"})
+        self.assertEqual(result["reply"], "canned reply")
 
 
 if __name__ == "__main__":

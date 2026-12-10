@@ -708,7 +708,8 @@ def main():
             server.presets = CorePresets(library.root, server.agents, server.plan, server.openai_providers)
             server.conversations.presets = server.presets
             from simple_chat import SimpleChat
-            server.simple_chat = SimpleChat(library.root, library, server.presets, server.openai_providers)
+            server.simple_chat = SimpleChat(library.root, library, server.presets,
+                                            server.openai_providers, conversations=server.conversations)
             server.conversations.memory_processing = MemoryProcessing(
                 server.conversations, server.presets,
                 MemoryModels(server.agents, server.plan, providers=server.openai_providers)

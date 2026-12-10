@@ -170,6 +170,34 @@ class Conversations:
             db.execute("INSERT INTO chats VALUES (?,?,?)", (key, title, at))
         return {"id": key, "title": title, "created": at, "kind": "direct"}
 
+    def record_exchange(self, scope, chat, question, answer, *, title="Card chat"):
+        """Record one completed card-chat exchange into the shared store and feed
+        it to memory processing, mirroring what ``send`` does at turn completion:
+        a complete turn row, an outbox capture of the raw exchange, and an
+        ``enqueue`` into the writer/reviewer pipeline. Reused by the plain card
+        chat so its memory path is the IDE's, with no bespoke mechanics.
+
+        ``chat`` is a stable id derived from the card, so successive turns land
+        in the one chat instead of creating a new one each time.
+        """
+        chat = clean_text(chat, label="Conversation id", max_bytes=200)
+        title = clean_text(title, label="Conversation title", max_bytes=200)
+        question = transcript_text(question, MAX_MESSAGE_BYTES)
+        answer = transcript_text(answer, MAX_MESSAGE_BYTES)
+        key, at = uuid4().hex, now()
+        with self.db(scope) as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM chats WHERE id=?", (chat,)).fetchone() is None:
+                db.execute("INSERT INTO chats VALUES (?,?,?)", (chat, title, at))
+            db.execute("INSERT INTO turns(id,chat,created,question,answer,core,state,capture) "
+                       "VALUES(?,?,?,?,?,?,'complete',1)",
+                       (key, chat, at, question or "", answer, "card-chat"))
+            self.queue(db, chat, key, question, answer)
+            if self.memory_processing is not None:
+                self.memory_processing.enqueue(db, key)
+        self.wake.set()
+        return key
+
     def read(self, scope, chat):
         with self.db(scope) as db:
             r = db.execute("""SELECT chats.*, COALESCE(chat_kinds.kind,'direct') AS kind FROM chats
