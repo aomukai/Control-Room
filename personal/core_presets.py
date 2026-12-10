@@ -16,7 +16,7 @@ from memories import InputError, checked_database, clean_name, clean_text, name_
 
 DIRECT_PLAN = "chatgpt-plan"
 TASKS = ("conversation", "coding")
-FIELDS = {"name", "endpoint", "model", "cli"}
+FIELDS = {"name", "endpoint", "model", "cli", "internet"}
 ID = re.compile(r"[a-f0-9]{32}")
 MODEL = re.compile(r"[A-Za-z0-9._:/-]{1,128}")
 MAX_PRESETS = 128
@@ -28,7 +28,7 @@ _LEGACY_COLUMNS = {"runtime", "provider", "model", "effort"}
 _NEW_TABLE = """
     CREATE TABLE IF NOT EXISTS presets(
         id TEXT PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL UNIQUE,
-        endpoint TEXT, model TEXT, cli TEXT
+        endpoint TEXT, model TEXT, cli TEXT, internet INTEGER NOT NULL DEFAULT 1
     );
 """
 
@@ -76,8 +76,25 @@ class CorePresets:
                     task TEXT PRIMARY KEY, preset TEXT NOT NULL REFERENCES presets(id) ON DELETE CASCADE
                 );
             """)
+            self._ensure_internet_column(db)
             with db:
                 yield db
+
+    @staticmethod
+    def _ensure_internet_column(db):
+        """Add the ``internet`` column to a table created before it existed.
+
+        Idempotent: a fresh table already carries the column, and a concurrent
+        connection that wins the ALTER causes a harmless ``OperationalError`` on
+        the loser, which we swallow. Existing rows default to 1 (internet on).
+        """
+        if "internet" in {row[0] for row in db.execute("PRAGMA table_info(presets)")}:
+            return
+        try:
+            db.execute("ALTER TABLE presets ADD COLUMN internet INTEGER NOT NULL DEFAULT 1")
+            db.commit()
+        except sqlite3.OperationalError:  # another connection added it first
+            pass
 
     @staticmethod
     def _mapped(row):
@@ -148,6 +165,7 @@ class CorePresets:
         return {
             "id": row["id"], "name": row["name"],
             "endpoint": endpoint, "model": model, "cli": cli,
+            "internet": bool(row["internet"]),
             "runtimeId": runtime_id, "provider": provider, "effort": None,
         }
 
@@ -200,7 +218,12 @@ class CorePresets:
             raise InputError("Choose a saved OpenAI-compatible endpoint.")
         if cli is not None and not self._known_cli(cli):
             raise InputError("Choose an available CLI runtime.")
-        return name, name_key(name), endpoint, model, cli
+        internet = settings.get("internet")
+        if internet is None:
+            internet = True
+        if not isinstance(internet, bool):
+            raise InputError("Internet access must be on or off.")
+        return name, name_key(name), endpoint, model, cli, internet
 
     def list(self):
         with self._db() as db:
@@ -219,7 +242,7 @@ class CorePresets:
                 db.execute("BEGIN IMMEDIATE")
                 if db.execute("SELECT COUNT(*) FROM presets").fetchone()[0] >= MAX_PRESETS:
                     raise InputError("Control Room already has the maximum number of core presets.")
-                db.execute("INSERT INTO presets VALUES (?,?,?,?,?,?)", (preset_id, *settings))
+                db.execute("INSERT INTO presets VALUES (?,?,?,?,?,?,?)", (preset_id, *settings))
                 return self._preset(db.execute("SELECT * FROM presets WHERE id=?", (preset_id,)).fetchone())
         except sqlite3.IntegrityError:
             raise InputError("A core preset with that name already exists.") from None
@@ -239,7 +262,7 @@ class CorePresets:
                 ).fetchone():
                     raise InputError("The coding assignment requires a card with a CLI runtime.")
                 db.execute(
-                    "UPDATE presets SET name=?,name_key=?,endpoint=?,model=?,cli=? WHERE id=?",
+                    "UPDATE presets SET name=?,name_key=?,endpoint=?,model=?,cli=?,internet=? WHERE id=?",
                     (*settings, preset_id),
                 )
                 return self._preset(db.execute("SELECT * FROM presets WHERE id=?", (preset_id,)).fetchone())

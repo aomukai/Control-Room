@@ -8,9 +8,10 @@ panel can resume it across reloads and clear it on demand.
 
 On top of the plain turn it adds three OpenWebUI-style conveniences:
 
-* **Web search** — when a turn opts in (``webSearch``), ``web_search`` runs before
-  the model call and the fetched pages ride in as a leading system context
-  message; the source list is persisted with the reply so the panel can show it.
+* **Web search** — when the card's ``internet`` setting is on, ``web_search``
+  runs before the model call and the fetched pages ride in as a leading system
+  context message; the source list is persisted with the reply so the panel can
+  show it. This is a per-card setting, not a per-message toggle.
 * **File attachments** — text of attached files (``files``: ``{name, text}`` or
   ``{name, data}`` base64 for PDF/DOCX) is injected as context, capped in total.
 * **Compaction** — once the running context grows past a token budget the older
@@ -314,9 +315,7 @@ class SimpleChat:
         if api_key and api_key in question:
             raise InputError("The message contains credential material.")
 
-        web_search = data.get("webSearch")
-        if web_search is not None and not isinstance(web_search, bool):
-            raise InputError("webSearch must be true or false.")
+        web_search = preset.get("internet", True)
         files = data.get("files")
 
         injected, sources = [], []

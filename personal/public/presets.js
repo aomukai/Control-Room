@@ -121,6 +121,19 @@
   const browseCli = button("Browse…", "modal-btn modal-btn-secondary", openCliBrowse);
   const cliNote = node("p", "modal-hint", "Leave blank for chat-only.");
 
+  // Per-card internet access for the non-agent (simple) chat. Governs whether
+  // this card's direct chat runs SearXNG search+fetch automatically each turn.
+  const internetField = node("input", "");
+  internetField.type = "checkbox";
+  internetField.id = "core-wizard-internet";
+  internetField.checked = true;
+  const internetLabel = node("label", "modal-checkbox-row");
+  internetLabel.htmlFor = internetField.id;
+  internetLabel.append(internetField, node("span", "", "Internet access in non-agent chat"));
+  const internetHint = node("p", "modal-hint", "Let this card’s direct chat search the web (non-agent chat only).");
+  const internetRow = node("div", "modal-row");
+  internetRow.append(internetLabel, internetHint);
+
   const save = element("core-preset-save");
   const reset = element("core-memory-reset");
   const remove = button("Delete core", "modal-btn modal-btn-secondary", deleteCore);
@@ -146,6 +159,7 @@
     modalRow("Base URL", baseUrlField),
     modelRowEl, keyRow, endpointRow,
     inlineRow("Run in IDE via (optional)", cliSelect, browseCli), cliNote,
+    internetRow,
     errorNote, reset,
   );
   modalButtons.append(remove, button("Cancel", "modal-btn modal-btn-secondary", () => dialog.close()), save);
@@ -860,11 +874,12 @@
     nameField.value = preset?.name || "";
     apiKeyField.value = "";
     modelField.value = preset?.model || "";
+    internetField.checked = preset ? preset.internet !== false : true;
     endpointEditId = null;
     renderEndpointChoices();
     const planCard = preset?.provider === "chatgpt-plan";
     for (const field of [presetSelect, baseUrlField, modelField, fetchModels, apiKeyField,
-      endpointSelect, newEndpoint, deleteEndpoint, cliSelect, browseCli]) field.disabled = planCard;
+      endpointSelect, newEndpoint, deleteEndpoint, cliSelect, browseCli, internetField]) field.disabled = planCard;
     save.disabled = planCard;
     if (planCard) {
       errorNote.textContent = "This card uses the ChatGPT plan. Manage it under the ChatGPT connection, not here.";
@@ -1091,7 +1106,7 @@
       }
       const preset = await request(prior ? `/api/core-presets/${encodeURIComponent(prior.id)}` : "/api/core-presets", {
         method: prior ? "PUT" : "POST",
-        body: { name, endpoint: endpointId || null, model: modelId || null, cli: cliId },
+        body: { name, endpoint: endpointId || null, model: modelId || null, cli: cliId, internet: internetField.checked },
       });
       if (prior) {
         if (["endpoint", "model", "cli"].some((key) => preset[key] !== prior[key])) {

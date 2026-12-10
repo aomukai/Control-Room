@@ -263,9 +263,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "GET" and key is None:
                 self.json(200, {"presets": presets.list()})
             elif self.command == "POST" and key is None:
-                self.json(201, presets.create(self.body(("name",), ("endpoint", "model", "cli"))))
+                self.json(201, presets.create(self.body(("name",), ("endpoint", "model", "cli", "internet"))))
             elif self.command == "PUT" and key is not None:
-                self.json(200, presets.update(key, self.body(("name",), ("endpoint", "model", "cli"))))
+                self.json(200, presets.update(key, self.body(("name",), ("endpoint", "model", "cli", "internet"))))
             elif self.command == "DELETE" and key is not None:
                 deleted = presets.delete(key)
                 library.memory_access.forget(key)
@@ -437,7 +437,7 @@ class Handler(BaseHTTPRequestHandler):
             self.json(200, service.clear(mycelium_id, preset_id))
             return
         if self.command == "POST" and preset_id is None:
-            data = self.body(("presetId", "question"), ("conversationId", "webSearch", "files"))
+            data = self.body(("presetId", "question"), ("conversationId", "files"))
             self.json(201, service.turn(mycelium_id, data))
             return
         raise KeyError(target.path)

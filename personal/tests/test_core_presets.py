@@ -92,7 +92,17 @@ class MigrationTest(unittest.TestCase):
         self.assertEqual(len(second), 3)
         with sqlite3.connect(self.path) as db:
             columns = {row[1] for row in db.execute("PRAGMA table_info(presets)")}
-        self.assertEqual(columns, {"id", "name", "name_key", "endpoint", "model", "cli"})
+        self.assertEqual(columns, {"id", "name", "name_key", "endpoint", "model", "cli", "internet"})
+
+    def test_migration_defaults_internet_on_for_existing_rows(self):
+        # Legacy rows carry no internet flag; the migration adds the column with
+        # a 1 default so every existing card keeps web access on.
+        rows = {card["id"]: card for card in CorePresets(self.root, _Agents(), None, self.store).list()}
+        for card in rows.values():
+            self.assertIs(card["internet"], True)
+        with sqlite3.connect(self.path) as db:
+            values = {row[0] for row in db.execute("SELECT internet FROM presets")}
+        self.assertEqual(values, {1})
 
     def test_chatgpt_plan_row_maps_to_codex_cli(self):
         with sqlite3.connect(self.path) as db:
@@ -116,7 +126,19 @@ class NewSchemaTest(unittest.TestCase):
         self.presets.list()
         with sqlite3.connect(self.root / "core-presets.sqlite3") as db:
             columns = {row[1] for row in db.execute("PRAGMA table_info(presets)")}
-        self.assertEqual(columns, {"id", "name", "name_key", "endpoint", "model", "cli"})
+        self.assertEqual(columns, {"id", "name", "name_key", "endpoint", "model", "cli", "internet"})
+
+    def test_internet_defaults_on_and_round_trips(self):
+        card = self.presets.create({"name": "Online"})
+        self.assertIs(card["internet"], True)
+        offline = self.presets.create({"name": "Local", "internet": False})
+        self.assertIs(offline["internet"], False)
+        # A plain update of another field leaves the internet flag intact.
+        online = self.presets.update(card["id"], {"name": "Online", "model": "deepseek-v4-pro"})
+        self.assertIs(online["internet"], True)
+        # And it can be toggled off then read back.
+        toggled = self.presets.update(offline["id"], {"name": "Local", "internet": True})
+        self.assertIs(toggled["internet"], True)
 
     def test_name_is_the_only_required_field(self):
         card = self.presets.create({"name": "Bare"})

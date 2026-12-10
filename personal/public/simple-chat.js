@@ -180,14 +180,15 @@
       if (active.cardId === card.id) setStatus("Ready", "ready");
       return;
     }
-    const webSearch = !!element("simple-chat-websearch").checked;
+    // Search is governed by the card's own "internet" setting, set in the card
+    // editor, so there is no per-message toggle here.
     const controller = new AbortController();
     active.controller = controller;
     setBusy(true);
-    setStatus(webSearch ? "Searching..." : "Thinking...", "busy");
+    setStatus(card.internet === false ? "Thinking..." : "Searching...", "busy");
     try {
       const data = await request(base(), {
-        body: { presetId: card.id, question, webSearch, files: resolved.files },
+        body: { presetId: card.id, question, files: resolved.files },
         signal: controller.signal,
       });
       if (active.cardId !== card.id) return;

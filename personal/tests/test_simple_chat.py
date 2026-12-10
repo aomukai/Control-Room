@@ -80,6 +80,56 @@ class FakePresets:
         return self.by_id[preset_id]
 
 
+class StubSearchServer:
+    """A local stand-in for SearXNG plus the pages it links to.
+
+    ``/search?q=...&format=json`` returns one result pointing back at
+    ``/page``, which serves a small HTML page the fetcher strips to text.
+    """
+
+    PAGE_TEXT = "orphan hyperbolic reactor demonstration"
+
+    def __init__(self):
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path.startswith("/search"):
+                    payload = json.dumps({"results": [{
+                        "title": "Reactor page", "url": f"http://127.0.0.1:{self.server.server_port}/page",
+                        "content": "reactor snippet",
+                    }]}).encode()
+                    ctype = "application/json"
+                elif self.path.startswith("/page"):
+                    payload = f"<html><body><p>{outer.PAGE_TEXT}</p></body></html>".encode()
+                    ctype = "text/html"
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def base_url(self):
+        return f"http://127.0.0.1:{self.server.server_port}"
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=3)
+
+
 class SimpleChatTest(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
@@ -92,7 +142,7 @@ class SimpleChatTest(unittest.TestCase):
             {"name": "Local", "baseUrl": self.provider.base_url, "apiKey": "sk-test"})["id"]
         self.card = {"id": CARD, "name": "Chatty", "endpoint": self.provider_id,
                      "model": MODEL, "cli": None, "runtimeId": self.provider_id,
-                     "provider": "openai-compatible", "effort": None}
+                     "provider": "openai-compatible", "internet": False, "effort": None}
         self.service = SimpleChat(self.root, FakeLibrary(self.root),
                                   FakePresets({CARD: self.card}), self.store)
 
@@ -127,6 +177,40 @@ class SimpleChatTest(unittest.TestCase):
                                   FakePresets({CARD: {**self.card, "endpoint": None}}), self.store)
         with self.assertRaises(InputError):
             self.service.turn(SCOPE, {"presetId": CARD, "question": "hi"})
+
+    def test_internet_on_auto_searches_and_injects_context(self):
+        # The card's internet flag (not a request field) drives the search.
+        stub = StubSearchServer()
+        self.addCleanup(stub.close)
+        old = os.environ.get("CONTROL_ROOM_SEARXNG_URL")
+        os.environ["CONTROL_ROOM_SEARXNG_URL"] = stub.base_url
+        self.addCleanup(lambda: os.environ.__setitem__("CONTROL_ROOM_SEARXNG_URL", old)
+                        if old is not None else os.environ.pop("CONTROL_ROOM_SEARXNG_URL", None))
+        online = {**self.card, "internet": True}
+        service = SimpleChat(self.root, FakeLibrary(self.root), FakePresets({CARD: online}), self.store)
+        result = service.turn(SCOPE, {"presetId": CARD, "question": "quantum reactor demo"})
+        # The first context message is the injected web block, and sources ride along.
+        body = self.provider.requests[-1][2]
+        self.assertEqual(body["messages"][0]["role"], "system")
+        self.assertIn("Web search results", body["messages"][0]["content"])
+        self.assertIn(StubSearchServer.PAGE_TEXT, body["messages"][0]["content"])
+        self.assertTrue(result["sources"])
+        self.assertEqual(result["sources"][0]["url"], f"{stub.base_url}/page")
+
+    def test_internet_off_skips_search(self):
+        stub = StubSearchServer()
+        self.addCleanup(stub.close)
+        old = os.environ.get("CONTROL_ROOM_SEARXNG_URL")
+        os.environ["CONTROL_ROOM_SEARXNG_URL"] = stub.base_url
+        self.addCleanup(lambda: os.environ.__setitem__("CONTROL_ROOM_SEARXNG_URL", old)
+                        if old is not None else os.environ.pop("CONTROL_ROOM_SEARXNG_URL", None))
+        offline = {**self.card, "internet": False}
+        service = SimpleChat(self.root, FakeLibrary(self.root), FakePresets({CARD: offline}), self.store)
+        result = service.turn(SCOPE, {"presetId": CARD, "question": "quantum reactor demo"})
+        body = self.provider.requests[-1][2]
+        # No system context was injected and no sources recorded.
+        self.assertEqual([m["role"] for m in body["messages"]], ["user"])
+        self.assertEqual(result["sources"], [])
 
     def test_unknown_scope_and_card(self):
         with self.assertRaises(KeyError):
