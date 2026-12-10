@@ -896,8 +896,6 @@ async function pollNative(view) {
       }
       state.approvals.clear();
       element("native-approvals").replaceChildren();
-      window.addWorkbenchNews?.(result.status === "completed" ? "Agent turn finished"
-        : result.status === "cancelled" ? "Agent turn stopped" : "Agent turn failed");
       reconcileNativeTranscript(view, state, sessionId);
       dispatchQueuedTurn(view, state);
     }

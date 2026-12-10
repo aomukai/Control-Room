@@ -99,3 +99,33 @@
 }
 .ide-core-options .ide-core-option { text-align: left; padding: .35rem .55rem; }
 .ide-core-options .ide-core-option[aria-selected="true"] { border-color: var(--accent-color); }
+
+/* ---- Free-canvas core cards (drag anywhere on the workbench) ----
+   #agent-list becomes a transparent overlay over the whole workbench layout;
+   cards inside are absolutely positioned and pointer-draggable. */
+#workbench-layout { position: relative; }
+#workbench-agent-sidebar .workbench-agent-footer { margin-top: auto; }
+#agent-list.agent-list {
+    position: absolute;
+    inset: 0;
+    display: block;
+    margin: 0;
+    padding: 0;
+    overflow: visible;
+    pointer-events: none;
+    z-index: 3;
+}
+#agent-list .agent-card {
+    position: absolute;
+    width: 220px;
+    margin: 0;
+    pointer-events: auto;
+    touch-action: none;
+    cursor: grab;
+}
+#agent-list .agent-card.dragging {
+    cursor: grabbing;
+    z-index: 6;
+}
+/* A card dropped over the chat pane should still be clickable, not swallowed. */
+#agent-list .agent-card .agent-card-main { pointer-events: auto; }

@@ -174,11 +174,7 @@
                       <button class="panel-action-primary" aria-pressed="true" type="button" id="workbench-codex">Agent chat</button>
                       <button class="panel-action-btn" aria-pressed="false" type="button" id="workbench-direct">ChatGPT &amp; history</button>
                     </div>
-                    <div id="agent-list" class="agent-list"></div>
-                    <div id="workbench-agent-footer" class="workbench-agent-footer">
-                      <button class="panel-action-btn" type="button" id="create-widget-chat" disabled>Create widget</button>
-                      <p class="error" id="create-widget-error" role="alert"></p>
-                    </div>
+                    <div id="workbench-agent-footer" class="workbench-agent-footer"></div>
                   </nav>
                   <div id="workbench-chat-pane">
                     <div id="workbench-chat-content">
@@ -225,16 +221,7 @@
                       <div id="workbench-widgets" aria-label="Workbench widgets" role="region"></div>
                     </div>
                   </div>
-                  <aside id="workbench-newsfeed" class="collapsed" aria-label="Newsfeed">
-                    <button type="button" id="newsfeed-toggle" class="workbench-panel-header newsfeed-toggle" aria-expanded="false" aria-controls="newsfeed-list" title="Expand newsfeed">
-                      <span class="panel-title">Newsfeed</span>
-                      <span id="newsfeed-badge" class="newsfeed-badge" hidden></span>
-                      <img class="newsfeed-chevron" src="/original/assets/icons/heroicons_outline/chevron-right.svg" alt="">
-                    </button>
-                    <div id="newsfeed-list" role="log">
-                      <p id="newsfeed-empty">No recent activity.</p>
-                    </div>
-                  </aside>
+                  <div id="agent-list" class="agent-list" role="group" aria-label="Core cards"></div>
                 </div>
               </div>
             </section>
@@ -685,18 +672,6 @@
         <div class="dialog-actions">
           <button type="submit" id="memory-access-cancel" value="deny" autofocus>Cancel</button>
           <button type="submit" class="primary" id="memory-access-ok" value="allow">OK</button>
-        </div>
-      </form>
-    </dialog>
-    <dialog id="create-widget-dialog" aria-labelledby="create-widget-title" aria-describedby="create-widget-description">
-      <form method="dialog">
-        <h2 id="create-widget-title">Create a widget</h2>
-        <p id="create-widget-description">Describe what the widget should do. Your AI builds it from your description and registers it in the existing widget system for your Workbench.</p>
-        <label for="create-widget-description-input">What should the widget do?</label>
-        <textarea id="create-widget-description-input" rows="3" maxlength="4000" required></textarea>
-        <div class="dialog-actions">
-          <button type="submit" value="cancel" formnovalidate autofocus>Cancel</button>
-          <button type="submit" class="primary" value="create">Create</button>
         </div>
       </form>
     </dialog>

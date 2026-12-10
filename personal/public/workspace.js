@@ -76,8 +76,6 @@ async function loadWorkspaces() {
     }
   } catch (error) {
     show("workspace-library-error", error.message);
-  } finally {
-    element("create-widget-chat").disabled = false;
   }
 }
 
@@ -383,33 +381,6 @@ document.addEventListener("mode-change", () => {
   if (mode === "files-view") requestAnimationFrame(window.refreshEditorLayout);
 });
 loadWorkspaces();
-
-const widgetDialog = element("create-widget-dialog");
-const widgetDialogInput = element("create-widget-description-input");
-
-element("create-widget-chat").addEventListener("click", () => {
-  show("create-widget-error");
-  if (!widgetSourceWorkspaceId || ![...workspaceSelect.options].some(({ value }) => value === widgetSourceWorkspaceId)) {
-    show("create-widget-error", "Grant this app’s source folder as a workspace to create a widget.");
-    return;
-  }
-  if (workspaceView?.id !== widgetSourceWorkspaceId) {
-    workspaceSelect.value = widgetSourceWorkspaceId;
-    setWorkspace();
-  }
-  setMode("files-view");
-  widgetDialogInput.value = "";
-  widgetDialog.showModal();
-  widgetDialogInput.focus();
-});
-
-widgetDialog.addEventListener("close", () => {
-  if (widgetDialog.returnValue !== "create") return;
-  const description = widgetDialogInput.value.trim().slice(0, 4000);
-  widgetDialogInput.value = "";
-  if (!description) return;
-  startWidgetChat(widgetSourceWorkspaceId, description);
-});
 
 const addDialog = element("workspace-add-dialog");
 let addPath = "";

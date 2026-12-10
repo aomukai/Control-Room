@@ -1248,15 +1248,12 @@
 
         container.innerHTML = `
             <div class="widget-dashboard-toolbar">
-                <button type="button" id="btn-add-first-widget" disabled>Add widget</button>
                 <p id="widget-layout-status" role="status">Loading widgets…</p>
             </div>
             <div class="workbench-dashboard" id="widget-dashboard-grid" aria-label="Widget canvas"></div>
         `;
-        element('btn-add-first-widget').addEventListener('click', showWidgetPicker);
         await dashboardState.load(generation);
         if (generation !== dashboardState.generation || !dashboardState.loaded) return;
-        element('btn-add-first-widget').disabled = false;
         setStatus('');
         for (const instance of dashboardState.visibleWidgets) renderWidgetCard(element('widget-dashboard-grid'), instance);
         updateCanvasSize();
@@ -1309,50 +1306,6 @@
         }
         card.classList.add('widget-unmounting');
         setTimeout(() => card.remove(), 300);
-    }
-
-    function showWidgetPicker() {
-        if (!dashboardState.loaded || document.querySelector('.widget-picker-modal[open]')) return;
-        const dialog = document.createElement('dialog');
-        dialog.className = 'widget-dialog widget-picker-modal';
-        dialog.setAttribute('aria-labelledby', 'widget-picker-title');
-        dialog.innerHTML = `
-            <div class="widget-focus-header">
-                <h2 id="widget-picker-title">Add widget</h2>
-                <button type="button" aria-label="Close picker">Close</button>
-            </div>
-            <div class="widget-picker">
-                <div class="widget-picker-grid">
-                    ${widgetRegistry.list().map(manifest => `
-                        <div class="widget-picker-card" data-widget-id="${manifest.id}">
-                            <div class="widget-picker-icon">${escapeHtml(manifest.icon || '')}</div>
-                            <div class="widget-picker-name">${escapeHtml(manifest.name)}</div>
-                            <div class="widget-picker-description">${escapeHtml(manifest.description || '')}</div>
-                            <button class="btn-primary widget-picker-add-btn" type="button"
-                                    aria-label="Add ${escapeHtml(manifest.name)}">Add</button>
-                        </div>
-                    `).join('')}
-                </div>
-            </div>`;
-        for (const button of dialog.querySelectorAll('.widget-picker-add-btn')) {
-            button.addEventListener('click', () => {
-                addWidgetToGrid(button.closest('[data-widget-id]').dataset.widgetId);
-                dialog.close();
-            });
-        }
-        dialog.querySelector('.widget-focus-header button').addEventListener('click', () => dialog.close());
-        dialog.addEventListener('close', () => dialog.remove(), { once: true });
-        document.body.append(dialog);
-        dialog.showModal();
-    }
-
-    function addWidgetToGrid(widgetId) {
-        const grid = element('widget-dashboard-grid');
-        if (!grid || !dashboardState.loaded) return;
-        const instance = widgetRegistry.createInstance(widgetId);
-        dashboardState.addWidget(instance);
-        renderWidgetCard(grid, instance);
-        updateCanvasSize();
     }
 
     function renderWidgetCard(grid, instance) {
@@ -1808,6 +1761,5 @@
     window.Widget = Widget;
     window.applyWarmth = applyWarmth;
     window.setWidgetMind = setWidgetMind;
-    window.showWidgetPicker = showWidgetPicker;
     registerBuiltInWidgets();
 })();

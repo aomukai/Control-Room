@@ -357,81 +357,111 @@
       : "");
   }
 
-  const CORE_ORDER_KEY = "control-room.core-order";
+  // ---- Free-canvas positioning -------------------------------------------------
+  // Cards float anywhere on the workbench canvas. Positions are kept in
+  // localStorage (per browser), reusing the app's control-room.core.* convention.
+  const CORE_POSITIONS_KEY = "control-room.core-positions";
+  const DRAG_THRESHOLD = 5;
 
-  function readCoreOrder() {
+  function readCorePositions() {
     try {
-      const raw = JSON.parse(localStorage.getItem(CORE_ORDER_KEY) || "[]");
-      return Array.isArray(raw) ? raw.filter((id) => typeof id === "string") : [];
-    } catch { return []; }
+      const raw = JSON.parse(localStorage.getItem(CORE_POSITIONS_KEY) || "{}");
+      return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+    } catch { return {}; }
   }
 
-  function writeCoreOrder(ids) {
-    try { localStorage.setItem(CORE_ORDER_KEY, JSON.stringify(ids)); } catch { /* ignore */ }
+  function writeCorePositions(map) {
+    try { localStorage.setItem(CORE_POSITIONS_KEY, JSON.stringify(map)); } catch { /* ignore */ }
   }
 
-  function rankById(ids) {
-    return new Map(ids.map((id, index) => [id, index]));
+  function defaultStackStart() {
+    const sidebar = element("workbench-agent-sidebar");
+    const actions = sidebar?.querySelector(".workbench-agent-actions");
+    if (sidebar && actions) {
+      const offset = actions.getBoundingClientRect().bottom - sidebar.getBoundingClientRect().top;
+      return Math.max(12, Math.round(offset + 10));
+    }
+    return 12;
   }
 
-  function sortByOrder(list) {
-    const order = readCoreOrder();
-    if (!order.length) return list;
-    const rank = rankById(order);
-    return list.slice().sort((a, b) =>
-      (rank.has(a.id) ? rank.get(a.id) : Infinity) - (rank.has(b.id) ? rank.get(b.id) : Infinity));
+  // Place each card at its saved spot, or stack new cards in the left column.
+  function layoutCards(rows) {
+    const positions = readCorePositions();
+    const startX = 12;
+    let cursorY = defaultStackStart();
+    for (const row of rows) {
+      if (!(row instanceof HTMLElement) || !row.dataset.agentId) continue;
+      const saved = positions[row.dataset.agentId];
+      if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)) {
+        row.style.left = `${saved.x}px`;
+        row.style.top = `${saved.y}px`;
+      } else {
+        row.style.left = `${startX}px`;
+        row.style.top = `${cursorY}px`;
+        cursorY += (row.offsetHeight || 90) + 10;
+      }
+      attachCardDrag(row);
+    }
   }
 
-  function reorderFromDom() {
-    const ids = [...cardList.querySelectorAll(".agent-card")].map((el) => el.dataset.agentId);
-    if (!ids.length) return;
-    writeCoreOrder(ids);
-    const rank = rankById(ids);
-    presets = presets.slice().sort((a, b) =>
-      (rank.has(a.id) ? rank.get(a.id) : Infinity) - (rank.has(b.id) ? rank.get(b.id) : Infinity));
-  }
+  // Pointer drag with a click threshold: a plain click still opens the chat,
+  // a move past DRAG_THRESHOLD drags the card and suppresses the click.
+  let suppressCardClick = false;
 
-  let dragState = null;
-
-  function attachReorder(handle, row) {
-    handle.addEventListener("pointerdown", (event) => {
+  function attachCardDrag(row) {
+    let state = null;
+    row.addEventListener("pointerdown", (event) => {
       if (event.button !== 0) return;
-      event.preventDefault();
-      dragState = { row, handle, pointerId: event.pointerId };
-      row.classList.add("dragging");
-      try { handle.setPointerCapture(event.pointerId); } catch { /* ignore */ }
+      state = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        originLeft: row.offsetLeft,
+        originTop: row.offsetTop,
+        moved: false,
+        captured: false,
+      };
     });
-    handle.addEventListener("pointermove", (event) => {
-      if (!dragState || event.pointerId !== dragState.pointerId) return;
+    row.addEventListener("pointermove", (event) => {
+      if (!state || event.pointerId !== state.pointerId) return;
+      const dx = event.clientX - state.startX;
+      const dy = event.clientY - state.startY;
+      if (!state.moved) {
+        if (Math.hypot(dx, dy) < DRAG_THRESHOLD) return;
+        state.moved = true;
+        row.classList.add("dragging");
+        try { row.setPointerCapture(event.pointerId); state.captured = true; } catch { /* ignore */ }
+      }
       event.preventDefault();
-      const target = [...cardList.querySelectorAll(".agent-card:not(.dragging)")].find((card) => {
-        const rect = card.getBoundingClientRect();
-        return event.clientY < rect.top + rect.height / 2;
-      });
-      if (target) cardList.insertBefore(row, target);
-      else cardList.appendChild(row);
+      const canvas = cardList.getBoundingClientRect();
+      const maxLeft = Math.max(0, canvas.width - row.offsetWidth);
+      const maxTop = Math.max(0, canvas.height - row.offsetHeight);
+      const left = Math.min(Math.max(0, state.originLeft + dx), maxLeft);
+      const top = Math.min(Math.max(0, state.originTop + dy), maxTop);
+      row.style.left = `${left}px`;
+      row.style.top = `${top}px`;
     });
     const finish = (event) => {
-      if (!dragState || (event && event.pointerId !== dragState.pointerId)) return;
-      try { handle.releasePointerCapture(dragState.pointerId); } catch { /* ignore */ }
-      dragState = null;
-      row.classList.remove("dragging");
-      reorderFromDom();
+      if (!state || (event && event.pointerId !== state.pointerId)) return;
+      if (state.captured) { try { row.releasePointerCapture(state.pointerId); } catch { /* ignore */ } }
+      if (state.moved) {
+        row.classList.remove("dragging");
+        suppressCardClick = true;
+        setTimeout(() => { suppressCardClick = false; }, 0);
+        const positions = readCorePositions();
+        positions[row.dataset.agentId] = { x: row.offsetLeft, y: row.offsetTop };
+        writeCorePositions(positions);
+      }
+      state = null;
     };
-    handle.addEventListener("pointerup", finish);
-    handle.addEventListener("pointercancel", finish);
-    handle.addEventListener("keydown", (event) => {
-      if (!event.altKey || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
+    row.addEventListener("pointerup", finish);
+    row.addEventListener("pointercancel", finish);
+    // Capture-phase guard: swallow the click that follows a drag.
+    row.addEventListener("click", (event) => {
+      if (!suppressCardClick) return;
       event.preventDefault();
-      const cards = [...cardList.querySelectorAll(".agent-card")];
-      const from = cards.indexOf(row);
-      const to = from + (event.key === "ArrowUp" ? -1 : 1);
-      if (to < 0 || to >= cards.length) return;
-      if (event.key === "ArrowUp") cardList.insertBefore(row, cards[to]);
-      else cardList.insertBefore(row, cards[to].nextSibling);
-      reorderFromDom();
-      handle.focus();
-    });
+      event.stopPropagation();
+    }, true);
   }
 
   function cardSubtitle(preset) {
@@ -453,7 +483,7 @@
   function renderCards(current) {
     // In the IDE/workspace surface, chat-only cards (no CLI) are hidden entirely.
     const list = surface() === "files-view" ? presets.filter((preset) => preset.cli) : presets;
-    const rows = sortByOrder(list).map((preset) => {
+    const rows = list.map((preset) => {
       const active = current?.id === preset.id;
       const ready = available(preset);
       const row = node("div", `agent-card${active ? " active" : ""}${ready ? "" : " is-disabled"}`);
@@ -476,8 +506,8 @@
       const grip = node("button", "core-card-grip");
       grip.type = "button";
       grip.tabIndex = 0;
-      grip.setAttribute("aria-label", `Reorder ${preset.name}`);
-      grip.setAttribute("title", "Drag to reorder (Alt+↑/↓)");
+      grip.setAttribute("aria-label", `Move ${preset.name}`);
+      grip.setAttribute("title", "Drag to move");
       grip.innerHTML = "<svg viewBox='0 0 16 16' aria-hidden='true'>" +
         "<circle cx='5' cy='4' r='1.3'/><circle cx='11' cy='4' r='1.3'/>" +
         "<circle cx='5' cy='8' r='1.3'/><circle cx='11' cy='8' r='1.3'/>" +
@@ -490,11 +520,11 @@
       settings.setAttribute("aria-label", `Settings for ${preset.name}`);
       bar.append(settings);
       row.append(main, bar);
-      attachReorder(grip, row);
       return row;
     });
     if (!rows.length) rows.push(node("p", "status", "No saved cores."));
     cardList.replaceChildren(...rows);
+    layoutCards(rows);
   }
 
   // ---- CLI choices -----------------------------------------------------------

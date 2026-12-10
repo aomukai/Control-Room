@@ -640,60 +640,6 @@ element("btn-new-file").addEventListener("click", () => {
   if (!form.hidden) element("file-path").focus();
 });
 
-const newsfeedOpenKey = "control-room.newsfeed-open";
-
-function setNewsfeedOpen(open) {
-  const feed = element("workbench-newsfeed");
-  const toggle = element("newsfeed-toggle");
-  feed.classList.toggle("collapsed", !open);
-  toggle.setAttribute("aria-expanded", String(open));
-  toggle.title = open ? "Collapse newsfeed" : "Expand newsfeed";
-  if (open) {
-    const badge = element("newsfeed-badge");
-    badge.hidden = true;
-    badge.textContent = "";
-  }
-  try {
-    localStorage.setItem(newsfeedOpenKey, open ? "1" : "0");
-  } catch {
-    // The open state is a convenience; ignore storage failures.
-  }
-}
-
-element("newsfeed-toggle").addEventListener("click", () => {
-  setNewsfeedOpen(element("workbench-newsfeed").classList.contains("collapsed"));
-});
-
-let newsfeedOpen = false;
-try {
-  newsfeedOpen = localStorage.getItem(newsfeedOpenKey) === "1";
-} catch {
-  // Default to collapsed when storage is unavailable.
-}
-setNewsfeedOpen(newsfeedOpen);
-
-window.addWorkbenchNews = (title) => {
-  const feed = element("newsfeed-list");
-  const row = document.createElement("div");
-  const message = document.createElement("span");
-  const stamp = document.createElement("time");
-  const now = new Date();
-  row.className = "newsfeed-item";
-  message.textContent = title;
-  element("newsfeed-empty").hidden = true;
-  stamp.dateTime = now.toISOString();
-  stamp.textContent = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "numeric" }).format(now);
-  row.append(message, stamp);
-  feed.prepend(row);
-  const items = feed.querySelectorAll(".newsfeed-item");
-  if (items.length > 20) items[items.length - 1].remove();
-  if (element("workbench-newsfeed").classList.contains("collapsed")) {
-    const badge = element("newsfeed-badge");
-    badge.hidden = false;
-    badge.textContent = String(feed.querySelectorAll(".newsfeed-item").length);
-  }
-};
-
 function setWorkbenchPane(pane) {
   workbenchPane = pane;
   try {
