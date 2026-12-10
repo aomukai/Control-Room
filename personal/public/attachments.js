@@ -30,6 +30,29 @@
     });
   }
 
+  function readText(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onerror = () => reject(reader.error || new Error("Could not read the file."));
+      reader.readAsText(file);
+    });
+  }
+
+  const TEXT_EXTS = new Set(["txt", "md", "markdown", "rst", "csv", "tsv", "json", "yaml", "yml",
+    "toml", "ini", "cfg", "conf", "log", "py", "js", "mjs", "ts", "jsx", "tsx", "c", "h", "cpp",
+    "hpp", "cc", "java", "go", "rs", "rb", "php", "sh", "bash", "zsh", "sql", "html", "htm",
+    "xml", "css", "swift", "kt", "scala", "lua", "pl", "r", "cs", "vue", "svelte", "tex"]);
+
+  function isTextLike(file) {
+    const type = file.type || "";
+    if (type.startsWith("text/") || type === "application/json") return true;
+    if (type.includes("xml") || type.includes("javascript")) return true;
+    const name = file.name || "";
+    const ext = name.includes(".") ? name.slice(name.lastIndexOf(".") + 1).toLowerCase() : "";
+    return TEXT_EXTS.has(ext);
+  }
+
   function create({ form, textarea, chips, picker, input }) {
     const items = []; // { id, file, kind, url }
     let error = "";
@@ -120,6 +143,29 @@
       render();
     }
 
+    // Read attached files into { name, mime, text|data } for the simple chat
+    // route, which extracts/injects the text server-side. Text-like files are
+    // sent as plain text; everything else (PDF/DOCX/binary) is sent as base64
+    // so the server can try a document extractor and otherwise skip honestly.
+    async function resolveFiles() {
+      const files = [];
+      for (const item of items) {
+        const name = item.file.name || "attachment";
+        const mime = item.file.type || "";
+        try {
+          if (isTextLike(item.file)) {
+            files.push({ name, mime, text: await readText(item.file) });
+          } else {
+            files.push({ name, mime, data: await readBase64(item.file) });
+          }
+        } catch (failure) {
+          error = failure.message || `Could not read ${name}.`;
+          return { files, error };
+        }
+      }
+      return { files, error: "" };
+    }
+
     if (picker && input) {
       picker.addEventListener("click", () => input.click());
       input.addEventListener("change", () => {
@@ -161,7 +207,7 @@
     }
 
     render();
-    return { add, resolve, clear, items, get error() { return error; } };
+    return { add, resolve, resolveFiles, clear, items, get error() { return error; } };
   }
 
   window.Attachments = { create };

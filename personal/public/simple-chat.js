@@ -37,7 +37,28 @@
     element("simple-chat-question").readOnly = busy;
   }
 
-  function renderBlock(title, text, className, created) {
+  function renderSources(sources) {
+    if (!Array.isArray(sources) || !sources.length) return null;
+    const list = document.createElement("ul");
+    list.className = "chat-sources";
+    const label = document.createElement("li");
+    label.className = "chat-sources-label";
+    label.textContent = "Sources";
+    list.append(label);
+    for (const source of sources) {
+      const item = document.createElement("li");
+      const link = document.createElement("a");
+      link.href = source.url;
+      link.textContent = source.title || source.url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      item.append(link);
+      list.append(item);
+    }
+    return list;
+  }
+
+  function renderBlock(title, text, className, created, sources) {
     const container = document.createElement("div");
     container.className = className;
     const heading = document.createElement("h3");
@@ -58,6 +79,8 @@
     if (window.Markdown) window.Markdown.renderInto(content, text);
     else content.textContent = text;
     container.append(heading, content);
+    const sourcesNode = renderSources(sources);
+    if (sourcesNode) container.append(sourcesNode);
     return container;
   }
 
@@ -68,7 +91,7 @@
     for (const turn of active.turns) {
       const isUser = turn.role === "user";
       box.append(renderBlock(isUser ? "You" : label, turn.text,
-        isUser ? "chat-message user" : "chat-message assistant", turn.created));
+        isUser ? "chat-message user" : "chat-message assistant", turn.created, turn.sources));
     }
     box.scrollTop = box.scrollHeight;
   }
@@ -137,23 +160,22 @@
       return;
     }
     show("simple-chat-error");
-    const { note, error } = await attachmentsCtl().resolve(null);
-    if (error) {
-      show("simple-chat-error", error);
+    const resolved = attachmentsCtl().items.length
+      ? await attachmentsCtl().resolveFiles()
+      : { files: [], error: "" };
+    if (resolved.error) {
+      show("simple-chat-error", resolved.error);
       return;
     }
-    const full = note ? question + note : question;
-    if (!full.trim()) {
-      show("simple-chat-error", "Enter a message.");
-      return;
-    }
+    const webSearch = !!element("simple-chat-websearch").checked;
     const controller = new AbortController();
     active.controller = controller;
     setBusy(true);
-    element("simple-chat-status").textContent = "Thinking…";
+    element("simple-chat-status").textContent = webSearch ? "Searching the web…" : "Thinking…";
     try {
       const data = await request(base(), {
-        body: { presetId: card.id, question: full }, signal: controller.signal,
+        body: { presetId: card.id, question, webSearch, files: resolved.files },
+        signal: controller.signal,
       });
       if (active.cardId !== card.id) return;
       active.turns = Array.isArray(data.turns) ? data.turns : active.turns;

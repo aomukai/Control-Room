@@ -12,7 +12,8 @@ import unittest
 
 from memories import InputError
 from openai_provider import OpenAICompatible
-from simple_chat import SimpleChat
+from simple_chat import SimpleChat, SUMMARY_SYSTEM
+import os
 
 MODEL = "deepseek/deepseek-v4.1-flash"
 SCOPE = "a" * 32
@@ -140,6 +141,51 @@ class SimpleChatTest(unittest.TestCase):
         with self.assertRaises(InputError) as caught:
             self.service.turn(SCOPE, {"presetId": CARD, "question": "hi"})
         self.assertIn("API key", str(caught.exception))
+
+    def test_compaction_summarizes_old_turns_keeps_recent_verbatim(self):
+        # Tiny budget forces compaction on the third turn; keep_recent stays 2.
+        old = {k: os.environ.get(k) for k in ("CONTROL_ROOM_CHAT_COMPACT_TOKENS", "CONTROL_ROOM_CHAT_KEEP_RECENT")}
+        os.environ["CONTROL_ROOM_CHAT_COMPACT_TOKENS"] = "15"
+        os.environ["CONTROL_ROOM_CHAT_KEEP_RECENT"] = "2"
+        try:
+            service = SimpleChat(self.root, FakeLibrary(self.root),
+                                 FakePresets({CARD: self.card}), self.store)
+            service.turn(SCOPE, {"presetId": CARD, "question": "question one about alpha"})
+            service.turn(SCOPE, {"presetId": CARD, "question": "question two about beta"})
+            # Third turn must fold turn-1's exchange into a running summary.
+            before = len(self.provider.requests)
+            service.turn(SCOPE, {"presetId": CARD, "question": "question three about gamma"})
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        new_requests = self.provider.requests[before:]
+        self.assertEqual(len(new_requests), 2, "compaction adds one summary completion")
+
+        # One request is the summary call (its system prompt is SUMMARY_SYSTEM).
+        summary_calls = [b for _, _, b in new_requests
+                         if b["messages"][0]["role"] == "system"
+                         and b["messages"][0]["content"] == SUMMARY_SYSTEM]
+        self.assertEqual(len(summary_calls), 1)
+        transcript = summary_calls[0]["messages"][1]["content"]
+        # The folded turns (turn one) are handed to the summarizer.
+        self.assertIn("question one about alpha", transcript)
+
+        # The answer request carries a summary system message and keeps the last
+        # two messages (turn two + the new question) verbatim.
+        answer_req = [b for _, _, b in new_requests
+                      if b["messages"][-1]["content"] == "question three about gamma"][0]
+        contents = [m["content"] for m in answer_req["messages"]]
+        self.assertTrue(any("Summary of earlier conversation" in c for c in contents if isinstance(c, str)))
+        role_contents = [m["content"] for m in answer_req["messages"] if m["role"] in ("user", "assistant")]
+        # The very old first exchange is no longer its own message (folded away)…
+        self.assertNotIn("question one about alpha", role_contents)
+        # …while the recent second exchange and the new question remain verbatim.
+        self.assertIn("question two about beta", role_contents)
+        self.assertEqual(role_contents[-1], "question three about gamma")
 
 
 if __name__ == "__main__":

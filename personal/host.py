@@ -437,7 +437,7 @@ class Handler(BaseHTTPRequestHandler):
             self.json(200, service.clear(mycelium_id, preset_id))
             return
         if self.command == "POST" and preset_id is None:
-            data = self.body(("presetId", "question"), ("conversationId",))
+            data = self.body(("presetId", "question"), ("conversationId", "webSearch", "files"))
             self.json(201, service.turn(mycelium_id, data))
             return
         raise KeyError(target.path)
