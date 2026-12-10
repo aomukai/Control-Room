@@ -568,6 +568,13 @@
     };
     row.addEventListener("pointerup", finish);
     row.addEventListener("pointercancel", finish);
+    // Right-click opens this card's editor (exactly what the old Settings button
+    // did) and never starts a drag (pointerdown ignores non-primary buttons) or
+    // opens chat (contextmenu does not fire a click). Suppress the native menu.
+    row.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      openEditor(row.dataset.agentId);
+    });
     // Capture-phase guard: swallow the click that follows a drag.
     row.addEventListener("click", (event) => {
       if (!suppressCardClick) return;
@@ -592,6 +599,22 @@
     return "Not configured yet";
   }
 
+  // Hover tooltip: the model id (e.g. "deepseek/deepseek-v4.1-flash") plus the
+  // endpoint name/URL when the card routes through one. Falls back to the name.
+  function cardTooltip(preset) {
+    const parts = [];
+    const cli = runtimeOptions.find(({ id }) => id === preset.cli);
+    const model = preset.model || cli?.model;
+    if (model) parts.push(model);
+    if (preset.endpoint) {
+      const endpoint = providerList().find(({ id }) => id === preset.endpoint);
+      parts.push(endpoint ? `${endpoint.name} (${endpoint.baseUrl})` : "OpenAI-compatible endpoint");
+    }
+    return parts.length ? parts.join(" · ") : preset.name;
+  }
+
+  const CARD_HINT = "left click: chat  ·  right click: settings";
+
   function renderCards(current) {
     // In the IDE/workspace surface, chat-only cards (no CLI) are hidden entirely.
     const list = surface() === "files-view" ? presets.filter((preset) => preset.cli) : presets;
@@ -600,6 +623,10 @@
       const ready = available(preset);
       const row = node("div", `agent-card${active ? " active" : ""}${ready ? "" : " is-disabled"}`);
       row.dataset.agentId = preset.id;
+      // Hover tooltip: native title (model id + endpoint) plus a visible custom
+      // tooltip so the model name can be seen on hover in any browser/screenshot.
+      const tooltipText = cardTooltip(preset);
+      row.title = tooltipText;
       const main = button("", "agent-card-main", () => choosePreset(preset.id));
       main.disabled = !ready;
       main.setAttribute("aria-pressed", String(active));
@@ -608,20 +635,17 @@
       const info = node("div", "agent-card-info");
       const nameRow = node("div", "agent-card-name-row");
       const name = node("div", "agent-card-name", preset.name);
-      name.title = preset.name;
       nameRow.append(name);
       info.append(nameRow, node("div", "agent-card-role", cardSubtitle(preset)));
       const led = node("div", `agent-card-led ${ready ? "ready" : "offline"}`);
       led.title = ready ? "Available" : "Unavailable";
       main.append(avatar, info, led);
-      const bar = node("div", "agent-card-status-bar");
-      const cli = runtimeOptions.find(({ id }) => id === preset.cli);
-      const status = preset.model || cli?.model || (preset.endpoint ? "" : preset.cli ? "CLI default" : "");
-      if (status) bar.append(node("span", "agent-status-pill", status));
-      const settings = button("Settings", "core-card-settings", () => openEditor(preset.id));
-      settings.setAttribute("aria-label", `Settings for ${preset.name}`);
-      bar.append(settings);
-      row.append(main, bar);
+      // Subtle hint strip; left-clicking it also opens chat (right-click is on the card).
+      const hint = node("div", "agent-card-hint", CARD_HINT);
+      hint.addEventListener("click", () => choosePreset(preset.id));
+      const tip = node("div", "agent-card-tooltip", tooltipText);
+      tip.setAttribute("aria-hidden", "true");
+      row.append(main, hint, tip);
       return row;
     });
     if (!rows.length) rows.push(node("p", "status", "No saved cores."));
