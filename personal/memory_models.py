@@ -101,6 +101,45 @@ def _tunnel_identity(unit):
     return _digest([unit, sha256(stable).hexdigest()])
 
 
+def chat_completion(base_url, model, api_key, messages):
+    """POST one Chat Completions request and return the assistant text.
+
+    Shared by memory processing (a single system+user exchange) and the plain
+    card chat (a multi-turn message list, see ``simple_chat``) so there is one
+    implementation of how an OpenAI-compatible request is made and parsed. Raises
+    ``RuntimeError`` with a readable message on any transport or shape failure.
+    """
+    from assistant_provider import _NoRedirect
+
+    payload = {"model": model, "stream": False, "messages": messages}
+    headers = {"Content-Type": "application/json", "Accept": "application/json",
+               "Authorization": f"Bearer {api_key}"}
+    try:
+        response = build_opener(ProxyHandler({}), _NoRedirect()).open(
+            Request(base_url.rstrip("/") + "/chat/completions", headers=headers, data=_json(payload).encode()),
+            timeout=60,
+        )
+        with response:
+            raw = response.read(MAX_OUTPUT + 1)
+    except HTTPError as error:
+        error.close()
+        raise RuntimeError(f"The completion provider request failed (HTTP {error.code}).") from None
+    except TimeoutError:
+        raise RuntimeError("The completion provider request timed out.") from None
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        raise RuntimeError("The completion provider returned an unreadable response.") from None
+    if len(raw) > MAX_OUTPUT:
+        raise RuntimeError("The completion answer exceeded its limit.")
+    try:
+        body = json.loads(raw.decode("utf-8"))
+        answer = body["choices"][0]["message"]["content"]
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+        raise RuntimeError("The completion provider returned an unreadable response.") from None
+    if not isinstance(answer, str):
+        raise RuntimeError("The completion provider returned an unreadable response.")
+    return answer
+
+
 class MemoryModels:
     def __init__(self, agents, plan, auth=None, library=None, providers=None):
         self.agents = agents
@@ -299,35 +338,10 @@ class MemoryModels:
         return _checked_answer(answer)
 
     def _chat(self, base_url, model, api_key, system, text):
-        from assistant_provider import _NoRedirect
-
-        payload = {"model": model, "stream": False,
-                   "messages": [{"role": "system", "content": system}, {"role": "user", "content": text}]}
         if api_key and (api_key in system or api_key in text):
             raise ValueError("The memory processing exchange contains credential material.")
-        headers = {"Content-Type": "application/json", "Accept": "application/json",
-                   "Authorization": f"Bearer {api_key}"}
-        try:
-            response = build_opener(ProxyHandler({}), _NoRedirect()).open(
-                Request(base_url.rstrip("/") + "/chat/completions", headers=headers, data=_json(payload).encode()),
-                timeout=60,
-            )
-            with response:
-                raw = response.read(MAX_OUTPUT + 1)
-        except HTTPError as error:
-            error.close()
-            raise RuntimeError(f"The processing provider request failed (HTTP {error.code}).") from None
-        except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
-            raise RuntimeError("The processing provider returned an unreadable response.") from None
-        if len(raw) > MAX_OUTPUT:
-            raise RuntimeError("The memory processing answer exceeded its limit.")
-        try:
-            body = json.loads(raw.decode("utf-8"))
-            answer = body["choices"][0]["message"]["content"]
-        except (ValueError, TypeError, KeyError, IndexError, AttributeError):
-            raise RuntimeError("The processing provider returned an unreadable response.") from None
-        if not isinstance(answer, str):
-            raise RuntimeError("The processing provider returned an unreadable response.")
+        answer = chat_completion(base_url, model, api_key,
+                                 [{"role": "system", "content": system}, {"role": "user", "content": text}])
         if api_key and api_key in answer:
             raise RuntimeError("The memory processing core returned credential material.")
         return _checked_answer(answer)

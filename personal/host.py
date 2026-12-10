@@ -37,6 +37,11 @@ WORKSPACE_ROUTE = re.compile(r"/api/workspaces/([a-zA-Z0-9_-]{1,128})/(files|fil
 NATIVE_ROUTE = re.compile(
     r"/api/mycelia/([a-f0-9]{32})/native/(start|history|([a-zA-Z0-9_-]{1,128})/(events|decide|cancel|steer))"
 )
+# Plain OpenAI-compatible chat bound to a core card (endpoint + model). POST a
+# turn to the collection; GET/DELETE the single saved conversation by preset id.
+SIMPLE_CHAT_ROUTE = re.compile(
+    r"/api/mycelia/([a-f0-9]{32})/simple-chat(?:/([a-f0-9]{32}))?"
+)
 MAX_BODY = 2 * 1024 * 1024
 PAIR_PAGE = b"""<!doctype html>
 <html lang="en">
@@ -421,6 +426,22 @@ class Handler(BaseHTTPRequestHandler):
         else:
             raise KeyError(target.path)
 
+    def simple_chat(self, match, target):
+        mycelium_id, preset_id = match.groups()
+        service = self.server.simple_chat
+        self.server.library.require_personal(mycelium_id)
+        if self.command == "GET" and preset_id is not None:
+            self.json(200, service.conversation(mycelium_id, preset_id))
+            return
+        if self.command == "DELETE" and preset_id is not None:
+            self.json(200, service.clear(mycelium_id, preset_id))
+            return
+        if self.command == "POST" and preset_id is None:
+            data = self.body(("presetId", "question"), ("conversationId",))
+            self.json(201, service.turn(mycelium_id, data))
+            return
+        raise KeyError(target.path)
+
     def attachment(self):
         data = self.body(("name", "mime", "data"), ("workspaceId",))
         name = clean_text(data["name"], label="Attachment name", max_bytes=200)
@@ -564,6 +585,15 @@ class Handler(BaseHTTPRequestHandler):
             except RuntimeError as error:
                 self.json(503, {"error": str(error)})
             return
+        simple_match = SIMPLE_CHAT_ROUTE.fullmatch(target.path)
+        if simple_match:
+            try:
+                self.simple_chat(simple_match, target)
+            except ValueError as error:
+                raise InputError(str(error)) from error
+            except RuntimeError as error:
+                self.json(503, {"error": str(error)})
+            return
         match = MEMORY_ROUTE.fullmatch(target.path)
         explore_match = EXPLORE_ROUTE.fullmatch(target.path)
         library = self.server.library
@@ -677,6 +707,8 @@ def main():
                                           args.agent_runtimes, args.omp_model, server.openai_providers)
             server.presets = CorePresets(library.root, server.agents, server.plan, server.openai_providers)
             server.conversations.presets = server.presets
+            from simple_chat import SimpleChat
+            server.simple_chat = SimpleChat(library.root, library, server.presets, server.openai_providers)
             server.conversations.memory_processing = MemoryProcessing(
                 server.conversations, server.presets,
                 MemoryModels(server.agents, server.plan, providers=server.openai_providers)

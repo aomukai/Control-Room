@@ -708,9 +708,26 @@ function restoreFloatingCardChat(cardId) {
   tick();
 }
 
+function cardIsSimpleChat(preset) {
+  // A card with an OpenAI-compatible endpoint chats over the plain simple-chat
+  // route; a card without one is a CLI card and keeps the native/agent path.
+  return Boolean(preset && preset.endpoint);
+}
+
 function openCardChat(preset) {
   const panel = element("card-chat-panel");
   if (!panel) return;
+  const card = preset || window.activeCorePreset?.("chat-workbench") || null;
+  if (cardIsSimpleChat(card) && window.openSimpleChat) {
+    const chat = element("native-view");
+    if (chat) chat.hidden = true;
+    panel.hidden = false;
+    cardChatOpen = true;
+    window.openSimpleChat(card);
+    return;
+  }
+  // Native/CLI path: reuse the single agent-chat component bound to the card.
+  if (window.closeSimpleChat) window.closeSimpleChat();
   const chat = element("native-view");
   const mount = element("card-chat-mount");
   if (chat && mount && chat.parentElement !== mount) mount.appendChild(chat);
@@ -719,7 +736,7 @@ function openCardChat(preset) {
   cardChatOpen = true;
   const composer = element("native-question");
   if (composer && !composer.readOnly) composer.focus();
-  const cardId = preset?.id || floatingCardId();
+  const cardId = card?.id || floatingCardId();
   if (cardId) restoreFloatingCardChat(cardId);
 }
 window.openCardChat = openCardChat;
@@ -728,6 +745,7 @@ function closeCardChat() {
   const panel = element("card-chat-panel");
   if (!panel) return;
   saveFloatingCardChat();
+  if (window.closeSimpleChat) window.closeSimpleChat();
   panel.hidden = true;
   cardChatOpen = false;
 }

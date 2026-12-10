@@ -22,6 +22,7 @@
     <script src="/workspace.js" defer></script>
     <script src="/native.js" defer></script>
     <script src="/presets.js" defer></script>
+    <script src="/simple-chat.js" defer></script>
     <script src="/memory-settings.js" defer></script>
     <script src="/openai-providers.js" defer></script>
     <script src="/appearance.js" defer></script>
@@ -582,7 +583,43 @@
     </div>
     <aside id="card-chat-panel" class="card-chat-panel" role="dialog" aria-label="Chat" hidden>
       <button type="button" id="card-chat-close" class="card-chat-close" title="Close chat" aria-label="Close chat">×</button>
-      <div id="card-chat-mount" class="card-chat-mount"></div>
+      <div id="card-chat-mount" class="card-chat-mount">
+        <section id="simple-chat-view" class="simple-chat-view" hidden aria-labelledby="simple-chat-heading">
+          <div class="chat-panel-simple">
+            <header class="chat-header">
+              <div class="chat-header-left">
+                <h2 id="simple-chat-heading">Chat</h2>
+                <p id="simple-chat-scope" class="project-context-badge"></p>
+              </div>
+              <div class="chat-header-agent simple-chat-toolbar">
+                <label class="sr-only" for="simple-chat-conversations">Saved conversation</label>
+                <select id="simple-chat-conversations">
+                  <option value="">No saved conversation</option>
+                </select>
+                <button type="button" id="simple-chat-new">New conversation</button>
+                <button type="button" id="simple-chat-stop" disabled>Stop</button>
+              </div>
+            </header>
+            <div class="simple-chat-panel">
+              <p class="error" id="simple-chat-error" role="alert"></p>
+              <div id="simple-chat-history" class="simple-chat-history" aria-label="Conversation"></div>
+              <form id="simple-chat-form" class="chat-input-container">
+                <label class="sr-only" id="simple-chat-question-label" for="simple-chat-question">Message</label>
+                <textarea id="simple-chat-question" placeholder="Write a message…" name="question" rows="3" aria-describedby="simple-chat-status"></textarea>
+                <div class="attachment-chips" id="simple-chat-chips" aria-live="polite" hidden></div>
+                <div class="chat-input-actions">
+                  <button type="button" class="attach-btn" id="simple-chat-attach" title="Attach files" aria-label="Attach files">
+                    <img src="/original/assets/icons/heroicons_outline/paper-clip.svg" alt="">
+                  </button>
+                  <input type="file" id="simple-chat-files" multiple hidden>
+                  <p class="status" id="simple-chat-status" role="status"></p>
+                  <button type="submit" class="primary" id="simple-chat-send">Send</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </section>
+      </div>
     </aside>
     <dialog id="memory-processing-dialog" aria-labelledby="memory-processing-confirm-title" aria-describedby="memory-processing-confirm-description">
       <form method="dialog">
