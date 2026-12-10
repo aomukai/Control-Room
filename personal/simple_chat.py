@@ -500,19 +500,21 @@ class SimpleChat:
         if name == "check_search":
             import search_health
 
-            failures = search_health.check(verbose=False)
-            tested = [query for query, _, _ in search_health.CHECKS]
-            if failures:
+            report = search_health.check(verbose=False)
+            tested = [c["query"] for c in report["checks"]]
+            if report["failures"]:
                 return json.dumps({
                     "healthy": False,
                     "note": "Web search is degraded right now.",
                     "tested": tested,
-                    "failures": [{"query": query, "reason": reason} for _, query, reason, _ in failures],
+                    "failures": [{"query": c["query"], "reason": c["reason"]} for c in report["failures"]],
                 }, ensure_ascii=False)
             return json.dumps({
                 "healthy": True,
-                "note": "Web search returned expected results for every test query.",
+                "note": "Web search returned an expected domain near the top for every test query.",
                 "tested": tested,
+                "matched": [{"query": c["query"], "domain": c["matched"], "position": c["position"]}
+                            for c in report["checks"]],
             }, ensure_ascii=False)
         if name != "recall_memories" or self.library is None:
             return "That tool is unavailable."
