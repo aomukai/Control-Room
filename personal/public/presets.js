@@ -583,20 +583,15 @@
     }, true);
   }
 
-  function cardSubtitle(preset) {
-    if (preset.provider === "chatgpt-plan") return "ChatGPT plan";
-    if (preset.endpoint) {
-      const endpoint = providerList().find(({ id }) => id === preset.endpoint);
-      const model = preset.model ? ` · ${preset.model}` : "";
-      const cli = preset.cli
-        ? ` · ${runtimeOptions.find(({ id }) => id === preset.cli)?.name || preset.cli}` : "";
-      return `${endpoint?.name || "OpenAI-compatible endpoint"}${model}${cli}`;
-    }
-    if (preset.cli) {
-      const cli = runtimeOptions.find(({ id }) => id === preset.cli);
-      return `${cli?.name || preset.cli} · local`;
-    }
-    return "Not configured yet";
+  // The harness (CLI) shown on the card face: the resolved runtime name for the
+  // card's cli id. Oh My Pi covers both the base runtime and its per-model rows
+  // (omp-model-…); a custom runtime keeps its saved name; no cli → chat only.
+  function cliDisplayName(preset) {
+    if (!preset.cli) return "chat only";
+    const cli = runtimeOptions.find(({ id }) => id === preset.cli);
+    if (!cli) return preset.cli;
+    if (cli.family === "oh-my-pi") return "Oh My Pi";
+    return cli.name || preset.cli;
   }
 
   // Hover tooltip: the model id (e.g. "deepseek/deepseek-v4.1-flash") plus the
@@ -623,27 +618,29 @@
       const ready = available(preset);
       const row = node("div", `agent-card${active ? " active" : ""}${ready ? "" : " is-disabled"}`);
       row.dataset.agentId = preset.id;
-      // Hover tooltip: native title (model id + endpoint) plus a visible custom
-      // tooltip so the model name can be seen on hover in any browser/screenshot.
-      const tooltipText = cardTooltip(preset);
-      row.title = tooltipText;
       const main = button("", "agent-card-main", () => choosePreset(preset.id));
       main.disabled = !ready;
       main.setAttribute("aria-pressed", String(active));
       const avatar = node("div", "agent-card-avatar has-initial", Array.from(preset.name)[0]?.toUpperCase() || "?");
       avatar.setAttribute("aria-hidden", "true");
       const info = node("div", "agent-card-info");
-      const nameRow = node("div", "agent-card-name-row");
+      // Row 1: the card name (ellipsized, fixed).
       const name = node("div", "agent-card-name", preset.name);
-      nameRow.append(name);
-      info.append(nameRow, node("div", "agent-card-role", cardSubtitle(preset)));
+      // Row 2: the CLI (harness) display name on the left, the status LED on the right.
+      const cliRow = node("div", "agent-card-cli-row");
+      const cliName = node("div", "agent-card-cli", cliDisplayName(preset));
       const led = node("div", `agent-card-led ${ready ? "ready" : "offline"}`);
-      led.title = ready ? "Available" : "Unavailable";
-      main.append(avatar, info, led);
-      // Subtle hint strip; left-clicking it also opens chat (right-click is on the card).
+      led.setAttribute("role", "img");
+      led.setAttribute("aria-label", ready ? "Available" : "Unavailable");
+      cliRow.append(cliName, led);
+      info.append(name, cliRow);
+      main.append(avatar, info);
+      // Row 3: the interaction hint strip; left-clicking it also opens chat.
       const hint = node("div", "agent-card-hint", CARD_HINT);
       hint.addEventListener("click", () => choosePreset(preset.id));
-      const tip = node("div", "agent-card-tooltip", tooltipText);
+      // Exactly one hover tooltip: the model id + endpoint, as the thin CSS tooltip
+      // only. No native title attribute (that was the duplicate).
+      const tip = node("div", "agent-card-tooltip", cardTooltip(preset));
       tip.setAttribute("aria-hidden", "true");
       row.append(main, hint, tip);
       return row;

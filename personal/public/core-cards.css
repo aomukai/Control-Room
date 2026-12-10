@@ -121,6 +121,24 @@
 }
 /* Long names/roles clip with an ellipsis instead of resizing the card. */
 #agent-list .agent-card .agent-card-name { min-width: 0; flex: 1 1 auto; }
+/* Card face is three rows: name (row 1), CLI + LED (row 2), hint (row 3). */
+#agent-list .agent-card .agent-card-info { display: flex; flex-direction: column; gap: 3px; }
+#agent-list .agent-card .agent-card-cli-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+#agent-list .agent-card .agent-card-cli {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 12px;
+    line-height: 1.2;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
 /* Subtle interaction hint pinned to the bottom of every card. */
 #agent-list .agent-card .agent-card-hint {
     margin-top: auto;
