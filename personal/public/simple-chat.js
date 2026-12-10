@@ -11,7 +11,7 @@
 // native.js: it renders and persists its own turns and never touches approvals,
 // auto-approve or the agent event stream.
 (() => {
-  const active = { card: null, cardId: null, turns: [], sending: false, controller: null };
+  const active = { card: null, cardId: null, turns: [], sending: false, controller: null, remember: true };
   let attachments = null;
 
   const view = () => element("simple-chat-view");
@@ -35,6 +35,26 @@
     element("simple-chat-send").disabled = busy || !active.card;
     element("simple-chat-stop").disabled = !busy;
     element("simple-chat-question").readOnly = busy;
+  }
+
+  // Session-scoped "Remember" control on the chat panel. It is a ONE-WAY latch:
+  // before it is on it reads as an off switch the user can flip on (one action);
+  // once ON it stays ON for this session and locks (non-interactive). It governs
+  // whether THIS conversation's exchanges are written to memory; it never
+  // changes the card's stored Ask/On/Off choice, and it resets on New conversation.
+  function setRemember(on) {
+    active.remember = Boolean(on);
+    const button = element("simple-chat-remember");
+    if (!button) return;
+    button.classList.toggle("is-on", active.remember);
+    button.classList.toggle("is-off", !active.remember);
+    button.setAttribute("aria-pressed", active.remember ? "true" : "false");
+    // Locked once ON: the latch cannot be flipped back off mid-session.
+    button.disabled = active.remember;
+    button.textContent = active.remember ? "\uD83D\uDD12 Remember: On" : "Remember: Off";
+    button.title = active.remember
+      ? "Remembered for this session \u2014 an active chat stays in memory once remembered, so it can't be switched off mid-session."
+      : "Turn on to remember this conversation in memory";
   }
 
   // One simple status at a time in the slim bar above the composer:
@@ -123,6 +143,103 @@
     sel.value = option.value;
   }
 
+  // --- per-card memory consent ----------------------------------------------
+  // When a card's chats feed the IDE memory pipeline through a destination that
+  // requires consent, offer a small inline prompt the first time so the user
+  // doesn't have to detour through Memory settings. The choice is remembered
+  // per card server-side. The prompt is inline above the transcript and never
+  // blocks sending a message.
+  function consentBox() {
+    const panel = document.querySelector(".simple-chat-panel");
+    if (!panel) return null;
+    let box = element("simple-chat-consent");
+    if (!box) {
+      box = document.createElement("div");
+      box.id = "simple-chat-consent";
+      box.className = "simple-chat-consent";
+      box.hidden = true;
+      panel.prepend(box);
+    }
+    return box;
+  }
+
+  function hideConsent() {
+    const box = consentBox();
+    if (box) {
+      box.hidden = true;
+      box.replaceChildren();
+    }
+  }
+
+  async function postConsent(decision, remember) {
+    const card = active.card;
+    const box = consentBox();
+    if (!card || !base()) return;
+    if (box) box.hidden = true;
+    try {
+      await request(`${base()}/${encodeURIComponent(card.id)}/memory-consent`, {
+        body: { decision, remember: Boolean(remember) },
+      });
+    } catch (error) {
+      show("simple-chat-error", error.message);
+    }
+  }
+
+  function showConsentPrompt() {
+    const box = consentBox();
+    if (!box) return;
+    box.replaceChildren();
+    const question = document.createElement("p");
+    question.className = "simple-chat-consent-question";
+    question.textContent = "Let me remember our chats from this card?";
+    const actions = document.createElement("div");
+    actions.className = "simple-chat-consent-actions";
+    const remember = document.createElement("label");
+    remember.className = "simple-chat-consent-remember";
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = true;
+    const label = document.createElement("span");
+    label.textContent = "Remember this choice";
+    remember.append(checkbox, label);
+    const allow = document.createElement("button");
+    allow.type = "button";
+    allow.className = "primary";
+    allow.textContent = "Remember this";
+    allow.addEventListener("click", () => { setRemember(true); postConsent("allow", checkbox.checked); });
+    const deny = document.createElement("button");
+    deny.type = "button";
+    deny.textContent = "Don't";
+    deny.addEventListener("click", () => { setRemember(false); postConsent("deny", checkbox.checked); });
+    actions.append(allow, deny);
+    box.append(question, remember, actions);
+    box.hidden = false;
+  }
+
+  async function loadConsentState() {
+    const card = active.card;
+    hideConsent();
+    if (!card || !base()) { setRemember(false); return; }
+    let state;
+    try {
+      state = await request(`${base()}/${encodeURIComponent(card.id)}/memory-consent`);
+    } catch (error) {
+      return; // Consent is best-effort; never block the chat on it.
+    }
+    if (active.cardId !== card.id) return;
+    // Session default: remember ON only if this card is already consented.
+    setRemember(Boolean(state && state.enabled && (state.approved || !state.requiresConsent)));
+    if (!state || !state.enabled || !state.requiresConsent || state.approved) return;
+    if (state.choice === "deny") return;
+    if (state.choice === "allow" && state.choiceKey && state.choiceKey === state.key) {
+      // The card already trusts this exact destination — grant silently.
+      await postConsent("allow", true);
+      setRemember(true);
+      return;
+    }
+    showConsentPrompt();
+  }
+
   window.openSimpleChat = async (card) => {
     active.card = card;
     active.cardId = card?.id || null;
@@ -141,7 +258,9 @@
     setBusy(false);
     renderTranscript();
     populateConversations();
+    hideConsent();
     if (!card || !base()) return;
+    loadConsentState();
     try {
       const data = await request(`${base()}/${encodeURIComponent(card.id)}`);
       if (active.cardId !== card.id) return;
@@ -196,7 +315,7 @@
     setStatus(card.internet === false ? "Thinking..." : "Searching...", "busy");
     try {
       const data = await request(base(), {
-        body: { presetId: card.id, question, files: resolved.files },
+        body: { presetId: card.id, question, files: resolved.files, remember: active.remember },
         signal: controller.signal,
       });
       if (active.cardId !== card.id) return;
@@ -237,9 +356,18 @@
       populateConversations();
       show("simple-chat-error");
       setStatus("Ready", "ready");
+      // A new conversation resets the session Remember toggle to its default.
+      loadConsentState();
     } catch (error) {
       show("simple-chat-error", error.message);
     }
+  });
+
+  // Session Remember latch: one action flips it ON; once ON it locks and can no
+  // longer be turned off for this session. Never touches the card's stored choice.
+  element("simple-chat-remember").addEventListener("click", () => {
+    if (active.remember) return; // already latched ON and locked
+    setRemember(true);
   });
 
   element("simple-chat-conversations").addEventListener("change", async () => {

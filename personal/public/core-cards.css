@@ -195,3 +195,86 @@
 #agent-list .agent-card.dragging.is-docked { box-shadow: 0 12px 28px rgba(0, 0, 0, .45); }
 /* A card dropped over the chat pane should still be clickable, not swallowed. */
 #agent-list .agent-card .agent-card-main { pointer-events: auto; }
+
+/* ---- Per-card chat: session "Remember" latch + inline consent prompt ---- */
+/* Floating card-chat header control. Off reads as a switch the user can flip on;
+   once on it settles into a locked, clearly "on" state for the session. */
+#card-chat-panel .simple-chat-remember {
+    display: inline-flex;
+    align-items: center;
+    gap: .35rem;
+    padding: .28rem .6rem;
+    border-radius: 999px;
+    border: 1px solid var(--border-color, #3a3a3a);
+    background: var(--bg-medium, #1c1c1c);
+    color: var(--text-secondary, #b8b8b8);
+    font-size: .74rem;
+    line-height: 1;
+    cursor: pointer;
+    transition: background .12s ease, border-color .12s ease, color .12s ease;
+    white-space: nowrap;
+}
+#card-chat-panel .simple-chat-remember.is-off:hover {
+    border-color: var(--accent-color);
+    color: var(--text-bright, #eaeaea);
+}
+/* The settled ON state: an accent-filled pill with a lock, non-interactive. */
+#card-chat-panel .simple-chat-remember.is-on,
+#card-chat-panel .simple-chat-remember.is-on:disabled {
+    background: color-mix(in srgb, var(--accent-color) 28%, transparent);
+    border-color: var(--accent-color);
+    color: var(--text-bright, #eaeaea);
+    cursor: default;
+    opacity: 1;
+}
+#card-chat-panel .simple-chat-remember.is-on::before {
+    content: "";
+    width: .5rem;
+    height: .5rem;
+    border-radius: 50%;
+    background: var(--accent-color);
+    box-shadow: 0 0 6px var(--accent-color);
+}
+/* Inline consent prompt at the top of the floating chat panel. */
+.simple-chat-consent {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .5rem .75rem;
+    margin: .35rem .55rem .1rem;
+    padding: .5rem .7rem;
+    border: 1px solid var(--border-color, #3a3a3a);
+    border-left: 3px solid var(--accent-color);
+    border-radius: .5rem;
+    background: var(--bg-medium, #1c1c1c);
+    font-size: .8rem;
+    color: var(--text-secondary, #c4c4c4);
+}
+.simple-chat-consent[hidden] { display: none !important; }
+.simple-chat-consent .simple-chat-consent-question { margin: 0; flex: 1 1 100%; color: var(--text-bright, #eaeaea); }
+.simple-chat-consent .simple-chat-consent-remember { display: inline-flex; align-items: center; gap: .3rem; cursor: pointer; }
+.simple-chat-consent .simple-chat-consent-actions { display: inline-flex; gap: .4rem; margin-left: auto; }
+.simple-chat-consent .simple-chat-consent-actions button { padding: .25rem .6rem; font-size: .78rem; }
+
+/* Card editor Memory segmented control (Ask / On / Off). */
+.memory-segment {
+    display: inline-flex;
+    border: 1px solid var(--border-color, #3a3a3a);
+    border-radius: .45rem;
+    overflow: hidden;
+}
+.memory-segment .memory-segment-btn {
+    padding: .32rem .7rem;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    color: var(--text-secondary, #b8b8b8);
+    font-size: .78rem;
+    cursor: pointer;
+}
+.memory-segment .memory-segment-btn + .memory-segment-btn { border-left: 1px solid var(--border-color, #3a3a3a); }
+.memory-segment .memory-segment-btn[aria-pressed="true"] {
+    background: color-mix(in srgb, var(--accent-color) 30%, transparent);
+    color: var(--text-bright, #eaeaea);
+}
+.memory-segment .memory-segment-btn:disabled { opacity: .5; cursor: not-allowed; }

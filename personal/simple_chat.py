@@ -113,6 +113,14 @@ CREATE TABLE IF NOT EXISTS simple_chat_sources(
     sources TEXT NOT NULL,
     PRIMARY KEY (scope, preset, seq)
 );
+CREATE TABLE IF NOT EXISTS simple_chat_memory_consent(
+    scope TEXT NOT NULL,
+    preset TEXT NOT NULL,
+    choice TEXT NOT NULL CHECK (choice IN ('allow', 'deny')),
+    key TEXT,
+    created TEXT NOT NULL,
+    PRIMARY KEY (scope, preset)
+);
 """
 
 
@@ -270,6 +278,91 @@ class SimpleChat:
             db.execute("DELETE FROM simple_chat_sources WHERE scope=? AND preset=?", (scope, preset_id))
         return {"turns": []}
 
+    # --- per-card memory consent ----------------------------------------------
+
+    def _processing(self):
+        if self.conversations is None:
+            return None
+        return getattr(self.conversations, "memory_processing", None)
+
+    @staticmethod
+    def _consent_from_settings(settings):
+        """Reduce memory-processing roles to a consent verdict for one card."""
+        roles = settings.get("roles") or {}
+        writer = roles.get("writer") or {}
+        review = bool(settings.get("reviewEnabled"))
+        reviewer = roles.get("reviewer") or {}
+        writer_needs = bool(writer.get("requiresConsent"))
+        reviewer_needs = review and bool(reviewer.get("requiresConsent"))
+        approved = (not writer_needs or bool(writer.get("approved"))) and (
+            not reviewer_needs or bool(reviewer.get("approved")))
+        return {
+            "enabled": bool(settings.get("enabled")),
+            "requiresConsent": writer_needs or reviewer_needs,
+            "approved": approved,
+            "key": writer.get("binding"),
+            "reviewEnabled": review,
+        }
+
+    def memory_consent(self, scope, preset_id):
+        """GET the memory-consent state for one card: whether remembering its
+        chats needs consent, whether that is already granted at the current
+        destination, the destination key, and the card's remembered choice."""
+        scope = self._scope(scope)
+        self._card(preset_id)
+        processing = self._processing()
+        if processing is None:
+            state = {"enabled": False, "requiresConsent": False, "approved": False,
+                     "key": None, "reviewEnabled": False}
+        else:
+            state = self._consent_from_settings(processing.settings(scope))
+        with self._db() as db:
+            row = db.execute(
+                "SELECT choice, key FROM simple_chat_memory_consent WHERE scope=? AND preset=?",
+                (scope, preset_id),
+            ).fetchone()
+        return {**state, "choice": row["choice"] if row else None,
+                "choiceKey": row["key"] if row else None}
+
+    def set_memory_consent(self, scope, preset_id, body):
+        """POST a per-card memory-consent decision.
+
+        ``decision`` is 'allow', 'deny', or null (forget / ask). Granting 'allow'
+        approves the current destination so future exchanges are queued, not
+        blocked. The choice is only remembered when ``remember`` is true; null
+        always clears any stored choice.
+        """
+        scope = self._scope(scope)
+        self._card(preset_id)
+        if not isinstance(body, dict):
+            raise InputError("Invalid memory consent request.")
+        if set(body) - {"decision", "remember"}:
+            raise InputError("Invalid memory consent request.")
+        decision = body.get("decision")
+        if decision not in ("allow", "deny", None):
+            raise InputError("Choose whether to allow remembering this card's chats.")
+        remember = body.get("remember", False)
+        if type(remember) is not bool:
+            raise InputError("Choose whether to remember this choice.")
+        if decision == "allow":
+            processing = self._processing()
+            if processing is None:
+                raise InputError("Memory processing is unavailable for this mind.")
+            processing.approve(scope)
+        with self._db() as db:
+            if decision is None:
+                db.execute("DELETE FROM simple_chat_memory_consent WHERE scope=? AND preset=?",
+                           (scope, preset_id))
+            elif remember:
+                key = None
+                processing = self._processing()
+                if processing is not None:
+                    key = self._consent_from_settings(processing.settings(scope)).get("key")
+                db.execute(
+                    "INSERT OR REPLACE INTO simple_chat_memory_consent(scope,preset,choice,key,created) "
+                    "VALUES (?,?,?,?,?)", (scope, preset_id, decision, key, _now()))
+        return self.memory_consent(scope, preset_id)
+
     # --- turn-building helpers -------------------------------------------------
 
     def _web_context(self, question):
@@ -385,6 +478,9 @@ class SimpleChat:
             raise InputError("Send a question for this card.")
         preset_id = data.get("presetId")
         preset = self._card(preset_id)
+        remember = data.get("remember", True)
+        if type(remember) is not bool:
+            raise InputError("Choose whether to remember this conversation.")
         question = clean_text(data.get("question"), label="Question", max_bytes=MAX_MESSAGE_BYTES, strip=False)
         base_url, model, api_key = self._card_endpoint(preset)
         if api_key and api_key in question:
@@ -486,9 +582,11 @@ class SimpleChat:
             turns = self._turns(db, scope, preset_id)
         # Feed the exchange to Mycelium memory exactly as the IDE does: record it
         # in the shared Conversations store (which enqueues it to the memory
-        # processing pipeline). Best-effort — a memory-write failure must never
-        # break the chat reply.
-        self._record_memory(scope, preset, question, answer)
+        # processing pipeline). Only when this conversation's session remember
+        # toggle is on. Best-effort — a memory-write failure must never break the
+        # chat reply.
+        if remember:
+            self._record_memory(scope, preset, question, answer)
         return {"reply": answer, "turns": turns, "sources": sources}
 
     @staticmethod

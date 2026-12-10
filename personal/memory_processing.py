@@ -185,6 +185,39 @@ class MemoryProcessing:
         _, roles = self._resolve(config, approvals)
         return {"roles": roles}
 
+    def approve(self, scope):
+        """Grant consent for every role that requires it, at its CURRENT binding.
+
+        Reuses the configured core selection: for each role whose destination
+        requires consent, record its current binding key as approved. Persisted
+        the same way ``configure`` does (the approvals column), then the
+        queued/blocked jobs are re-checked. Returns the fresh settings so the
+        caller sees writer (and reviewer, under review) as approved.
+        """
+        self._active(scope)
+        with self.conversations.db(scope) as db:
+            config, approvals, revision = _settings(db)
+        _, roles = self._resolve(config, approvals)
+        approvals = dict(approvals)
+        for role, info in roles.items():
+            if info and info.get("requiresConsent") and info.get("binding"):
+                approvals[role] = info["binding"]
+        with self.conversations.db(scope) as db:
+            db.execute("BEGIN IMMEDIATE")
+            if _settings(db)[2] != revision:
+                config, saved, revision = _settings(db)
+                _, roles = self._resolve(config, saved)
+                approvals = dict(saved)
+                for role, info in roles.items():
+                    if info and info.get("requiresConsent") and info.get("binding"):
+                        approvals[role] = info["binding"]
+            db.execute("""INSERT OR REPLACE INTO processing_settings VALUES (1,?,?,?)""",
+                       (json.dumps(config), json.dumps(approvals), revision + 1))
+            db.execute("""UPDATE processing_jobs SET state=CASE WHEN claims IS NULL THEN 'queued' ELSE 'review' END,
+                          error=NULL WHERE state='blocked'""")
+        self.wake.set()
+        return self.settings(scope)
+
     def configure(self, scope, body):
         self._active(scope)
         config = _config(body)

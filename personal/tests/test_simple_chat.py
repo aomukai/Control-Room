@@ -13,6 +13,8 @@ import unittest
 
 from memories import InputError
 from openai_provider import OpenAICompatible
+from conversations import Conversations
+from memory_processing import MemoryProcessing
 from simple_chat import SimpleChat, SUMMARY_SYSTEM
 import os
 
@@ -460,6 +462,56 @@ class CardMemoryWriteTest(unittest.TestCase):
         # the completed turn was enqueued to memory processing
         self.assertEqual(len(processing.enqueued), 1)
 
+    def _card_service(self):
+        from conversations import Conversations
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        provider = EchoProvider()
+        self.addCleanup(provider.close)
+        store = OpenAICompatible(root)
+        pid = store.configure({"name": "Local", "baseUrl": provider.base_url, "apiKey": "sk-test"})["id"]
+        card = {"id": CARD, "name": "Chatty", "endpoint": pid, "model": MODEL,
+                "cli": None, "runtimeId": pid, "provider": "openai-compatible",
+                "internet": False, "effort": None}
+        library = ConversationsLibrary(root)
+        conversations = Conversations(library, root)
+        self.addCleanup(conversations.close)
+        processing = FakeProcessing()
+        conversations.memory_processing = processing
+        service = SimpleChat(root, library, FakePresets({CARD: card}), store,
+                             conversations=conversations)
+        return root, service, processing
+
+    def test_session_remember_false_does_not_record_or_enqueue(self):
+        root, service, processing = self._card_service()
+        result = service.turn(SCOPE, {"presetId": CARD, "question": "off the record", "remember": False})
+        self.assertEqual(result["reply"], "canned reply")
+        # No memory write, so nothing is enqueued to processing (no jobs row).
+        self.assertEqual(processing.enqueued, [])
+        # And no turn row was written into the shared Conversations store.
+        db_path = root / f"chat-{SCOPE}.sqlite3"
+        if db_path.exists():
+            with sqlite3.connect(db_path) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+
+    def test_session_remember_true_records_and_enqueues(self):
+        root, service, processing = self._card_service()
+        result = service.turn(SCOPE, {"presetId": CARD, "question": "on the record", "remember": True})
+        self.assertEqual(result["reply"], "canned reply")
+        self.assertEqual(len(processing.enqueued), 1)
+        with sqlite3.connect(root / f"chat-{SCOPE}.sqlite3") as db:
+            db.row_factory = sqlite3.Row
+            row = db.execute("SELECT question, answer, state FROM turns").fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row["state"], "complete")
+        self.assertEqual(row["question"], "on the record")
+
+    def test_remember_must_be_a_boolean(self):
+        _root, service, _processing = self._card_service()
+        with self.assertRaises(InputError):
+            service.turn(SCOPE, {"presetId": CARD, "question": "hi", "remember": "yes"})
+
     def test_successive_turns_share_one_chat(self):
         from conversations import Conversations
 
@@ -515,6 +567,107 @@ class CardMemoryWriteTest(unittest.TestCase):
                              conversations=conversations)
         result = service.turn(SCOPE, {"presetId": CARD, "question": "still works?"})
         self.assertEqual(result["reply"], "canned reply")
+
+
+class _StubModels:
+    """Reports every card's binding as requiring consent (like an external core)."""
+
+    def __init__(self, require=True):
+        self.require = require
+
+    def binding(self, preset, processing_host):
+        return {"key": preset["id"], "label": "Stub core", "requiresConsent": self.require}
+
+
+class _StubPresets:
+    def __init__(self, cards):
+        self.cards = cards
+        self.assigned = next(iter(cards))
+
+    def assignments(self):
+        return {"conversation": self.assigned}
+
+    def get(self, key):
+        return self.cards[key]
+
+
+class ConsentLibrary(FakeLibrary):
+    """A library that reports an active mind matching SCOPE."""
+
+    def personal_ai(self):
+        return {"id": SCOPE, "name": "Ninereeds"}
+
+
+class CardConsentTest(unittest.TestCase):
+    """The per-card memory-consent GET/POST round-trip."""
+
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.library = ConsentLibrary(self.root)
+        self.presets = _StubPresets({CARD: {"id": CARD, "name": "Chatty",
+                                            "runtimeId": CARD, "provider": "openai-compatible"}})
+        self.conversations = Conversations(self.library, self.root)
+        self.addCleanup(self.conversations.close)
+        self.models = _StubModels(require=True)
+        self.processing = MemoryProcessing(self.conversations, self.presets, self.models)
+        self.conversations.memory_processing = self.processing
+        revision = self.processing.settings(SCOPE)["revision"]
+        self.processing.configure(SCOPE, {
+            "enabled": True, "writerPresetId": CARD, "reviewEnabled": False,
+            "reviewerPresetId": None, "processingHost": None,
+            "revision": revision, "approvals": {},
+        })
+        self.service = SimpleChat(self.root, self.library, self.presets, None,
+                                  conversations=self.conversations)
+
+    def test_get_reports_pending_consent_then_allow_grants_it(self):
+        state = self.service.memory_consent(SCOPE, CARD)
+        self.assertTrue(state["enabled"])
+        self.assertTrue(state["requiresConsent"])
+        self.assertFalse(state["approved"])
+        self.assertIsNone(state["choice"])
+        self.assertEqual(state["key"], CARD)
+
+        # Nothing remembered yet, so no stored choice.
+        self.assertIsNone(self.service.memory_consent(SCOPE, CARD)["choice"])
+
+        granted = self.service.set_memory_consent(SCOPE, CARD, {"decision": "allow", "remember": True})
+        self.assertTrue(granted["approved"])
+        self.assertEqual(granted["choice"], "allow")
+        self.assertEqual(granted["choiceKey"], CARD)
+        # Approval is reflected in memory processing settings too.
+        self.assertTrue(self.processing.settings(SCOPE)["roles"]["writer"]["approved"])
+
+        # Round trip: a fresh GET still reports the remembered allow.
+        again = self.service.memory_consent(SCOPE, CARD)
+        self.assertEqual(again["choice"], "allow")
+        self.assertTrue(again["approved"])
+
+    def test_deny_is_remembered_and_cleared_on_ask(self):
+        denied = self.service.set_memory_consent(SCOPE, CARD, {"decision": "deny", "remember": True})
+        self.assertEqual(denied["choice"], "deny")
+        self.assertEqual(self.service.memory_consent(SCOPE, CARD)["choice"], "deny")
+        # decision null (Ask) clears the stored choice.
+        cleared = self.service.set_memory_consent(SCOPE, CARD, {"decision": None})
+        self.assertIsNone(cleared["choice"])
+
+    def test_allow_without_remember_grants_but_does_not_store(self):
+        state = self.service.set_memory_consent(SCOPE, CARD, {"decision": "allow", "remember": False})
+        self.assertTrue(state["approved"])
+        self.assertIsNone(state["choice"])
+        self.assertIsNone(self.service.memory_consent(SCOPE, CARD)["choice"])
+
+    def test_bad_input_rejected(self):
+        with self.assertRaises(InputError):
+            self.service.set_memory_consent(SCOPE, CARD, {"decision": "maybe", "remember": True})
+        with self.assertRaises(InputError):
+            self.service.set_memory_consent(SCOPE, CARD, {"decision": "allow", "remember": "yes"})
+        with self.assertRaises(InputError):
+            self.service.set_memory_consent(SCOPE, CARD, {"decision": "allow", "remember": True, "extra": 1})
+        with self.assertRaises(InputError):
+            self.service.set_memory_consent(SCOPE, "c" * 32, {"decision": "allow", "remember": True})
 
 
 if __name__ == "__main__":

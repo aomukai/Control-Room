@@ -134,6 +134,23 @@
   const internetRow = node("div", "modal-row");
   internetRow.append(internetLabel, internetHint);
 
+  // Per-card Memory choice (Ask / On / Off). Writes the same per-card stored
+  // consent choice the chat-inline prompt uses; the session "Remember" latch on
+  // the chat panel is separate and is never changed here.
+  const memoryButtons = {};
+  const memorySegment = node("div", "memory-segment");
+  for (const [key, text] of [["ask", "Ask"], ["on", "On"], ["off", "Off"]]) {
+    const choiceButton = button(text, "memory-segment-btn", () => setCardMemory(key));
+    choiceButton.dataset.choice = key;
+    memoryButtons[key] = choiceButton;
+    memorySegment.append(choiceButton);
+  }
+  const memoryHint = node("p", "modal-hint",
+    "Ask: prompt on first chat. On: remember this card's chats. Off: never remember this card.");
+  const memoryLabel = node("label", "modal-label", "Memory");
+  const memoryRow = node("div", "modal-row");
+  memoryRow.append(memoryLabel, memorySegment, memoryHint);
+
   const save = element("core-preset-save");
   const reset = element("core-memory-reset");
   const remove = button("Delete core", "modal-btn modal-btn-secondary", deleteCore);
@@ -160,6 +177,7 @@
     modelRowEl, keyRow, endpointRow,
     inlineRow("Run in IDE via (optional)", cliSelect, browseCli), cliNote,
     internetRow,
+    memoryRow,
     errorNote, reset,
   );
   modalButtons.append(remove, button("Cancel", "modal-btn modal-btn-secondary", () => dialog.close()), save);
@@ -864,6 +882,46 @@
   }
 
   // ---- Editor ----------------------------------------------------------------
+  // ---- Per-card Memory segmented control (Ask / On / Off) -------------------
+  function consentUrl(cardId) {
+    if (typeof activeView === "undefined" || !activeView || !cardId) return null;
+    return `${activeView.base}/simple-chat/${encodeURIComponent(cardId)}/memory-consent`;
+  }
+
+  function paintMemory(choice) {
+    const current = choice || "ask";
+    for (const [key, choiceButton] of Object.entries(memoryButtons)) {
+      choiceButton.setAttribute("aria-pressed", key === current ? "true" : "false");
+    }
+  }
+
+  async function loadCardMemory(cardId) {
+    paintMemory("ask");
+    const url = consentUrl(cardId);
+    if (!url) return;
+    try {
+      const state = await request(url);
+      paintMemory(state.choice || "ask");
+    } catch (error) {
+      // Consent is best-effort here; leave the control at its default.
+    }
+  }
+
+  async function setCardMemory(key) {
+    const card = presets.find(({ id }) => id === edit.value);
+    const url = card && consentUrl(card.id);
+    if (!url) return;
+    const body = key === "ask" ? { decision: null }
+      : { decision: key === "on" ? "allow" : "deny", remember: true };
+    try {
+      const state = await request(url, { body });
+      paintMemory(state.choice || "ask");
+      show("core-preset-status", `Memory preference saved for ${card.name}.`);
+    } catch (error) {
+      show("core-preset-error", error.message);
+    }
+  }
+
   function editFields(id) {
     const preset = presets.find((item) => item.id === id);
     edit.value = preset?.id || "";
@@ -881,6 +939,11 @@
     for (const field of [presetSelect, baseUrlField, modelField, fetchModels, apiKeyField,
       endpointSelect, newEndpoint, deleteEndpoint, cliSelect, browseCli, internetField]) field.disabled = planCard;
     save.disabled = planCard;
+    // The Memory control needs a saved card and an active mind.
+    for (const choiceButton of Object.values(memoryButtons)) {
+      choiceButton.disabled = planCard || !preset || !consentUrl(preset?.id);
+    }
+    if (preset) loadCardMemory(preset.id); else paintMemory("ask");
     if (planCard) {
       errorNote.textContent = "This card uses the ChatGPT plan. Manage it under the ChatGPT connection, not here.";
       baseUrlField.value = "";

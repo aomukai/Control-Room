@@ -122,6 +122,44 @@ class MemoryProcessingTest(unittest.TestCase):
             rows = db.execute("SELECT role, body FROM outbox JOIN memory_derivations ON outbox.id=memory_derivations.outbox")
             return [tuple(row) for row in rows]
 
+    def test_approve_grants_consent_so_enqueue_is_queued_not_blocked(self):
+        card = self.presets.assigned
+        self.models.external.add(card)  # destination requires consent
+        self.configure()
+        self.assertFalse(self.processing.settings(self.scope)["roles"]["writer"]["approved"])
+        turn = self.enqueue()
+        self.assertEqual(self.state(turn), "queued")  # enqueue does not block on consent
+        self.processing._job(self.scope)
+        self.assertEqual(self.state(turn), "blocked")  # without consent processing is blocked
+
+        settings = self.processing.approve(self.scope)
+        self.assertTrue(settings["roles"]["writer"]["approved"])
+        self.assertEqual(settings["roles"]["writer"]["binding"], card)
+        self.assertGreaterEqual(settings["revision"], 1)
+        # The previously blocked turn was requeued by approve() and now completes.
+        self.assertEqual(self.state(turn), "queued")
+        self.processing._job(self.scope)
+        self.assertEqual(self.state(turn), "ready")
+
+        # A fresh enqueue after consent lands queued (not blocked).
+        fresh = self.enqueue()
+        self.assertEqual(self.state(fresh), "queued")
+
+    def test_approve_is_idempotent_and_covers_reviewer(self):
+        card = self.presets.assigned
+        self.models.external.add(card)
+        self.configure(review=True)
+        roles = self.processing.settings(self.scope)["roles"]
+        self.assertFalse(roles["writer"]["approved"])
+        self.assertFalse(roles["reviewer"]["approved"])
+        settings = self.processing.approve(self.scope)
+        self.assertTrue(settings["roles"]["writer"]["approved"])
+        self.assertTrue(settings["roles"]["reviewer"]["approved"])
+        # second call keeps it approved at the same binding, bumping revision only
+        again = self.processing.approve(self.scope)
+        self.assertTrue(again["roles"]["writer"]["approved"])
+        self.assertEqual(again["roles"]["writer"]["binding"], card)
+
     def test_reviewer_failure_preserves_exchange_and_retry_publishes_only_approved_note(self):
         card = self.presets.assigned
         self.configure(review=True)

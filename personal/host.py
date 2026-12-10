@@ -40,7 +40,7 @@ NATIVE_ROUTE = re.compile(
 # Plain OpenAI-compatible chat bound to a core card (endpoint + model). POST a
 # turn to the collection; GET/DELETE the single saved conversation by preset id.
 SIMPLE_CHAT_ROUTE = re.compile(
-    r"/api/mycelia/([a-f0-9]{32})/simple-chat(?:/([a-f0-9]{32}))?"
+    r"/api/mycelia/([a-f0-9]{32})/simple-chat(?:/([a-f0-9]{32}))?(?:/(memory-consent))?"
 )
 MAX_BODY = 2 * 1024 * 1024
 PAIR_PAGE = b"""<!doctype html>
@@ -427,9 +427,21 @@ class Handler(BaseHTTPRequestHandler):
             raise KeyError(target.path)
 
     def simple_chat(self, match, target):
-        mycelium_id, preset_id = match.groups()
+        mycelium_id, preset_id, action = match.groups()
         service = self.server.simple_chat
         self.server.library.require_personal(mycelium_id)
+        if action is not None:
+            if preset_id is None:
+                raise KeyError(target.path)
+            if action == "memory-consent":
+                if self.command == "GET":
+                    self.json(200, service.memory_consent(mycelium_id, preset_id))
+                    return
+                if self.command == "POST":
+                    self.json(200, service.set_memory_consent(
+                        mycelium_id, preset_id, self.body(("decision",), ("remember",))))
+                    return
+            raise KeyError(target.path)
         if self.command == "GET" and preset_id is not None:
             self.json(200, service.conversation(mycelium_id, preset_id))
             return
@@ -437,7 +449,7 @@ class Handler(BaseHTTPRequestHandler):
             self.json(200, service.clear(mycelium_id, preset_id))
             return
         if self.command == "POST" and preset_id is None:
-            data = self.body(("presetId", "question"), ("conversationId", "files"))
+            data = self.body(("presetId", "question"), ("conversationId", "files", "remember"))
             self.json(201, service.turn(mycelium_id, data))
             return
         raise KeyError(target.path)
