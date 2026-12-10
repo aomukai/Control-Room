@@ -93,7 +93,6 @@
     background: var(--bg-medium);
     border-bottom: 1px solid var(--border-color);
 }
-#workbench-toolbar .workbench-agent-actions { display: flex; align-items: center; gap: .5rem; padding: 0; border: 0; background: transparent; }
 #workbench-toolbar #workbench-agent-footer { margin-left: auto; display: flex; align-items: center; gap: .5rem; }
 #agent-list.agent-list {
     position: absolute;

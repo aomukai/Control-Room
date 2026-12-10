@@ -22,8 +22,6 @@
     <script src="/workspace.js" defer></script>
     <script src="/native.js" defer></script>
     <script src="/conversations.js" defer></script>
-    <script src="/chatgpt-import.js" defer></script>
-    <script src="/chatgpt-auth.js" defer></script>
     <script src="/presets.js" defer></script>
     <script src="/memory-settings.js" defer></script>
     <script src="/openai-providers.js" defer></script>
@@ -167,10 +165,6 @@
               <div id="workbench-view" class="view-panel active">
                 <div id="workbench-layout">
                   <div id="workbench-toolbar" class="workbench-toolbar">
-                    <div class="workbench-agent-actions" role="group" aria-label="Workbench mode">
-                      <button class="panel-action-primary" aria-pressed="true" type="button" id="workbench-codex">Agent chat</button>
-                      <button class="panel-action-btn" aria-pressed="false" type="button" id="workbench-direct">ChatGPT &amp; history</button>
-                    </div>
                     <div id="workbench-agent-footer" class="workbench-agent-footer"></div>
                   </div>
                   <div id="workbench-canvas">
@@ -212,8 +206,7 @@
                               <button type="submit" class="primary" id="personal-chat-send">Send</button>
                             </div>
                           </form>
-                          <div id="chatgpt-import"></div>
-                        </section>
+                          </section>
                       </div>
                       <div id="workbench-native-slot"></div>
                       <div id="workbench-widgets" aria-label="Workbench widgets" role="region"></div>
@@ -446,23 +439,6 @@
                     <input id="appearance-font-scale" type="range" min="85" max="140" step="5" value="100">
                     <output id="appearance-font-scale-value" for="appearance-font-scale">100%</output>
                   </div>
-                </section>
-                <section class="account-panel" aria-labelledby="chatgpt-account-heading">
-                  <h2 id="chatgpt-account-heading">ChatGPT account</h2>
-                  <p class="status" id="chatgpt-account-status" role="status">Checking connection…</p>
-                  <div id="chatgpt-saved-accounts" hidden>
-                    <label for="chatgpt-account-select">Saved account</label>
-                    <select id="chatgpt-account-select"></select>
-                  </div>
-                  <div class="actions account-actions">
-                    <button type="button" id="chatgpt-sign-in" disabled>Sign in with ChatGPT</button>
-                    <button type="button" id="chatgpt-add-account" hidden>Add account</button>
-                    <button type="button" id="chatgpt-enable-plan" hidden>Enable ChatGPT plan usage</button>
-                    <button type="button" id="chatgpt-disconnect" hidden>Disconnect</button>
-                    <a id="chatgpt-authorize" target="_blank" rel="noopener noreferrer" hidden>Open ChatGPT sign-in</a>
-                    <a id="chatgpt-manage" target="_blank" rel="noopener noreferrer" hidden>Manage usage</a>
-                  </div>
-                  <p class="error" id="chatgpt-account-error" role="alert"></p>
                 </section>
                 <details id="runtime-settings">
                   <summary>CLI runtimes</summary>

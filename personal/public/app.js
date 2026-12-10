@@ -12,12 +12,11 @@ let activeView;
 let creating = false;
 let mode = "chat-workbench";
 let workbenchAgent = "codex";
-let workbenchPane = "widgets";
+let workbenchPane = "chat";
 try {
   if (sessionStorage.getItem("control-room.workbench-pane") === "chat") workbenchPane = "chat";
-  if (sessionStorage.getItem("control-room.workbench-chat") === "direct") workbenchAgent = "direct";
 } catch {
-  // Open the widget dashboard by default when session storage is unavailable.
+  // Default to the native agent chat when session storage is unavailable.
 }
 
 async function request(path, { body, signal, method = body ? "POST" : "GET" } = {}) {
@@ -502,10 +501,9 @@ function renderMode() {
   element("left-sidebar").hidden = !started;
   const showingChat = workbenchPane === "chat";
   element("workbench-empty").hidden = !showingChat || Boolean(activeView && !activeView.readOnly);
-  element("workbench-direct").setAttribute("aria-pressed", String(showingChat && workbenchAgent === "direct"));
-  element("workbench-codex").setAttribute("aria-pressed", String(showingChat && workbenchAgent === "codex"));
-  element("workbench-direct-slot").hidden = !showingChat || workbenchAgent !== "direct";
-  element("workbench-native-slot").hidden = !showingChat || workbenchAgent !== "codex";
+  // The ChatGPT & history surface is retired: the workbench always shows the native agent chat.
+  element("workbench-direct-slot").hidden = true;
+  element("workbench-native-slot").hidden = !showingChat;
   element("workbench-widgets").hidden = showingChat;
   if (ide || mode === "chat-workbench") {
     const chat = element("native-view");
@@ -653,14 +651,6 @@ function setWorkbenchPane(pane) {
 document.addEventListener("core-preset-change", ({ detail }) => {
   if (detail.preset && ["direct", "chat-workbench"].includes(detail.surface)) setWorkbenchPane("chat");
 });
-
-for (const name of ["direct", "codex"]) {
-  element(`workbench-${name}`).addEventListener("click", () => {
-    workbenchAgent = name;
-    setWorkbenchPane("chat");
-    document.dispatchEvent(new CustomEvent("workbench-agent-change"));
-  });
-}
 
 renderMode();
 
