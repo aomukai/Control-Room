@@ -213,6 +213,10 @@ class SimpleChatTest(unittest.TestCase):
         os.environ["CONTROL_ROOM_SEARXNG_URL"] = stub.base_url
         self.addCleanup(lambda: os.environ.__setitem__("CONTROL_ROOM_SEARXNG_URL", old)
                         if old is not None else os.environ.pop("CONTROL_ROOM_SEARXNG_URL", None))
+        import web_search
+        self._ddg = web_search._duckduckgo
+        web_search._duckduckgo = lambda *a, **k: []  # stay hermetic: use the SearXNG stub
+        self.addCleanup(lambda: setattr(web_search, "_duckduckgo", self._ddg))
         online = {**self.card, "internet": True}
         service = SimpleChat(self.root, FakeLibrary(self.root), FakePresets({CARD: online}), self.store)
         out = service._run_tool_call(SCOPE, "web_search", {"query": "quantum reactor"})

@@ -86,6 +86,10 @@ class WebSearchTest(unittest.TestCase):
         self._old = os.environ.get("CONTROL_ROOM_SEARXNG_URL")
         os.environ["CONTROL_ROOM_SEARXNG_URL"] = self.stub.url
         self.addCleanup(self._restore)
+        # force the SearXNG path (DDG is primary now) so these tests stay hermetic
+        self._ddg = web_search._duckduckgo
+        web_search._duckduckgo = lambda *a, **k: []
+        self.addCleanup(lambda: setattr(web_search, "_duckduckgo", self._ddg))
 
     def _restore(self):
         import os
@@ -121,6 +125,28 @@ class WebSearchTest(unittest.TestCase):
         for source in sources:
             self.assertIn(source["url"], block)
         self.assertIn("Readable body text", block)
+
+
+class DuckDuckGoFallbackTest(unittest.TestCase):
+    """The primary path: browser-impersonated DuckDuckGo HTML, parsed to results."""
+
+    def test_parses_and_unwraps_results(self):
+        html = (
+            '<div class="result">'
+            '<a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fen.wikipedia.org'
+            '%2Fwiki%2F2026_Chiba_flood&rut=abc">2026 Chiba flood - Wikipedia</a>'
+            '<a class="result__snippet" href="#">The August 2026 Chiba heavy rainfall.</a>'
+            '</div>'
+            '<a class="result__a" href="https://example.org/x">Second result</a>'
+        )
+        orig = web_search._http_get
+        web_search._http_get = lambda url, **k: (html, "text/html")
+        self.addCleanup(lambda: setattr(web_search, "_http_get", orig))
+        hits = web_search._duckduckgo("chiba flood 2026", 5)
+        self.assertEqual(hits[0]["url"], "https://en.wikipedia.org/wiki/2026_Chiba_flood")
+        self.assertIn("Chiba flood", hits[0]["title"])
+        self.assertIn("August 2026", hits[0]["snippet"])
+        self.assertEqual(hits[1]["url"], "https://example.org/x")
 
 
 if __name__ == "__main__":
