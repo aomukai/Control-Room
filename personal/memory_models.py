@@ -101,17 +101,10 @@ def _tunnel_identity(unit):
     return _digest([unit, sha256(stable).hexdigest()])
 
 
-def chat_completion(base_url, model, api_key, messages):
-    """POST one Chat Completions request and return the assistant text.
-
-    Shared by memory processing (a single system+user exchange) and the plain
-    card chat (a multi-turn message list, see ``simple_chat``) so there is one
-    implementation of how an OpenAI-compatible request is made and parsed. Raises
-    ``RuntimeError`` with a readable message on any transport or shape failure.
-    """
+def _chat_request(base_url, api_key, payload):
+    """POST one Chat Completions request and return the parsed response body."""
     from assistant_provider import _NoRedirect
 
-    payload = {"model": model, "stream": False, "messages": messages}
     headers = {"Content-Type": "application/json", "Accept": "application/json",
                "Authorization": f"Bearer {api_key}"}
     try:
@@ -131,13 +124,48 @@ def chat_completion(base_url, model, api_key, messages):
     if len(raw) > MAX_OUTPUT:
         raise RuntimeError("The completion answer exceeded its limit.")
     try:
-        body = json.loads(raw.decode("utf-8"))
+        return json.loads(raw.decode("utf-8"))
+    except (ValueError, TypeError, KeyError, AttributeError):
+        raise RuntimeError("The completion provider returned an unreadable response.") from None
+
+
+def chat_completion(base_url, model, api_key, messages):
+    """POST one Chat Completions request and return the assistant text.
+
+    Shared by memory processing (a single system+user exchange) and the plain
+    card chat (a multi-turn message list, see ``simple_chat``) so there is one
+    implementation of how an OpenAI-compatible request is made and parsed. Raises
+    ``RuntimeError`` with a readable message on any transport or shape failure.
+    """
+    body = _chat_request(base_url, api_key, {"model": model, "stream": False, "messages": messages})
+    try:
         answer = body["choices"][0]["message"]["content"]
     except (ValueError, TypeError, KeyError, IndexError, AttributeError):
         raise RuntimeError("The completion provider returned an unreadable response.") from None
     if not isinstance(answer, str):
         raise RuntimeError("The completion provider returned an unreadable response.")
     return answer
+
+
+def chat_completion_message(base_url, model, api_key, messages, tools=None):
+    """POST one request and return the raw assistant message dict.
+
+    Used by the plain card chat's tool-calling loop so it can see ``tool_calls``
+    (and feed results back), not just the text. Same transport/limits as
+    ``chat_completion``.
+    """
+    payload = {"model": model, "stream": False, "messages": messages}
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
+    body = _chat_request(base_url, api_key, payload)
+    try:
+        message = body["choices"][0]["message"]
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+        raise RuntimeError("The completion provider returned an unreadable response.") from None
+    if not isinstance(message, dict):
+        raise RuntimeError("The completion provider returned an unreadable response.")
+    return message
 
 
 class MemoryModels:

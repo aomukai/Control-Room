@@ -275,5 +275,90 @@ class SimpleChatTest(unittest.TestCase):
         self.assertEqual(role_contents[-1], "question three about gamma")
 
 
+
+class MemoryLibrary(FakeLibrary):
+    """A library that reports an identity and returns one recalled memory."""
+
+    def __init__(self, root):
+        super().__init__(root)
+        self.queried = []
+
+    def identity(self, scope):
+        return {"id": "a" * 32, "name": "Ninereeds"}
+
+    def memories(self, scope, query="", *, limit=4):
+        self.queried.append(query)
+        return [{"id": "m1", "text": "Andi lives in Noda, Japan."}]
+
+
+class ToolCallProvider:
+    """Serves a recall_memories tool_call first, then a final answer once a tool result arrives."""
+
+    def __init__(self):
+        outer = self
+        self.requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length))
+                outer.requests.append(body)
+                has_tool = any(m.get("role") == "tool" for m in body.get("messages", []))
+                if has_tool:
+                    message = {"role": "assistant", "content": "Andi lives in Noda, Japan."}
+                else:
+                    message = {"role": "assistant", "content": "", "tool_calls": [
+                        {"id": "call_1", "type": "function", "function": {
+                            "name": "recall_memories", "arguments": json.dumps({"query": "where does andi live"})}}]}
+                payload = json.dumps({"choices": [{"message": message}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def base_url(self):
+        return f"http://127.0.0.1:{self.server.server_port}/v1"
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=3)
+
+
+class MemoryToolTest(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def test_recall_tool_loop_feeds_results_back(self):
+        provider = ToolCallProvider()
+        self.addCleanup(provider.close)
+        store = OpenAICompatible(self.root)
+        pid = store.configure({"name": "Tool", "baseUrl": provider.base_url, "apiKey": "sk-t"})["id"]
+        card = {"id": CARD, "name": "Chatty", "endpoint": pid, "model": MODEL,
+                "cli": None, "internet": False}
+        library = MemoryLibrary(self.root)
+        service = SimpleChat(self.root, library, FakePresets({CARD: card}), store)
+        result = service.turn(SCOPE, {"presetId": CARD, "question": "where does Andi live?"})
+        self.assertEqual(result["reply"], "Andi lives in Noda, Japan.")
+        # the model called the tool, we ran it, and fed the result back
+        self.assertTrue(any(m.get("role") == "tool" for m in provider.requests[-1]["messages"]))
+        self.assertTrue(library.queried)
+        self.assertIn("Noda", provider.requests[-1]["messages"][-1]["content"])
+        # the model was offered the tool
+        self.assertTrue(any(t.get("function", {}).get("name") == "recall_memories"
+                            for t in provider.requests[0].get("tools", [])))
+
+
 if __name__ == "__main__":
     unittest.main()
