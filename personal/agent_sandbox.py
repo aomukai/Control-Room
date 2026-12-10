@@ -172,20 +172,38 @@ def resolve_mounts(workspace_id=None, *, data_root=None, path=None):
 
 
 def sandbox_command(profile, workspace, command, target, *, settings=(),
-                    workspace_id=None, data_root=None):
+                    workspace_id=None, data_root=None, confined=None):
     bwrap = shutil.which("bwrap")
     if sys.platform != "linux" or not bwrap:
         raise RuntimeError("Local agent runtimes require Linux Bubblewrap.")
     if workspace_id is None and workspace:
         workspace_id = workspace_id_for(workspace)
+    if confined is None:
+        from yolo import sandbox_enabled
+        confined = sandbox_enabled(data_root)
     mounts, environment = resolve_mounts(workspace_id, data_root=data_root)
-    args = [bwrap, "--unshare-all", "--share-net", "--die-with-parent",
-            "--new-session", "--cap-drop", "ALL", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
-    for directory in ("/usr/bin", "/usr/lib", "/usr/lib64", "/usr/share", "/etc/ssl",
-                      "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"):
-        args.extend(("--ro-bind-try", directory, directory))
-    for name in ("bin", "lib", "lib64"):
-        args.extend(("--symlink", f"usr/{name}", f"/{name}"))
+    if confined:
+        args = [bwrap, "--unshare-all", "--share-net", "--die-with-parent",
+                "--new-session", "--cap-drop", "ALL", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
+        for directory in ("/usr/bin", "/usr/lib", "/usr/lib64", "/usr/share", "/etc/ssl",
+                          "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"):
+            args.extend(("--ro-bind-try", directory, directory))
+        for name in ("bin", "lib", "lib64"):
+            args.extend(("--symlink", f"usr/{name}", f"/{name}"))
+    else:
+        # Unconfined (trusted) mode: the host's process/network namespaces are
+        # shared (so a server the agent starts is the *real* host server) and
+        # the operator's whole home is mounted read-write, so every repo, key
+        # and data file is reachable at its real path. The read-only system
+        # trees are the same set the confined profile binds.
+        args = [bwrap, "--unshare-user", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
+                "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
+        for directory in ("/usr/bin", "/usr/lib", "/usr/lib64", "/usr/share",
+                          "/etc/ssl", "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"):
+            args.extend(("--ro-bind-try", directory, directory))
+        for name in ("bin", "lib", "lib64"):
+            args.extend(("--symlink", f"usr/{name}", f"/{name}"))
+        args.extend(("--bind", "/home", "/home"))
     args.extend(("--bind", str(profile), "/profile"))
     if workspace:
         args.extend(("--bind", workspace, "/workspace"))

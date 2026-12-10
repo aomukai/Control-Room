@@ -2,21 +2,28 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from yolo import read_settings, write_settings, yolo_enabled
+from yolo import read_settings, write_settings, yolo_enabled, sandbox_enabled
 
 
 class YoloSettingsTest(unittest.TestCase):
     def test_defaults_off(self):
         with tempfile.TemporaryDirectory() as root:
-            self.assertEqual(read_settings(root), {"yolo": False})
+            self.assertEqual(read_settings(root), {"yolo": False, "sandbox": True})
             self.assertFalse(yolo_enabled(root))
 
     def test_round_trip(self):
         with tempfile.TemporaryDirectory() as root:
-            self.assertEqual(write_settings(root, yolo=True), {"yolo": True})
+            self.assertEqual(write_settings(root, yolo=True), {"yolo": True, "sandbox": True})
             self.assertTrue(yolo_enabled(root))
-            self.assertEqual(write_settings(root, yolo=False), {"yolo": False})
+            self.assertEqual(write_settings(root, yolo=False), {"yolo": False, "sandbox": True})
             self.assertFalse(yolo_enabled(root))
+
+    def test_sandbox_toggle(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.assertTrue(sandbox_enabled(root))
+            write_settings(root, yolo=False, sandbox=False)
+            self.assertFalse(sandbox_enabled(root))
+            self.assertEqual(read_settings(root), {"yolo": False, "sandbox": False})
 
     def test_file_is_0600(self):
         with tempfile.TemporaryDirectory() as root:

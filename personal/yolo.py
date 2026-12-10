@@ -12,7 +12,7 @@ from pathlib import Path
 import stat
 from tempfile import mkstemp
 
-DEFAULTS = {"yolo": False}
+DEFAULTS = {"yolo": False, "sandbox": True}
 _MAX_BYTES = 4096
 
 
@@ -33,20 +33,34 @@ def read_settings(data_root):
         return dict(DEFAULTS)
     if not isinstance(data, dict):
         return dict(DEFAULTS)
-    return {**DEFAULTS, "yolo": data.get("yolo") is True}
+    return {
+        "yolo": data.get("yolo") is True,
+        "sandbox": data.get("sandbox") is not False,
+    }
 
 
 def yolo_enabled(data_root):
     return read_settings(data_root)["yolo"] is True
 
 
-def write_settings(data_root, *, yolo):
+def sandbox_enabled(data_root):
+    """True unless the operator opted into running agents unconfined.
+
+    When False the agent runtimes run with no namespace isolation and the whole
+    host visible read-write (real files, real servers), instead of the default
+    confined-to-its-workspace sandbox."""
+    if data_root is None:
+        return True
+    return read_settings(data_root)["sandbox"] is True
+
+
+def write_settings(data_root, *, yolo, sandbox=True):
     path = _path(data_root)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = mkstemp(prefix=".agent-settings-", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as file:
-            json.dump({"version": 1, "yolo": bool(yolo)}, file, separators=(",", ":"))
+            json.dump({"version": 1, "yolo": bool(yolo), "sandbox": bool(sandbox)}, file, separators=(",", ":"))
             file.flush()
             os.fsync(file.fileno())
         os.chmod(tmp, 0o600)
