@@ -174,6 +174,7 @@
     const optimistic = { role: "user", text: question, created: new Date().toISOString() };
     active.turns.push(optimistic);
     renderTranscript();
+    element("simple-chat-question").value = "";
     // Reading an attached file counts as "thinking" too.
     if (attachmentsCtl().items.length) setStatus("Thinking...", "busy");
     const resolved = attachmentsCtl().items.length
@@ -182,6 +183,7 @@
     if (resolved.error) {
       active.turns = active.turns.filter((t) => t !== optimistic);
       renderTranscript();
+      element("simple-chat-question").value = question;
       show("simple-chat-error", resolved.error);
       if (active.cardId === card.id) setStatus("Ready", "ready");
       return;
@@ -208,6 +210,7 @@
       if (active.cardId === card.id) {
         active.turns = active.turns.filter((t) => t !== optimistic);
         renderTranscript();
+        element("simple-chat-question").value = question;
         show("simple-chat-error", err.message);
       }
     } finally {
