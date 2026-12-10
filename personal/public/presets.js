@@ -357,11 +357,18 @@
       : "");
   }
 
-  // ---- Free-canvas positioning -------------------------------------------------
+  // ---- Free-canvas positioning + docking ---------------------------------------
   // Cards float anywhere on the workbench canvas. Positions are kept in
   // localStorage (per browser), reusing the app's control-room.core.* convention.
+  // Cards whose edges are flush form a docked group; the group is derived from
+  // positions and mirrored into a companion key so it survives reloads.
   const CORE_POSITIONS_KEY = "control-room.core-positions";
-  const DRAG_THRESHOLD = 5;
+  const CORE_GROUPS_KEY = "control-room.core-groups";
+  const DRAG_THRESHOLD = 5;   // px before a press counts as a drag, not a click
+  const DOCK_THRESHOLD = 14;  // px gap at which two cards snap flush and dock
+  const GROUP_STRETCH = 72;   // px a docked member may be pulled before it tears off
+  const MIN_OVERLAP = 12;     // px the perpendicular projections must share to dock
+  const STACK_GAP = 20;       // px between freshly stacked cards (kept > DOCK_THRESHOLD)
 
   function readCorePositions() {
     try {
@@ -374,21 +381,98 @@
     try { localStorage.setItem(CORE_POSITIONS_KEY, JSON.stringify(map)); } catch { /* ignore */ }
   }
 
-  function defaultStackStart() {
-    const sidebar = element("workbench-agent-sidebar");
-    const actions = sidebar?.querySelector(".workbench-agent-actions");
-    if (sidebar && actions) {
-      const offset = actions.getBoundingClientRect().bottom - sidebar.getBoundingClientRect().top;
-      return Math.max(12, Math.round(offset + 10));
-    }
-    return 12;
+  function readCoreGroups() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(CORE_GROUPS_KEY) || "[]");
+      return Array.isArray(raw)
+        ? raw.filter((group) => Array.isArray(group) && group.length > 1)
+        : [];
+    } catch { return []; }
   }
 
-  // Place each card at its saved spot, or stack new cards in the left column.
+  function writeCoreGroups(groups) {
+    try { localStorage.setItem(CORE_GROUPS_KEY, JSON.stringify(groups)); } catch { /* ignore */ }
+  }
+
+  function cardBox(row) {
+    return {
+      id: row.dataset.agentId,
+      left: row.offsetLeft, top: row.offsetTop,
+      right: row.offsetLeft + row.offsetWidth,
+      bottom: row.offsetTop + row.offsetHeight,
+    };
+  }
+
+  // Two cards dock when one axis has a small edge gap and the other axis overlaps.
+  function docked(a, b) {
+    const gapX = Math.max(b.left - a.right, a.left - b.right);
+    const gapY = Math.max(b.top - a.bottom, a.top - b.bottom);
+    const overlapX = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+    const overlapY = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+    return (overlapY >= MIN_OVERLAP && Math.abs(gapX) <= DOCK_THRESHOLD)
+      || (overlapX >= MIN_OVERLAP && Math.abs(gapY) <= DOCK_THRESHOLD);
+  }
+
+  // Derive groups from the current positions (union of flush neighbours), persist
+  // them, and reflect the docked state on each card. Robust to deleted members.
+  function recomputeGroups() {
+    const boxes = Array.from(cardList.querySelectorAll(".agent-card"))
+      .filter((row) => row.dataset.agentId).map(cardBox);
+    const parent = {};
+    for (const box of boxes) parent[box.id] = box.id;
+    const find = (id) => { while (parent[id] !== id) { parent[id] = parent[parent[id]]; id = parent[id]; } return id; };
+    const union = (a, b) => { const ra = find(a); const rb = find(b); if (ra !== rb) parent[ra] = rb; };
+    for (let i = 0; i < boxes.length; i++) {
+      for (let j = i + 1; j < boxes.length; j++) {
+        if (docked(boxes[i], boxes[j])) union(boxes[i].id, boxes[j].id);
+      }
+    }
+    const byRoot = {};
+    for (const box of boxes) { const root = find(box.id); (byRoot[root] = byRoot[root] || []).push(box.id); }
+    const groups = Object.values(byRoot).filter((group) => group.length > 1);
+    writeCoreGroups(groups);
+    const inGroup = new Set(groups.flat());
+    for (const row of cardList.querySelectorAll(".agent-card")) {
+      row.classList.toggle("is-docked", inGroup.has(row.dataset.agentId));
+    }
+    return groups;
+  }
+
+  // Find the nearest card the leader can snap flush against, and the offset to do it.
+  function snapOffset(leader, ignore) {
+    const lb = cardBox(leader);
+    let best = null;
+    for (const row of cardList.querySelectorAll(".agent-card")) {
+      if (ignore.has(row.dataset.agentId)) continue;
+      const b = cardBox(row);
+      const overlapX = Math.min(lb.right, b.right) - Math.max(lb.left, b.left);
+      const overlapY = Math.min(lb.bottom, b.bottom) - Math.max(lb.top, b.top);
+      const gapX = Math.max(b.left - lb.right, lb.left - b.right);
+      const gapY = Math.max(b.top - lb.bottom, lb.top - b.bottom);
+      if (overlapY >= MIN_OVERLAP && Math.abs(gapX) <= DOCK_THRESHOLD) {
+        const dx = lb.left >= b.left ? b.right - lb.left : b.left - lb.right;
+        if (!best || Math.abs(dx) < best.d) best = { dx, dy: 0, d: Math.abs(dx) };
+      }
+      if (overlapX >= MIN_OVERLAP && Math.abs(gapY) <= DOCK_THRESHOLD) {
+        const dy = lb.top >= b.top ? b.bottom - lb.top : b.top - lb.bottom;
+        if (!best || Math.abs(dy) < best.d) best = { dx: 0, dy, d: Math.abs(dy) };
+      }
+    }
+    return best;
+  }
+
+  function moveTo(row, dx, dy) {
+    const canvas = cardList.getBoundingClientRect();
+    const maxLeft = Math.max(0, canvas.width - row.offsetWidth);
+    const maxTop = Math.max(0, canvas.height - row.offsetHeight);
+    row.style.left = `${Math.min(Math.max(0, row.offsetLeft + dx), maxLeft)}px`;
+    row.style.top = `${Math.min(Math.max(0, row.offsetTop + dy), maxTop)}px`;
+  }
+
+  // Place each card at its saved spot, or stack new cards down the left edge.
   function layoutCards(rows) {
     const positions = readCorePositions();
-    const startX = 12;
-    let cursorY = defaultStackStart();
+    let cursorY = 12;
     for (const row of rows) {
       if (!(row instanceof HTMLElement) || !row.dataset.agentId) continue;
       const saved = positions[row.dataset.agentId];
@@ -396,30 +480,38 @@
         row.style.left = `${saved.x}px`;
         row.style.top = `${saved.y}px`;
       } else {
-        row.style.left = `${startX}px`;
+        row.style.left = "12px";
         row.style.top = `${cursorY}px`;
-        cursorY += (row.offsetHeight || 90) + 10;
+        cursorY += (row.offsetHeight || 90) + STACK_GAP;
       }
       attachCardDrag(row);
     }
+    recomputeGroups();
   }
 
-  // Pointer drag with a click threshold: a plain click still opens the chat,
-  // a move past DRAG_THRESHOLD drags the card and suppresses the click.
+  // Pointer drag with a click threshold: a plain click still opens the chat, a
+  // move past DRAG_THRESHOLD drags the card and suppresses the click. Dragging a
+  // docked card carries its whole group; pulling one member past GROUP_STRETCH
+  // tears it out (undocks). Drops snap flush to a nearby card.
   let suppressCardClick = false;
 
   function attachCardDrag(row) {
     let state = null;
     row.addEventListener("pointerdown", (event) => {
       if (event.button !== 0) return;
+      const group = readCoreGroups().find((ids) => ids.includes(row.dataset.agentId));
+      const rows = (group || [row.dataset.agentId])
+        .map((id) => cardList.querySelector(`.agent-card[data-agent-id="${CSS.escape(id)}"]`))
+        .filter(Boolean);
       state = {
         pointerId: event.pointerId,
         startX: event.clientX,
         startY: event.clientY,
-        originLeft: row.offsetLeft,
-        originTop: row.offsetTop,
+        leader: row,
+        origins: rows.map((member) => ({ row: member, left: member.offsetLeft, top: member.offsetTop })),
         moved: false,
         captured: false,
+        torn: false,
       };
     });
     row.addEventListener("pointermove", (event) => {
@@ -433,13 +525,20 @@
         try { row.setPointerCapture(event.pointerId); state.captured = true; } catch { /* ignore */ }
       }
       event.preventDefault();
+      const distance = Math.hypot(dx, dy);
+      const grouped = state.origins.length > 1;
+      state.torn = grouped && distance > GROUP_STRETCH;
+      const scale = state.torn ? GROUP_STRETCH / distance : 1;
       const canvas = cardList.getBoundingClientRect();
-      const maxLeft = Math.max(0, canvas.width - row.offsetWidth);
-      const maxTop = Math.max(0, canvas.height - row.offsetHeight);
-      const left = Math.min(Math.max(0, state.originLeft + dx), maxLeft);
-      const top = Math.min(Math.max(0, state.originTop + dy), maxTop);
-      row.style.left = `${left}px`;
-      row.style.top = `${top}px`;
+      for (const origin of state.origins) {
+        const isLeader = origin.row === state.leader;
+        const ox = isLeader ? dx : dx * scale;
+        const oy = isLeader ? dy : dy * scale;
+        const maxLeft = Math.max(0, canvas.width - origin.row.offsetWidth);
+        const maxTop = Math.max(0, canvas.height - origin.row.offsetHeight);
+        origin.row.style.left = `${Math.min(Math.max(0, origin.left + ox), maxLeft)}px`;
+        origin.row.style.top = `${Math.min(Math.max(0, origin.top + oy), maxTop)}px`;
+      }
     });
     const finish = (event) => {
       if (!state || (event && event.pointerId !== state.pointerId)) return;
@@ -448,9 +547,22 @@
         row.classList.remove("dragging");
         suppressCardClick = true;
         setTimeout(() => { suppressCardClick = false; }, 0);
+        if (state.torn) {
+          // The leader left the group: snap only it to whatever it now touches.
+          const snap = snapOffset(state.leader, new Set([state.leader.dataset.agentId]));
+          if (snap) moveTo(state.leader, snap.dx, snap.dy);
+        } else {
+          // The group stays rigid: snap the leader and carry every member with it.
+          const moved = new Set(state.origins.map((origin) => origin.row.dataset.agentId));
+          const snap = snapOffset(state.leader, moved);
+          if (snap) for (const origin of state.origins) moveTo(origin.row, snap.dx, snap.dy);
+        }
         const positions = readCorePositions();
-        positions[row.dataset.agentId] = { x: row.offsetLeft, y: row.offsetTop };
+        for (const origin of state.origins) {
+          positions[origin.row.dataset.agentId] = { x: origin.row.offsetLeft, y: origin.row.offsetTop };
+        }
         writeCorePositions(positions);
+        recomputeGroups();
       }
       state = null;
     };
@@ -503,16 +615,6 @@
       led.title = ready ? "Available" : "Unavailable";
       main.append(avatar, info, led);
       const bar = node("div", "agent-card-status-bar");
-      const grip = node("button", "core-card-grip");
-      grip.type = "button";
-      grip.tabIndex = 0;
-      grip.setAttribute("aria-label", `Move ${preset.name}`);
-      grip.setAttribute("title", "Drag to move");
-      grip.innerHTML = "<svg viewBox='0 0 16 16' aria-hidden='true'>" +
-        "<circle cx='5' cy='4' r='1.3'/><circle cx='11' cy='4' r='1.3'/>" +
-        "<circle cx='5' cy='8' r='1.3'/><circle cx='11' cy='8' r='1.3'/>" +
-        "<circle cx='5' cy='12' r='1.3'/><circle cx='11' cy='12' r='1.3'/></svg>";
-      bar.append(grip);
       const cli = runtimeOptions.find(({ id }) => id === preset.cli);
       const status = preset.model || cli?.model || (preset.endpoint ? "" : preset.cli ? "CLI default" : "");
       if (status) bar.append(node("span", "agent-status-pill", status));

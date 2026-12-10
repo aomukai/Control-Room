@@ -166,17 +166,15 @@
               <h2 id="chat-workbench-heading" class="sr-only">Workbench</h2>
               <div id="workbench-view" class="view-panel active">
                 <div id="workbench-layout">
-                  <nav id="workbench-agent-sidebar" aria-label="Cores">
-                    <div class="workbench-panel-header">
-                      <span class="panel-title">Cores</span>
-                    </div>
-                    <div class="workbench-agent-actions">
+                  <div id="workbench-toolbar" class="workbench-toolbar">
+                    <div class="workbench-agent-actions" role="group" aria-label="Workbench mode">
                       <button class="panel-action-primary" aria-pressed="true" type="button" id="workbench-codex">Agent chat</button>
                       <button class="panel-action-btn" aria-pressed="false" type="button" id="workbench-direct">ChatGPT &amp; history</button>
                     </div>
                     <div id="workbench-agent-footer" class="workbench-agent-footer"></div>
-                  </nav>
-                  <div id="workbench-chat-pane">
+                  </div>
+                  <div id="workbench-canvas">
+                    <div id="workbench-chat-pane">
                     <div id="workbench-chat-content">
                       <p id="workbench-empty" class="status">Start a mind to chat.</p>
                       <div id="workbench-direct-slot" hidden>
@@ -222,6 +220,7 @@
                     </div>
                   </div>
                   <div id="agent-list" class="agent-list" role="group" aria-label="Core cards"></div>
+                  </div>
                 </div>
               </div>
             </section>

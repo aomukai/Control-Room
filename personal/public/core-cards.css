@@ -19,26 +19,6 @@
     transform: scale(1.02);
     z-index: 5;
 }
-#agent-list .core-card-grip {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex: none;
-    width: 18px;
-    height: 18px;
-    margin-right: 4px;
-    padding: 0;
-    background: transparent;
-    border: 0;
-    border-radius: 4px;
-    color: var(--muted);
-    cursor: grab;
-    touch-action: none;
-}
-#agent-list .core-card-grip:hover { color: var(--text-bright); background: var(--bg-medium); }
-#agent-list .core-card-grip:focus-visible { outline: 2px solid var(--accent-color); outline-offset: 1px; }
-#agent-list .core-card-grip svg { width: 12px; height: 12px; fill: currentColor; }
-#agent-list .agent-card.dragging .core-card-grip { cursor: grabbing; }
 @media (prefers-reduced-motion: reduce) {
     #agent-list .agent-card.dragging { transform: none; }
 }
@@ -101,10 +81,21 @@
 .ide-core-options .ide-core-option[aria-selected="true"] { border-color: var(--accent-color); }
 
 /* ---- Free-canvas core cards (drag anywhere on the workbench) ----
-   #agent-list becomes a transparent overlay over the whole workbench layout;
-   cards inside are absolutely positioned and pointer-draggable. */
-#workbench-layout { position: relative; }
-#workbench-agent-sidebar .workbench-agent-footer { margin-top: auto; }
+   #agent-list is a transparent overlay over the workbench canvas; cards inside
+   are absolutely positioned and pointer-draggable by their body. */
+#workbench-layout { position: relative; display: flex; flex-direction: column; }
+#workbench-canvas { position: relative; flex: 1 1 auto; min-height: 0; display: flex; }
+#workbench-toolbar {
+    display: flex;
+    align-items: center;
+    gap: .6rem;
+    flex: 0 0 auto;
+    padding: 6px 10px;
+    background: var(--bg-medium);
+    border-bottom: 1px solid var(--border-color);
+}
+#workbench-toolbar .workbench-agent-actions { display: flex; align-items: center; gap: .5rem; padding: 0; border: 0; background: transparent; }
+#workbench-toolbar #workbench-agent-footer { margin-left: auto; display: flex; align-items: center; gap: .5rem; }
 #agent-list.agent-list {
     position: absolute;
     inset: 0;
@@ -127,5 +118,11 @@
     cursor: grabbing;
     z-index: 6;
 }
+/* Docked cards sit flush and read as one connected unit. */
+#agent-list .agent-card.is-docked {
+    border-color: var(--accent-color);
+    box-shadow: 0 0 0 1px var(--accent-color);
+}
+#agent-list .agent-card.dragging.is-docked { box-shadow: 0 12px 28px rgba(0, 0, 0, .45); }
 /* A card dropped over the chat pane should still be clickable, not swallowed. */
 #agent-list .agent-card .agent-card-main { pointer-events: auto; }

@@ -87,7 +87,6 @@ function showMindName(view) {
   element("mind-setup-heading").hidden = true;
   element("mind-settings").setAttribute("aria-label", `${name} settings`);
   element("mind-views").setAttribute("aria-label", `${name} views`);
-  element("workbench-agent-sidebar").setAttribute("aria-label", `${name} cores`);
 }
 
 function recordedSpeaker(provenance) {
