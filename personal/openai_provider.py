@@ -191,6 +191,52 @@ class OpenAICompatible:
         entry = self._entry(provider_id)
         return self._public(provider_id, entry)
 
+    def discover_models(self, provider_id):
+        """Read a saved endpoint's catalog without saving models or exposing its key."""
+        entry = self._entry(self._key(provider_id))
+        return self._discover_catalog(entry["base_url"], entry["api_key"], saved=True)
+
+    def preview_models(self, base_url, api_key=None):
+        """Discover a draft URL using only the explicitly supplied credential."""
+        return self._discover_catalog(base_url, self.check_key(api_key) if api_key is not None else "")
+
+    def _discover_catalog(self, base_url, key, *, saved=False):
+        from urllib.error import HTTPError
+        from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+        class NoRedirect(HTTPRedirectHandler):
+            def redirect_request(self, *args, **kwargs):
+                return None
+
+        base = self.check_url(base_url)
+        headers = {"Accept": "application/json"}
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        try:
+            with build_opener(ProxyHandler({}), NoRedirect()).open(
+                Request(base + "/models", headers=headers), timeout=10
+            ) as response:
+                raw = response.read(2_000_001)
+            if len(raw) > 2_000_000:
+                raise InputError("The endpoint's model catalog exceeds the response limit.")
+            payload = json.loads(raw)
+        except HTTPError as error:
+            status = error.code
+            error.close()
+            if status in (401, 403):
+                if not key:
+                    raise InputError("The endpoint requires an API key. Enter one and retry.") from None
+                raise InputError("The endpoint rejected the saved API key." if saved else
+                                 "The endpoint rejected this API key.") from None
+            raise InputError(f"The endpoint returned HTTP {status} while listing models.") from None
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            raise InputError("Could not read a JSON model catalog from the saved endpoint.") from None
+        rows = payload.get("data", payload.get("models")) if isinstance(payload, dict) else None
+        if not isinstance(rows, list):
+            raise InputError("The endpoint did not return a model list.")
+        models = (row.get("id") if isinstance(row, dict) else row for row in rows)
+        return list(dict.fromkeys(model for model in models if isinstance(model, str) and MODEL.fullmatch(model)))
+
     def label(self, provider_id):
         return self._entry(self._key(provider_id))["name"]
 

@@ -284,6 +284,15 @@ class Handler(BaseHTTPRequestHandler):
                 raise KeyError(path)
             self.json(200, {"assignments": choices})
             return True
+        if path == "/api/openai-providers/discover" and self.command == "POST":
+            data = self.body(("baseUrl",), ("apiKey",))
+            models = self.server.openai_providers.preview_models(data["baseUrl"], data.get("apiKey"))
+            self.json(200, {"models": models})
+            return True
+        catalog = re.fullmatch(r"/api/openai-providers/([a-f0-9]{32})/models", path)
+        if catalog and self.command == "GET":
+            self.json(200, {"models": self.server.openai_providers.discover_models(catalog[1])})
+            return True
         providers = OPENAI_ROUTE.fullmatch(path)
         if providers:
             store = self.server.openai_providers
@@ -291,9 +300,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "GET" and key is None:
                 self.json(200, store.status())
             elif self.command == "POST" and key is None:
-                self.json(201, store.configure(self.body(("name", "baseUrl"), ("apiKey",))))
+                self.json(201, store.configure(self.body(("name", "baseUrl"), ("apiKey", "models"))))
             elif self.command == "PUT" and key is not None:
-                self.json(200, store.configure({**self.body(("name", "baseUrl"), ("apiKey",)), "id": key}))
+                self.json(200, store.configure({**self.body(("name", "baseUrl"), ("apiKey", "models")), "id": key}))
             elif self.command == "DELETE" and key is not None:
                 self.json(200, store.remove(key))
             else:

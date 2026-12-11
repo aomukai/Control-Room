@@ -98,9 +98,16 @@
   modelField.id = "core-wizard-model";
   modelField.autocomplete = "off";
   modelField.spellcheck = false;
-  modelField.setAttribute("list", "core-wizard-model-list");
-  modelField.placeholder = "deepseek/deepseek-v4.1-flash";
-  const modelList = node("datalist", "");
+  modelField.placeholder = "Enter a model ID or fetch the catalog";
+  const modelList = node("select", "modal-select");
+  modelList.hidden = true;
+  modelList.setAttribute("aria-label", "Fetched models");
+  const modelStatus = node("p", "modal-hint");
+  modelStatus.setAttribute("role", "status");
+  let catalogRequest = 0;
+  modelList.addEventListener("change", () => {
+    if (modelList.value) modelField.value = modelList.value;
+  });
   modelList.id = "core-wizard-model-list";
   const fetchModels = button("Fetch models", "modal-btn modal-btn-secondary", doFetchModels);
 
@@ -163,7 +170,7 @@
   const modelLabel = node("label", "modal-label", "Model");
   modelLabel.htmlFor = modelField.id;
   const modelRowEl = node("div", "modal-row");
-  modelRowEl.append(modelLabel, modelInline, modelList);
+  modelRowEl.append(modelLabel, modelInline, modelStatus, modelList);
   const keyRow = node("div", "modal-row");
   const keyLabel = node("label", "modal-label", "API key");
   keyLabel.htmlFor = apiKeyField.id;
@@ -754,13 +761,14 @@
     endpointSelect.value = endpoint.id;
     baseUrlField.value = endpoint.baseUrl;
     presetSelect.value = matchPresetByUrl(endpoint.baseUrl);
-    if (!modelField.value.trim() && endpoint.models?.length) modelField.value = endpoint.models[0];
+    resetCatalog();
     apiKeyField.value = "";
     updatePresetNote();
     updateKeyHint();
   }
 
   function beginNewEndpoint() {
+    resetCatalog();
     endpointEditId = null;
     endpointSelect.value = "";
     baseUrlField.value = "";
@@ -793,30 +801,44 @@
     }
   }
 
+  function resetCatalog() {
+    ++catalogRequest;
+    modelList.hidden = true;
+    modelList.replaceChildren();
+    modelStatus.textContent = "";
+    fetchModels.disabled = false;
+  }
+
   async function doFetchModels() {
     const baseUrl = baseUrlField.value.trim().replace(/\/+$/, "");
-    if (!baseUrl) {
-      errorNote.textContent = "Enter a base URL first, then fetch its models.";
-      return;
-    }
+    const saved = providerList().find(({ id }) => id === endpointEditId);
+    resetCatalog();
+    const serial = catalogRequest;
+    if (!baseUrl) { modelStatus.textContent = "Enter a base URL first."; return; }
     fetchModels.disabled = true;
-    errorNote.textContent = "";
+    modelStatus.textContent = "Fetching models…";
     try {
-      const headers = {};
-      if (apiKeyField.value.trim()) headers.Authorization = `Bearer ${apiKeyField.value.trim()}`;
-      const response = await fetch(`${baseUrl}/models`, { headers });
-      if (!response.ok) throw new Error(`the endpoint answered ${response.status}`);
-      const data = await response.json();
-      const ids = (Array.isArray(data?.data) ? data.data : Array.isArray(data?.models) ? data.models : [])
-        .map((item) => (typeof item === "string" ? item : item?.id)).filter(Boolean);
-      if (!ids.length) throw new Error("no model list was returned");
-      modelList.replaceChildren(...ids.map((id) => option(id, id)));
-      if (!modelField.value.trim()) modelField.value = ids[0];
-      show("core-preset-status", `Found ${ids.length} model(s). Pick one or type an ID.`);
+      let rows;
+      if (saved?.baseUrl === baseUrl && !apiKeyField.value.trim()) {
+        rows = (await request(`/api/openai-providers/${encodeURIComponent(saved.id)}/models`)).models;
+      } else {
+        const key = apiKeyField.value.trim();
+        const body = { baseUrl };
+        if (key) body.apiKey = key;
+        rows = (await request("/api/openai-providers/discover", { body })).models;
+      }
+      if (serial !== catalogRequest || !dialog.open) return;
+      const ids = [...new Set((Array.isArray(rows) ? rows : []).map((row) => typeof row === "string" ? row : row?.id)
+        .filter((id) => typeof id === "string" && /^[A-Za-z0-9._:/-]{1,128}$/.test(id)))].sort();
+      if (!ids.length) throw new Error("The endpoint returned no selectable models.");
+      modelList.replaceChildren(option("", "Choose a fetched model…"), ...ids.map((id) => option(id, id)));
+      modelList.value = ids.includes(modelField.value.trim()) ? modelField.value.trim() : "";
+      modelList.hidden = false;
+      modelStatus.textContent = `Found ${ids.length} models. Choose below or enter an ID.`;
     } catch (error) {
-      errorNote.textContent = `Couldn't fetch models from this endpoint (${error.message}). Type the model ID manually.`;
+      if (serial === catalogRequest) modelStatus.textContent = `Could not fetch models: ${error.message}`;
     } finally {
-      fetchModels.disabled = false;
+      if (serial === catalogRequest) fetchModels.disabled = false;
     }
   }
 
@@ -944,6 +966,8 @@
       choiceButton.disabled = planCard || !preset || !consentUrl(preset?.id);
     }
     if (preset) loadCardMemory(preset.id); else paintMemory("ask");
+    resetCatalog();
+    fetchModels.disabled = planCard;
     if (planCard) {
       errorNote.textContent = "This card uses the ChatGPT plan. Manage it under the ChatGPT connection, not here.";
       baseUrlField.value = "";
@@ -1073,12 +1097,17 @@
   selector.addEventListener("change", () => choosePreset(selector.value));
   edit.addEventListener("change", () => editFields(edit.value));
 
+  baseUrlField.addEventListener("input", resetCatalog);
+  apiKeyField.addEventListener("input", resetCatalog);
+  dialog.addEventListener("close", resetCatalog);
   presetSelect.addEventListener("change", () => {
+    resetCatalog();
     const preset = PROVIDER_PRESETS.find(({ key }) => key === presetSelect.value);
     if (preset) {
       endpointEditId = null;
       endpointSelect.value = "";
       baseUrlField.value = preset.baseUrl;
+      apiKeyField.value = "";
     }
     updatePresetNote();
     updateKeyHint();
@@ -1159,7 +1188,12 @@
       if (baseUrl) {
         const existing = endpointEditId ? providerList().find((item) => item.id === endpointEditId) : null;
         const body = { name: existing?.name || name, baseUrl };
-        if (modelId) body.models = [modelId];
+        if (existing && existing.baseUrl !== baseUrl.replace(/\/+$/, "")) {
+          throw new Error("Choose New endpoint to change the base URL; its saved key will not be reused.");
+        }
+        if (modelId && !existing?.models?.includes(modelId)) {
+          body.models = [...(existing?.models || []), modelId];
+        }
         if (apiKeyField.value.trim()) body.apiKey = apiKeyField.value.trim();
         const endpoint = endpointEditId
           ? await request(`/api/openai-providers/${encodeURIComponent(endpointEditId)}`, { method: "PUT", body })
