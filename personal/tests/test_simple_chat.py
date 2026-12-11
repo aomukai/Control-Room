@@ -208,6 +208,30 @@ class SimpleChatTest(unittest.TestCase):
         self.assertNotEqual(fresh["conversationId"], "recovered")
         self.assertEqual(svc.history(SCOPE, CARD, "recovered")["turns"], recovered["turns"])
 
+    def test_chatgpt_subscription_uses_plan_and_pins_thread(self):
+        class Plan:
+            account = "account-one"
+            def credentials_for_model(self, model):
+                return "fake-plan-token", self.account
+            def ask(self, model, question, memories, **options):
+                self.call = model, question, options
+                return "plan reply", [], None
+
+        self.card.update(endpoint=None, cli="codex", provider="chatgpt-plan", internet=False)
+        self.service.plan = plan = Plan()
+        self.service.library.identity = lambda scope: None
+        result = self.service.turn(SCOPE, {"presetId": CARD, "conversationId": None, "question": "hello plan"})
+        self.assertEqual(result["reply"], "plan reply")
+        self.assertEqual(plan.call[:2], (MODEL, "hello plan"))
+        self.assertNotIn("recall", plan.call[2])
+        self.assertEqual(self.provider.requests, [])
+        thread = result["conversationId"]
+        self.service.turn(SCOPE, {"presetId": CARD, "conversationId": thread, "question": "follow-up"})
+        self.assertEqual([t["text"] for t in plan.call[2]["history"]], ["hello plan", "plan reply"])
+        plan.account = "different-account"
+        with self.assertRaises(InputError):
+            self.service.turn(SCOPE, {"presetId": CARD, "conversationId": thread, "question": "blocked"})
+
     def test_image_attachment_is_sent_as_a_vision_part(self):
         import base64
         png = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 48).decode()

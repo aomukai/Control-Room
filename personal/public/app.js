@@ -709,9 +709,8 @@ function restoreFloatingCardChat(cardId) {
 }
 
 function cardIsSimpleChat(preset) {
-  // A card with an OpenAI-compatible endpoint chats over the plain simple-chat
-  // route; a card without one is a CLI card and keeps the native/agent path.
-  return Boolean(preset && preset.endpoint);
+  // Provider cards chat without running a CLI; harness-only cards use native chat.
+  return Boolean(preset && (preset.endpoint || preset.provider === "chatgpt-plan"));
 }
 
 function openCardChat(preset) {

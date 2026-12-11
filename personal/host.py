@@ -462,7 +462,7 @@ class Handler(BaseHTTPRequestHandler):
             # Old cached tabs used DELETE for New conversation. Do not erase their history.
             raise InputError("Refresh Control Room to start a new conversation without erasing this one.")
         if self.command == "POST" and preset_id is None:
-            data = self.body(("presetId", "question"), ("conversationId", "files", "remember"))
+            data = self.body(("presetId", "question"), ("conversationId", "files", "remember", "memoryGrant"))
             self.json(201, service.turn(mycelium_id, data))
             return
         raise KeyError(target.path)
@@ -736,7 +736,7 @@ def main():
             server.conversations.presets = server.presets
             from simple_chat import SimpleChat
             server.simple_chat = SimpleChat(library.root, library, server.presets,
-                                            server.openai_providers, conversations=server.conversations)
+                                            server.openai_providers, conversations=server.conversations, plan=server.plan)
             server.conversations.memory_processing = MemoryProcessing(
                 server.conversations, server.presets,
                 MemoryModels(server.agents, server.plan, providers=server.openai_providers)

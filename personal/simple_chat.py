@@ -150,6 +150,13 @@ CREATE TABLE IF NOT EXISTS simple_chat_threads(
     updated TEXT NOT NULL,
     PRIMARY KEY (scope, preset, id)
 );
+CREATE TABLE IF NOT EXISTS simple_chat_plan_bindings(
+    scope TEXT NOT NULL,
+    storage TEXT NOT NULL,
+    account TEXT NOT NULL,
+    model TEXT NOT NULL,
+    PRIMARY KEY (scope, storage)
+);
 CREATE TABLE IF NOT EXISTS simple_chat_turns(
     scope TEXT NOT NULL,
     preset TEXT NOT NULL,
@@ -259,11 +266,12 @@ def _extract_file(file):
 class SimpleChat:
     """Per-(mycelium, card) plain Chat Completions conversation."""
 
-    def __init__(self, data_root, library, presets, providers, conversations=None):
+    def __init__(self, data_root, library, presets, providers, conversations=None, plan=None):
         self._path = Path(data_root) / "simple-chat.sqlite3"
         self.library = library
         self.presets = presets
         self.providers = providers
+        self.plan = plan
         # The shared Conversations store the IDE uses. When wired, a completed
         # card exchange is recorded there and enqueued to memory processing.
         self.conversations = conversations
@@ -670,11 +678,20 @@ class SimpleChat:
         if type(remember) is not bool:
             raise InputError("Choose whether to remember this conversation.")
         question = clean_text(data.get("question"), label="Question", max_bytes=MAX_MESSAGE_BYTES, strip=False)
-        base_url, model, api_key = self._card_endpoint(preset)
+        plan_card = preset.get("provider") == "chatgpt-plan"
+        account = None
+        if plan_card:
+            if self.plan is None:
+                raise RuntimeError("The ChatGPT connection is unavailable.")
+            model = preset["model"]
+            api_key, account = self.plan.credentials_for_model(model)
+            base_url = None
+        else:
+            base_url, model, api_key = self._card_endpoint(preset)
         if api_key and api_key in question:
             raise InputError("The message contains credential material.")
 
-        web_search = preset.get("internet", True)
+        web_search = not plan_card and preset.get("internet", True)
         files = data.get("files")
         text_files, images = self._split_attachments(files)
 
@@ -703,6 +720,11 @@ class SimpleChat:
         with self._db() as db:
             storage = "thread:" + thread if new_thread else self._thread_key(db, scope, preset_id, thread)
             all_turns = self._turns(db, scope, storage)
+            binding = db.execute("SELECT account,model FROM simple_chat_plan_bindings WHERE scope=? AND storage=?",
+                                 (scope, storage)).fetchone()
+            if (binding is not None and (not plan_card or tuple(binding) != (account, model))
+                    or plan_card and binding is None and all_turns):
+                raise InputError("This conversation used a different connection, account or model. Start a new conversation.")
             stored = db.execute(
                 "SELECT summary, upto_seq FROM simple_chat_summaries WHERE scope=? AND preset=?",
                 (scope, storage),
@@ -718,7 +740,7 @@ class SimpleChat:
             preview += [{"role": t["role"], "content": t["text"]} for t in recent]
             preview.append({"role": "user", "content": user_content})
             folded_to = None
-            if self._estimate_tokens(preview) > self.compact_tokens and len(recent) > self.keep_recent:
+            if not plan_card and self._estimate_tokens(preview) > self.compact_tokens and len(recent) > self.keep_recent:
                 summary, folded_to = self._compact(base_url, model, api_key, summary, recent)
                 if folded_to is not None:
                     recent = [t for t in recent if t["seq"] > folded_to]
@@ -731,33 +753,49 @@ class SimpleChat:
             messages.append({"role": "user", "content": user_content})
             messages = self._merge_system(messages)
 
-            tools = []
-            if self.library is not None:
-                tools.append(RECALL_TOOL)
-            if web_search:
-                tools.append(WEB_SEARCH_TOOL)
-                tools.append(WEB_FETCH_TOOL)
-                tools.append(CHECK_SEARCH_TOOL)
-            tools = tools or None
-            work = [dict(m) for m in messages]
-            answer = ""
-            for _ in range(5):
-                message = chat_completion_message(base_url, model, api_key, work, tools=tools)
-                calls = message.get("tool_calls") or []
-                if not calls:
-                    answer = message.get("content") or ""
-                    break
-                work.append({"role": "assistant", "content": message.get("content") or "", "tool_calls": calls})
-                for call in calls:
-                    function = call.get("function") or {}
-                    try:
-                        arguments = json.loads(function.get("arguments") or "{}")
-                    except (ValueError, TypeError):
-                        arguments = {}
-                    work.append({"role": "tool", "tool_call_id": call.get("id"),
-                                 "content": self._run_tool_call(scope, function.get("name"), arguments)})
+            if plan_card:
+                identity = self.library.identity(scope)
+                from recall_tools import RecallTools
+
+                def permitted():
+                    return self.library.memory_access.allowed("openai", data.get("memoryGrant"), card_id=preset_id)
+
+                options = {"recall": RecallTools(self.library, scope, on_recall=lambda _ids: None,
+                                                  permitted=permitted)} if identity and permitted() else {}
+                if file_block or images:
+                    options["content"] = [{"type": "input_text", "text": question + ("\n\n" + file_block if file_block else "")}]
+                    options["content"].extend({"type": "input_image", "image_url": f"data:{mime};base64,{encoded}",
+                                               "detail": "auto"} for mime, encoded in images)
+                answer, _, _ = self.plan.ask(model, question, [], history=recent, token=api_key,
+                                             account=account, identity=identity, **options)
             else:
-                answer = chat_completion(base_url, model, api_key, work)
+                tools = []
+                if self.library is not None:
+                    tools.append(RECALL_TOOL)
+                if web_search:
+                    tools.append(WEB_SEARCH_TOOL)
+                    tools.append(WEB_FETCH_TOOL)
+                    tools.append(CHECK_SEARCH_TOOL)
+                tools = tools or None
+                work = [dict(m) for m in messages]
+                answer = ""
+                for _ in range(5):
+                    message = chat_completion_message(base_url, model, api_key, work, tools=tools)
+                    calls = message.get("tool_calls") or []
+                    if not calls:
+                        answer = message.get("content") or ""
+                        break
+                    work.append({"role": "assistant", "content": message.get("content") or "", "tool_calls": calls})
+                    for call in calls:
+                        function = call.get("function") or {}
+                        try:
+                            arguments = json.loads(function.get("arguments") or "{}")
+                        except (ValueError, TypeError):
+                            arguments = {}
+                        work.append({"role": "tool", "tool_call_id": call.get("id"),
+                                     "content": self._run_tool_call(scope, function.get("name"), arguments)})
+                else:
+                    answer = chat_completion(base_url, model, api_key, work)
             if api_key and api_key in answer:
                 raise RuntimeError("The completion provider returned credential material.")
             db.execute("BEGIN IMMEDIATE")
@@ -765,6 +803,8 @@ class SimpleChat:
                              (scope, storage)).fetchone()[0]
             if ask != (all_turns[-1]["seq"] if all_turns else 0):
                 raise InputError("This conversation changed while replying. Reopen it and try again.")
+            if plan_card and binding is None:
+                db.execute("INSERT INTO simple_chat_plan_bindings VALUES(?,?,?,?)", (scope, storage, account, model))
             if folded_to is not None:
                 db.execute(
                     "INSERT INTO simple_chat_summaries(scope,preset,summary,upto_seq,created) "

@@ -127,7 +127,7 @@ class ChatGPTPlan:
             status = error.code
             error.close()
             if status in (401, 403):
-                raise RuntimeError("ChatGPT plan authorization was rejected. Reconnect Sign in with ChatGPT in Settings.") from None
+                raise RuntimeError("ChatGPT plan authorization was rejected. Reconnect ChatGPT in the core card editor.") from None
             if status == 429:
                 raise RuntimeError("The selected ChatGPT plan reached its usage limit. Try again once your allowance resets.") from None
             raise RuntimeError(f"The ChatGPT plan request failed (HTTP {status}).") from None
@@ -186,13 +186,15 @@ class ChatGPTPlan:
             if not isinstance(effort, str) or effort not in option.get("reasoningEfforts", ()):
                 raise ValueError("Choose a reasoning effort advertised by the selected Codex model.")
 
-    def ask(self, model, question, memories, *, history, token, account=None, identity=None, recall=None):
+    def ask(self, model, question, memories, *, history, token, account=None, identity=None, recall=None, content=None):
         """Return the visible reply and the exact items to append for this turn."""
         anchor = identity_anchor(identity)
         current = (
             {"type": "message", "role": "user", "content": question}
             if anchor else plan_user_message(question, memories)
         )
+        if content is not None:
+            current = {"type": "message", "role": "user", "content": content}
         batch = [current]
         recall = recall if anchor else None
         with self._lock:

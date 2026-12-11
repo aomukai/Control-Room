@@ -360,7 +360,8 @@
     try {
       const data = await request(base(), {
         body: { presetId: card.id, conversationId: selection,
-          question: question.trim() ? question : "Please see the attached files.", files: resolved.files, remember: active.remember },
+          question: question.trim() ? question : "Please see the attached files.", files: resolved.files,
+          remember: active.remember, memoryGrant: window.memoryGrantFor?.({ presetId: card.id }) },
         signal: controller.signal,
       });
       if (token !== generation) return;

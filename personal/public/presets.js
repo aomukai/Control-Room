@@ -163,7 +163,9 @@
   const connectionHint = node("p", "modal-hint");
   connectionHint.id = "core-wizard-connection-hint";
   endpointSelect.setAttribute("aria-describedby", connectionHint.id);
-  endpointRow.append(connectionHint, presetNote);
+  const planLogin = button("Sign in with ChatGPT", "modal-btn modal-btn-secondary", connectPlan);
+  planLogin.hidden = true;
+  endpointRow.append(connectionHint, presetNote, planLogin);
   const modelInline = node("div", "agent-settings-inline");
   modelInline.append(modelField, fetchModels);
   const modelLabel = node("label", "modal-label", "Model");
@@ -266,7 +268,7 @@
       : selected[surfaceName];
     const preset = presets.find(({ id }) => id === lookup);
     if (!preset) return null;
-    return (preset.runtimeId === "chatgpt-plan") === (surfaceName === "direct") ? preset : null;
+    return surfaceName === "direct" || (surfaceName === "files-view" && preset.provider === "chatgpt-plan") ? null : preset;
   }
 
   window.activeCorePreset = preference;
@@ -288,7 +290,7 @@
   function renderAssignments() {
     for (const task of ["conversation", "coding"]) {
       const field = element(`core-default-${task}`);
-      const options = presets.filter((preset) => task !== "coding" || preset.cli);
+      const options = presets.filter((preset) => task !== "coding" || (preset.cli && preset.provider !== "chatgpt-plan"));
       field.replaceChildren(option("", task === "coding" ? "Same as conversation" : "No default"),
         ...options.map(({ id, name }) => option(id, name)));
       field.value = assignments[task] || "";
@@ -382,7 +384,7 @@
   function renderSelector() {
     const current = preference(surface());
     // Cards without a CLI are chat-only: they never appear in the IDE/workspace picker.
-    const choices = surface() === "files-view" ? presets.filter((preset) => preset.cli) : presets;
+    const choices = surface() === "files-view" ? presets.filter((preset) => preset.cli && preset.provider !== "chatgpt-plan") : presets;
     selector.replaceChildren(option("", "Manual selection"),
       ...choices.map((preset) => {
         const opensWorkbench = mode === "files-view" && preset.runtimeId === "chatgpt-plan";
@@ -724,6 +726,52 @@
   // ---- Endpoint choices ------------------------------------------------------
   let endpointEditId = null;
   let draftProvider = "";
+  let planStatus = null;
+  let planPolling = false;
+  const isPlan = () => draftProvider === "chatgpt-plan";
+
+  async function refreshPlanStatus() {
+    const status = await request("/api/chatgpt-auth/status");
+    planStatus = status;
+    if (isPlan()) updateKeyHint();
+    document.dispatchEvent(new CustomEvent("chatgpt-auth-change", { detail: status }));
+    return status;
+  }
+
+  async function connectPlan() {
+    if (planPolling) return;
+    const popup = window.open("about:blank", "_blank");
+    if (!popup) { modelStatus.textContent = "Allow pop-ups to open ChatGPT sign-in."; return; }
+    popup.opener = null;
+    planPolling = true;
+    planLogin.disabled = true;
+    try {
+      const { authorizeUrl } = await request("/api/chatgpt-auth/start", { body: {} });
+      const url = new URL(authorizeUrl);
+      if (url.origin !== "https://auth.openai.com") throw new Error("Unexpected ChatGPT sign-in address.");
+      popup.location.replace(url.href);
+      if (isPlan()) modelStatus.textContent = "Finish sign-in and allow ChatGPT plan usage in the new window.";
+      const deadline = Date.now() + 305000;
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 1800));
+        const status = await request("/api/chatgpt-auth/status");
+        if (status.state === "connecting") continue;
+        await refreshPlanStatus();
+        if (dialog.open && isPlan()) {
+          if (status.planUsage) await doFetchModels();
+          else modelStatus.textContent = status.error || "ChatGPT plan usage wasn’t authorized. Sign in again and allow plan usage.";
+        }
+        return;
+      }
+      if (dialog.open && isPlan()) modelStatus.textContent = "ChatGPT sign-in timed out. Try again.";
+    } catch (error) {
+      popup.close();
+      if (dialog.open && isPlan()) modelStatus.textContent = error.message;
+    } finally {
+      planPolling = false;
+      planLogin.disabled = false;
+    }
+  }
 
   function renderEndpointChoices() {
     const rows = providerList().slice().sort((a, b) => Number(b.hasKey) - Number(a.hasKey) || a.name.localeCompare(b.name));
@@ -734,7 +782,8 @@
     const fresh = node("optgroup", "");
     fresh.label = "Create a separate connection";
     fresh.append(...PROVIDER_PRESETS.map(({ key, label }) => option(`new:${key}`, `New ${label} connection`)));
-    endpointSelect.replaceChildren(option("", "None — no API connection"), ...(rows.length ? [saved] : []), fresh);
+    endpointSelect.replaceChildren(option("", "None — no API connection"),
+      option("new:chatgpt-plan", "ChatGPT subscription — Sign in with ChatGPT"), ...(rows.length ? [saved] : []), fresh);
     if (endpointEditId && !rows.some(({ id }) => id === endpointEditId)) {
       endpointSelect.append(option(endpointEditId, "Saved connection unavailable"));
     }
@@ -758,6 +807,19 @@
     baseUrlRow.hidden = keyRow.hidden = !endpointEditId && !draftProvider;
     fetchModels.hidden = baseUrlRow.hidden;
     deleteEndpoint.hidden = !endpoint;
+    planLogin.hidden = !isPlan();
+    planLogin.textContent = planStatus?.planUsage ? "Reconnect ChatGPT" : "Sign in with ChatGPT";
+    cliSelect.disabled = browseCli.disabled = internetField.disabled = isPlan();
+    internetRow.hidden = isPlan();
+    if (isPlan()) {
+      baseUrlRow.hidden = keyRow.hidden = true;
+      fetchModels.hidden = false;
+      connectionHint.textContent = planStatus?.state === "connected" && planStatus.planUsage
+        ? "Connected to ChatGPT. Fetch your subscription models below. No API key needed."
+        : "Sign in to use an eligible ChatGPT plan. This is separate from an OpenAI API key.";
+      presetNote.textContent = "Workbench chat only for now; IDE routing and the Workbench web-search tools aren’t enabled on this connection.";
+      presetNote.hidden = false;
+    }
     keyHint.textContent = endpoint?.hasKey
       ? "Leave blank to use the saved key. Replacing it affects every card using this connection."
       : "No key is saved here. Any key you enter is saved with the connection, not the card.";
@@ -820,12 +882,15 @@
     const saved = providerList().find(({ id }) => id === endpointEditId);
     resetCatalog();
     const serial = catalogRequest;
-    if (!baseUrl) { modelStatus.textContent = "Enter a base URL first."; return; }
+    if (!isPlan() && !baseUrl) { modelStatus.textContent = "Enter a base URL first."; return; }
     fetchModels.disabled = true;
     modelStatus.textContent = "Fetching models…";
     try {
       let rows;
-      if (saved?.baseUrl === baseUrl && !apiKeyField.value.trim()) {
+      if (isPlan()) {
+        if (!planStatus?.planUsage) throw new Error("Sign in with ChatGPT and allow plan usage first.");
+        rows = (await request("/api/chatgpt-auth/models?refresh=1")).models;
+      } else if (saved?.baseUrl === baseUrl && !apiKeyField.value.trim()) {
         rows = (await request(`/api/openai-providers/${encodeURIComponent(saved.id)}/models`)).models;
       } else {
         const key = apiKeyField.value.trim();
@@ -837,7 +902,9 @@
       const ids = [...new Set((Array.isArray(rows) ? rows : []).map((row) => typeof row === "string" ? row : row?.id)
         .filter((id) => typeof id === "string" && /^[A-Za-z0-9._:/-]{1,128}$/.test(id)))].sort();
       if (!ids.length) throw new Error("The endpoint returned no selectable models.");
-      modelList.replaceChildren(option("", "Choose a fetched model…"), ...ids.map((id) => option(id, id)));
+      const labels = new Map(rows.filter((row) => row && typeof row === "object").map(({ id, name }) => [id, name]));
+      modelList.replaceChildren(option("", "Choose a fetched model…"), ...ids.map((id) => option(id,
+        labels.get(id) && labels.get(id) !== id ? `${labels.get(id)} · ${id}` : id)));
       modelList.value = ids.includes(modelField.value.trim()) ? modelField.value.trim() : "";
       modelList.hidden = false;
       modelStatus.textContent = `Found ${ids.length} models. Choose below or enter an ID.`;
@@ -962,23 +1029,21 @@
     modelField.value = preset?.model || "";
     internetField.checked = preset ? preset.internet !== false : true;
     endpointEditId = preset?.endpoint || null;
-    draftProvider = "";
-    renderEndpointChoices();
     const planCard = preset?.provider === "chatgpt-plan";
+    draftProvider = planCard ? "chatgpt-plan" : "";
+    renderEndpointChoices();
     for (const field of [baseUrlField, modelField, fetchModels, apiKeyField,
-      endpointSelect, deleteEndpoint, cliSelect, browseCli, internetField]) field.disabled = planCard;
-    save.disabled = planCard;
+      endpointSelect, deleteEndpoint, cliSelect, browseCli, internetField]) field.disabled = false;
+    save.disabled = false;
     // The Memory control needs a saved card and an active mind.
     for (const choiceButton of Object.values(memoryButtons)) {
-      choiceButton.disabled = planCard || !preset || !consentUrl(preset?.id);
+      choiceButton.disabled = !preset || !consentUrl(preset?.id);
     }
     if (preset) loadCardMemory(preset.id); else paintMemory("ask");
     resetCatalog();
-    fetchModels.disabled = planCard;
     if (planCard) {
-      errorNote.textContent = "This card uses the ChatGPT plan. Manage it under the ChatGPT connection, not here.";
       baseUrlField.value = "";
-      renderCliChoices("");
+      renderCliChoices("codex");
       updateKeyHint();
       return;
     }
@@ -1055,12 +1120,11 @@
 
   function applyPreset(preset) {
     workbenchSurfaceChosen = true;
-    const target = preset.runtimeId === "chatgpt-plan" ? "direct"
-      : mode === "files-view" ? "files-view" : "chat-workbench";
+    const target = mode === "files-view" ? "files-view" : "chat-workbench";
     savePreference(target, preset.id);
     window.activateMemoryDestination({ presetId: preset.id });
     if (target !== "files-view") {
-      workbenchAgent = target === "direct" ? "direct" : "codex";
+      workbenchAgent = "codex";
       setMode("chat-workbench");
     }
     document.dispatchEvent(new CustomEvent("core-preset-change", { detail: { surface: target, preset } }));
@@ -1159,10 +1223,13 @@
     const name = nameField.value.trim();
     const baseUrl = baseUrlField.value.trim();
     const modelId = modelField.value.trim();
-    const cliId = cliSelect.value || null;
+    const cliId = isPlan() ? "codex" : cliSelect.value || null;
     const prior = presets.find(({ id }) => id === edit.value);
     errorNote.textContent = "";
-    if (prior && prior.provider === "chatgpt-plan") return;
+    if (isPlan() && !modelId) {
+      modelStatus.textContent = "Fetch and choose a ChatGPT subscription model first.";
+      return;
+    }
     if (!name) {
       errorNote.textContent = "Enter a card name.";
       return;
@@ -1196,7 +1263,7 @@
       }
       const preset = await request(prior ? `/api/core-presets/${encodeURIComponent(prior.id)}` : "/api/core-presets", {
         method: prior ? "PUT" : "POST",
-        body: { name, endpoint: endpointId || null, model: modelId || null, cli: cliId, internet: internetField.checked },
+        body: { name, endpoint: endpointId || null, model: modelId || null, cli: cliId, internet: !isPlan() && internetField.checked },
       });
       if (prior) {
         if (["endpoint", "model", "cli"].some((key) => preset[key] !== prior[key])) {
@@ -1228,4 +1295,5 @@
 
   renderCatalog();
   loadPresets();
+  refreshPlanStatus().catch(() => {});
 })();
