@@ -81,10 +81,6 @@
   const nameField = element("core-preset-name");
   nameField.classList.add("modal-input");
 
-  const presetSelect = node("select", "modal-select");
-  presetSelect.id = "core-wizard-preset";
-  presetSelect.append(...PROVIDER_PRESETS.map(({ key, label }) => option(key, label)));
-
   const presetNote = node("p", "modal-hint");
   presetNote.hidden = true;
 
@@ -120,8 +116,7 @@
 
   const endpointSelect = node("select", "modal-select");
   endpointSelect.id = "core-wizard-endpoint";
-  const newEndpoint = button("New endpoint", "modal-btn modal-btn-secondary", () => beginNewEndpoint());
-  const deleteEndpoint = button("Delete endpoint", "modal-btn modal-btn-secondary", doDeleteEndpoint);
+  const deleteEndpoint = button("Delete saved connection", "modal-btn modal-btn-secondary", doDeleteEndpoint);
 
   const cliSelect = node("select", "modal-select");
   cliSelect.id = "core-wizard-cli";
@@ -164,7 +159,11 @@
   save.classList.add("modal-btn", "modal-btn-primary");
   reset.classList.add("modal-btn", "modal-btn-secondary");
 
-  const endpointRow = inlineRow("Saved endpoint", endpointSelect, newEndpoint, deleteEndpoint);
+  const endpointRow = inlineRow("Provider connection", endpointSelect, deleteEndpoint);
+  const connectionHint = node("p", "modal-hint");
+  connectionHint.id = "core-wizard-connection-hint";
+  endpointSelect.setAttribute("aria-describedby", connectionHint.id);
+  endpointRow.append(connectionHint, presetNote);
   const modelInline = node("div", "agent-settings-inline");
   modelInline.append(modelField, fetchModels);
   const modelLabel = node("label", "modal-label", "Model");
@@ -175,13 +174,14 @@
   const keyLabel = node("label", "modal-label", "API key");
   keyLabel.htmlFor = apiKeyField.id;
   keyRow.append(keyLabel, apiKeyField, keyHint);
+  const baseUrlRow = modalRow("Base URL", baseUrlField);
 
   modalBody.append(
     modalRow("Core to edit", edit),
     modalRow("Card name", nameField),
-    modalRow("Provider preset", presetSelect), presetNote,
-    modalRow("Base URL", baseUrlField),
-    modelRowEl, keyRow, endpointRow,
+    endpointRow,
+    baseUrlRow,
+    keyRow, modelRowEl,
     inlineRow("Run in IDE via (optional)", cliSelect, browseCli), cliNote,
     internetRow,
     memoryRow,
@@ -723,61 +723,67 @@
 
   // ---- Endpoint choices ------------------------------------------------------
   let endpointEditId = null;
+  let draftProvider = "";
 
-  function matchPresetByUrl(url) {
-    const clean = (url || "").replace(/\/+$/, "");
-    return PROVIDER_PRESETS.find(({ baseUrl }) => baseUrl && baseUrl.replace(/\/+$/, "") === clean)?.key || "custom";
-  }
-
-  function renderEndpointChoices(preferred = endpointEditId) {
-    const rows = providerList();
-    endpointSelect.replaceChildren(option("", "— New endpoint —"),
-      ...rows.map((item) => option(item.id, `${item.name} · ${item.baseUrl}`)));
-    if (preferred && rows.some(({ id }) => id === preferred)) endpointSelect.value = preferred;
-    else endpointSelect.value = "";
+  function renderEndpointChoices() {
+    const rows = providerList().slice().sort((a, b) => Number(b.hasKey) - Number(a.hasKey) || a.name.localeCompare(b.name));
+    const saved = node("optgroup", "");
+    saved.label = "Saved connections";
+    saved.append(...rows.map(({ id, name, hasKey, baseUrl }) =>
+      option(id, `${name} — ${hasKey ? "key saved" : "no key"} · ${baseUrl}`)));
+    const fresh = node("optgroup", "");
+    fresh.label = "Create a separate connection";
+    fresh.append(...PROVIDER_PRESETS.map(({ key, label }) => option(`new:${key}`, `New ${label} connection`)));
+    endpointSelect.replaceChildren(option("", "None — no API connection"), ...(rows.length ? [saved] : []), fresh);
+    if (endpointEditId && !rows.some(({ id }) => id === endpointEditId)) {
+      endpointSelect.append(option(endpointEditId, "Saved connection unavailable"));
+    }
+    endpointSelect.value = endpointEditId || (draftProvider ? `new:${draftProvider}` : "");
   }
 
   function updateKeyHint() {
     const endpoint = providerList().find(({ id }) => id === endpointEditId);
-    if (endpoint?.hasKey) {
-      keyHint.textContent = "A key is already saved for this endpoint. Leave blank to keep it.";
-      apiKeyField.placeholder = "Leave blank to keep the saved key";
-    } else {
-      keyHint.textContent = "Saved with the endpoint, never stored in the card.";
-      apiKeyField.placeholder = "Enter the API key";
-    }
-  }
-
-  function updatePresetNote() {
-    const preset = PROVIDER_PRESETS.find(({ key }) => key === presetSelect.value);
-    presetNote.textContent = preset?.note || "";
-    presetNote.hidden = !preset?.note;
+    const template = PROVIDER_PRESETS.find(({ key }) => key === draftProvider);
+    const reusable = endpoint && !endpoint.hasKey ? providerList().filter((item) =>
+      item.hasKey && item.baseUrl === endpoint.baseUrl) : [];
+    connectionHint.textContent = reusable.length === 1
+      ? `This connection has no key. Choose ${reusable[0].name} — key saved to reuse it.`
+      : reusable.length ? "This connection has no key. Choose a saved connection marked ‘key saved’ to reuse its key."
+      : endpoint ? "Cards that use this saved connection share its URL and key."
+      : endpointEditId ? "The saved connection is unavailable. Choose a connection before saving."
+      : "Choose a saved connection to reuse its URL and key, or create a separate one.";
+    presetNote.textContent = template?.note || "";
+    presetNote.hidden = !template?.note;
+    baseUrlField.readOnly = Boolean(endpointEditId);
+    baseUrlRow.hidden = keyRow.hidden = !endpointEditId && !draftProvider;
+    fetchModels.hidden = baseUrlRow.hidden;
+    deleteEndpoint.hidden = !endpoint;
+    keyHint.textContent = endpoint?.hasKey
+      ? "Leave blank to use the saved key. Replacing it affects every card using this connection."
+      : "No key is saved here. Any key you enter is saved with the connection, not the card.";
+    apiKeyField.placeholder = endpoint?.hasKey ? "Using saved key" : "Enter the API key";
   }
 
   function loadEndpoint(id) {
     const endpoint = providerList().find((item) => item.id === id);
     if (!endpoint) return;
     endpointEditId = endpoint.id;
+    draftProvider = "";
     endpointSelect.value = endpoint.id;
     baseUrlField.value = endpoint.baseUrl;
-    presetSelect.value = matchPresetByUrl(endpoint.baseUrl);
     resetCatalog();
     apiKeyField.value = "";
-    updatePresetNote();
     updateKeyHint();
   }
 
-  function beginNewEndpoint() {
+  function beginNewEndpoint(key = "") {
     resetCatalog();
     endpointEditId = null;
-    endpointSelect.value = "";
-    baseUrlField.value = "";
-    modelField.value = "";
+    draftProvider = key;
+    endpointSelect.value = key ? `new:${key}` : "";
+    baseUrlField.value = PROVIDER_PRESETS.find((template) => template.key === key)?.baseUrl || "";
     apiKeyField.value = "";
-    presetSelect.value = "custom";
-    updatePresetNote();
     updateKeyHint();
-    baseUrlField.focus();
   }
 
   async function doDeleteEndpoint() {
@@ -955,11 +961,12 @@
     apiKeyField.value = "";
     modelField.value = preset?.model || "";
     internetField.checked = preset ? preset.internet !== false : true;
-    endpointEditId = null;
+    endpointEditId = preset?.endpoint || null;
+    draftProvider = "";
     renderEndpointChoices();
     const planCard = preset?.provider === "chatgpt-plan";
-    for (const field of [presetSelect, baseUrlField, modelField, fetchModels, apiKeyField,
-      endpointSelect, newEndpoint, deleteEndpoint, cliSelect, browseCli, internetField]) field.disabled = planCard;
+    for (const field of [baseUrlField, modelField, fetchModels, apiKeyField,
+      endpointSelect, deleteEndpoint, cliSelect, browseCli, internetField]) field.disabled = planCard;
     save.disabled = planCard;
     // The Memory control needs a saved card and an active mind.
     for (const choiceButton of Object.values(memoryButtons)) {
@@ -971,9 +978,7 @@
     if (planCard) {
       errorNote.textContent = "This card uses the ChatGPT plan. Manage it under the ChatGPT connection, not here.";
       baseUrlField.value = "";
-      presetSelect.value = "custom";
       renderCliChoices("");
-      updatePresetNote();
       updateKeyHint();
       return;
     }
@@ -981,20 +986,15 @@
       const endpoint = providerList().find((item) => item.id === preset.endpoint);
       if (endpoint) loadEndpoint(endpoint.id);
       else {
-        presetSelect.value = "custom";
         baseUrlField.value = "";
-        updatePresetNote();
         updateKeyHint();
       }
-      renderEndpointChoices(preset.endpoint);
       // Endpoint cards run in the IDE through a CLI harness; default to Oh My Pi.
       renderCliChoices(preset.cli || ompHarnessId());
     } else {
       // New card, or a CLI-only / chat-only card: nothing is prefilled, so a
       // name-only save stays valid and chat-only.
-      presetSelect.value = "custom";
       baseUrlField.value = "";
-      updatePresetNote();
       updateKeyHint();
       renderCliChoices(preset?.cli || ompHarnessId());
     }
@@ -1004,7 +1004,7 @@
     errorNote.textContent = "";
     editFields(id);
     if (!dialog.open) dialog.showModal();
-    if (id) presetSelect.focus(); else nameField.focus();
+    if (id) endpointSelect.focus(); else nameField.focus();
   }
 
   async function deleteCore() {
@@ -1100,20 +1100,10 @@
   baseUrlField.addEventListener("input", resetCatalog);
   apiKeyField.addEventListener("input", resetCatalog);
   dialog.addEventListener("close", resetCatalog);
-  presetSelect.addEventListener("change", () => {
-    resetCatalog();
-    const preset = PROVIDER_PRESETS.find(({ key }) => key === presetSelect.value);
-    if (preset) {
-      endpointEditId = null;
-      endpointSelect.value = "";
-      baseUrlField.value = preset.baseUrl;
-      apiKeyField.value = "";
-    }
-    updatePresetNote();
-    updateKeyHint();
-  });
   endpointSelect.addEventListener("change", () => {
-    if (endpointSelect.value) loadEndpoint(endpointSelect.value);
+    errorNote.textContent = "";
+    if (endpointSelect.value.startsWith("new:")) beginNewEndpoint(endpointSelect.value.slice(4));
+    else if (endpointSelect.value) loadEndpoint(endpointSelect.value);
     else beginNewEndpoint();
   });
 
@@ -1185,6 +1175,9 @@
       // Write the endpoint through to the OpenAI-compatible store only when a base
       // URL is present. A card may be saved with no endpoint, no model and no CLI.
       let endpointId = endpointEditId;
+      if (endpointId && !providerList().some(({ id }) => id === endpointId)) {
+        throw new Error("Choose an available provider connection before saving.");
+      }
       if (baseUrl) {
         const existing = endpointEditId ? providerList().find((item) => item.id === endpointEditId) : null;
         const body = { name: existing?.name || name, baseUrl };
