@@ -3,8 +3,7 @@
 The IDE/agent "native" chat cannot serve a card that only names an
 OpenAI-compatible endpoint and model: it routes through a CLI runtime. This
 module gives such cards a simple multi-turn Chat Completions surface instead,
-persisting each card's single conversation server-side so the floating workbench
-panel can resume it across reloads and clear it on demand.
+persisting separate conversations per card so the workbench can resume them.
 
 On top of the plain turn it adds OpenWebUI-style conveniences:
 
@@ -34,6 +33,7 @@ import json
 import os
 import re
 import sqlite3
+from uuid import uuid4
 
 from memory_models import chat_completion, chat_completion_message
 
@@ -142,6 +142,14 @@ CHECK_SEARCH_TOOL = {
 }
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS simple_chat_threads(
+    scope TEXT NOT NULL,
+    preset TEXT NOT NULL,
+    id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    updated TEXT NOT NULL,
+    PRIMARY KEY (scope, preset, id)
+);
 CREATE TABLE IF NOT EXISTS simple_chat_turns(
     scope TEXT NOT NULL,
     preset TEXT NOT NULL,
@@ -321,6 +329,54 @@ class SimpleChat:
         self._card(preset_id)  # validate the card exists
         with self._db() as db:
             return {"turns": self._turns(db, scope, preset_id)}
+
+    @staticmethod
+    def _thread_key(db, scope, preset_id, conversation_id):
+        if conversation_id == preset_id:
+            return preset_id  # The original single-thread transcript, without rewriting rows.
+        if (not isinstance(conversation_id, str) or not ID.fullmatch(conversation_id)
+                or not db.execute("SELECT 1 FROM simple_chat_threads WHERE scope=? AND preset=? AND id=?",
+                                  (scope, preset_id, conversation_id)).fetchone()):
+            raise InputError("That conversation does not belong to this card.")
+        return "thread:" + conversation_id
+
+    def _recovered(self, scope, preset_id):
+        if self.conversations is None:
+            return []
+        try:
+            chat = self.conversations.read(scope, self._card_chat_id(preset_id))
+        except KeyError:
+            return []
+        return [{"role": role, "text": row[field], "created": row["created"]}
+                for row in chat["turns"] if row["state"] == "complete"
+                for role, field in (("user", "question"), ("assistant", "answer")) if row[field]]
+
+    def history(self, scope, preset_id, conversation_id=None):
+        scope = self._scope(scope)
+        self._card(preset_id)
+        with self._db() as db:
+            rows = [dict(r) for r in db.execute(
+                "SELECT id,title,updated FROM simple_chat_threads WHERE scope=? AND preset=?",
+                (scope, preset_id))]
+            legacy = db.execute("SELECT body FROM simple_chat_turns WHERE scope=? AND preset=? AND role='user' "
+                                "ORDER BY seq LIMIT 1", (scope, preset_id)).fetchone()
+            recovered = []
+            if legacy:
+                updated = db.execute("SELECT MAX(created) FROM simple_chat_turns WHERE scope=? AND preset=?",
+                                     (scope, preset_id)).fetchone()[0]
+                rows.append({"id": preset_id, "title": legacy[0].strip()[:80] or "Earlier conversation", "updated": updated})
+            else:
+                recovered = self._recovered(scope, preset_id)
+                if recovered:
+                    rows.append({"id": "recovered", "title": "Recovered chat history (read-only)",
+                                 "updated": recovered[-1]["created"]})
+            rows.sort(key=lambda row: (row["updated"], row["id"]), reverse=True)
+            selected = conversation_id if conversation_id is not None else (rows[0]["id"] if rows else None)
+            if selected is not None and not any(row["id"] == selected for row in rows):
+                raise InputError("That conversation does not belong to this card.")
+            turns = (recovered if selected == "recovered" else
+                     self._turns(db, scope, self._thread_key(db, scope, preset_id, selected)) if selected else [])
+            return {"conversationId": selected, "conversations": rows, "turns": turns}
 
     def clear(self, scope, preset_id):
         scope = self._scope(scope)
@@ -639,11 +695,17 @@ class SimpleChat:
                 parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{base64_data}"}})
             user_content = parts
 
+        # Old clients omit the field and retain their original single-thread route.
+        thread = data.get("conversationId", preset_id)
+        new_thread = thread is None
+        if new_thread:
+            thread = uuid4().hex
         with self._db() as db:
-            all_turns = self._turns(db, scope, preset_id)
+            storage = "thread:" + thread if new_thread else self._thread_key(db, scope, preset_id, thread)
+            all_turns = self._turns(db, scope, storage)
             stored = db.execute(
                 "SELECT summary, upto_seq FROM simple_chat_summaries WHERE scope=? AND preset=?",
-                (scope, preset_id),
+                (scope, storage),
             ).fetchone()
             summary = stored["summary"] if stored else ""
             upto_seq = stored["upto_seq"] if stored else 0
@@ -655,16 +717,11 @@ class SimpleChat:
                 preview.append({"role": "system", "content": "Summary of earlier conversation:\n" + summary})
             preview += [{"role": t["role"], "content": t["text"]} for t in recent]
             preview.append({"role": "user", "content": user_content})
+            folded_to = None
             if self._estimate_tokens(preview) > self.compact_tokens and len(recent) > self.keep_recent:
                 summary, folded_to = self._compact(base_url, model, api_key, summary, recent)
                 if folded_to is not None:
                     recent = [t for t in recent if t["seq"] > folded_to]
-                    db.execute(
-                        "INSERT INTO simple_chat_summaries(scope,preset,summary,upto_seq,created) "
-                        "VALUES(?,?,?,?,?) ON CONFLICT(scope,preset) DO UPDATE SET "
-                        "summary=excluded.summary, upto_seq=excluded.upto_seq, created=excluded.created",
-                        (scope, preset_id, summary, folded_to, _now()),
-                    )
 
             recent = recent[-CONTEXT_TURNS:]
             messages = list(injected)
@@ -703,34 +760,49 @@ class SimpleChat:
                 answer = chat_completion(base_url, model, api_key, work)
             if api_key and api_key in answer:
                 raise RuntimeError("The completion provider returned credential material.")
-            ask = max((row["seq"] for row in db.execute(
-                "SELECT seq FROM simple_chat_turns WHERE scope=? AND preset=?", (scope, preset_id),
-            ).fetchall()), default=0)
+            db.execute("BEGIN IMMEDIATE")
+            ask = db.execute("SELECT COALESCE(MAX(seq),0) FROM simple_chat_turns WHERE scope=? AND preset=?",
+                             (scope, storage)).fetchone()[0]
+            if ask != (all_turns[-1]["seq"] if all_turns else 0):
+                raise InputError("This conversation changed while replying. Reopen it and try again.")
+            if folded_to is not None:
+                db.execute(
+                    "INSERT INTO simple_chat_summaries(scope,preset,summary,upto_seq,created) "
+                    "VALUES(?,?,?,?,?) ON CONFLICT(scope,preset) DO UPDATE SET "
+                    "summary=excluded.summary, upto_seq=excluded.upto_seq, created=excluded.created",
+                    (scope, storage, summary, folded_to, _now()),
+                )
             user_seq, assistant_seq = ask + 1, ask + 2
             created = _now()
             db.execute(
                 "INSERT INTO simple_chat_turns(scope,preset,seq,role,body,created) VALUES (?,?,?,?,?,?)",
-                (scope, preset_id, user_seq, "user", question, created),
+                (scope, storage, user_seq, "user", question, created),
             )
             db.execute(
                 "INSERT INTO simple_chat_turns(scope,preset,seq,role,body,created) VALUES (?,?,?,?,?,?)",
-                (scope, preset_id, assistant_seq, "assistant", answer, _now()),
+                (scope, storage, assistant_seq, "assistant", answer, _now()),
             )
             if sources:
                 db.execute(
                     "INSERT INTO simple_chat_sources(scope,preset,seq,sources) VALUES(?,?,?,?) "
                     "ON CONFLICT(scope,preset,seq) DO UPDATE SET sources=excluded.sources",
-                    (scope, preset_id, assistant_seq, json.dumps(sources, ensure_ascii=False)),
+                    (scope, storage, assistant_seq, json.dumps(sources, ensure_ascii=False)),
                 )
-            turns = self._turns(db, scope, preset_id)
+            if new_thread:
+                db.execute("INSERT INTO simple_chat_threads VALUES(?,?,?,?,?)",
+                           (scope, preset_id, thread, question.strip()[:80] or "New conversation", created))
+            elif thread != preset_id:
+                db.execute("UPDATE simple_chat_threads SET updated=? WHERE scope=? AND preset=? AND id=?",
+                           (created, scope, preset_id, thread))
+            turns = self._turns(db, scope, storage)
         # Feed the exchange to Mycelium memory exactly as the IDE does: record it
         # in the shared Conversations store (which enqueues it to the memory
         # processing pipeline). Only when this conversation's session remember
         # toggle is on. Best-effort — a memory-write failure must never break the
         # chat reply.
         if remember:
-            self._record_memory(scope, preset, question, answer)
-        return {"reply": answer, "turns": turns, "sources": sources}
+            self._record_memory(scope, preset, question, answer, thread=thread)
+        return {"reply": answer, "turns": turns, "sources": sources, "conversationId": thread}
 
     @staticmethod
     def _card_chat_id(preset_id):
@@ -738,11 +810,11 @@ class SimpleChat:
         from one card lands in the one chat rather than spawning new ones."""
         return hashlib.md5(("card-chat:" + preset_id).encode()).hexdigest()
 
-    def _record_memory(self, scope, preset, question, answer):
+    def _record_memory(self, scope, preset, question, answer, *, thread=None):
         if self.conversations is None or not answer:
             return
         try:
-            chat_id = self._card_chat_id(preset["id"])
+            chat_id = self._card_chat_id(thread or preset["id"])
             title = (preset.get("name") or "Card chat").strip() or "Card chat"
             self.conversations.record_exchange(scope, chat_id, question, answer, title=title)
         except Exception:  # noqa: BLE001 - memory persistence is best-effort

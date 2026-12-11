@@ -3,7 +3,7 @@
 // Floating workbench card chat for cards that name an OpenAI-compatible endpoint.
 // These cards cannot use the IDE/agent "native" chat (it routes a turn through a
 // CLI runtime), so they talk to the plain simple-chat route instead, which keeps
-// one conversation per (mind, card) server-side. CLI-only cards keep using the
+// saved conversations per (mind, card) server-side. CLI-only cards keep using the
 // native path in this same panel — see openCardChat() in app.js, which chooses
 // between the two: `cardIsSimpleChat(preset)` decides.
 //
@@ -13,6 +13,10 @@
 (() => {
   const active = { card: null, cardId: null, turns: [], sending: false, controller: null, remember: false };
   let attachments = null;
+  let generation = 0;
+  let selection = null;
+  let savedConversations = [];
+  let loading = false;
 
   const view = () => element("simple-chat-view");
   const base = () => (activeView ? `${activeView.base}/simple-chat` : null);
@@ -32,9 +36,13 @@
 
   function setBusy(busy) {
     active.sending = busy;
-    element("simple-chat-send").disabled = busy || !active.card;
-    element("simple-chat-stop").disabled = !busy;
-    element("simple-chat-question").readOnly = busy;
+    const blocked = busy || loading;
+    const recovered = selection === "recovered";
+    element("simple-chat-send").disabled = blocked || recovered || !active.card;
+    element("simple-chat-stop").disabled = !active.controller;
+    element("simple-chat-question").readOnly = blocked || recovered;
+    element("simple-chat-new").disabled = blocked;
+    element("simple-chat-conversations").disabled = blocked || !savedConversations.length;
   }
 
   // Session-scoped "Remember" control on the chat panel. It is a ONE-WAY latch:
@@ -126,21 +134,45 @@
     box.scrollTop = box.scrollHeight;
   }
 
-  // The panel keeps a single saved conversation per card, so the "history"
-  // dropdown reflects that one conversation (and the first question as its name).
   function populateConversations() {
     const sel = element("simple-chat-conversations");
-    const first = active.turns.find((turn) => turn.role === "user");
-    const option = document.createElement("option");
-    if (active.turns.length) {
-      option.value = active.cardId || "current";
-      option.textContent = (first?.text || "Saved conversation").slice(0, 80);
-    } else {
-      option.value = "";
-      option.textContent = "No saved conversation";
+    function option(id, text) {
+      const item = document.createElement("option");
+      item.value = id;
+      item.textContent = text;
+      return item;
     }
-    sel.replaceChildren(option);
-    sel.value = option.value;
+    sel.replaceChildren(option("", savedConversations.length ? "New conversation" : "No saved conversations"),
+      ...savedConversations.map(({ id, title }) => option(id, title)));
+    sel.value = selection || "";
+  }
+
+  async function loadHistory(card, conversationId = null) {
+    const token = ++generation;
+    const url = `${base()}/${encodeURIComponent(card.id)}?conversationId=${encodeURIComponent(conversationId || "")}`;
+    loading = true;
+    setBusy(false);
+    try {
+      const data = await request(url);
+      if (token !== generation) return;
+      if (!Array.isArray(data.conversations) || !Array.isArray(data.turns)) {
+        throw new Error("This server does not support Workbench history yet.");
+      }
+      selection = data.conversationId || null;
+      savedConversations = data.conversations;
+      active.turns = data.turns;
+      renderTranscript();
+      show("simple-chat-error", selection === "recovered"
+        ? "This recovered transcript is read-only. Start a new conversation to chat." : "");
+    } catch (error) {
+      if (token === generation) show("simple-chat-error", error.message);
+    } finally {
+      if (token === generation) {
+        loading = false;
+        populateConversations();
+        setBusy(false);
+      }
+    }
   }
 
   // --- per-card memory consent ----------------------------------------------
@@ -218,29 +250,43 @@
 
   async function loadConsentState() {
     const card = active.card;
+    const token = generation;
     hideConsent();
-    if (!card || !base()) { setRemember(false); return; }
+    setRemember(false);
+    if (!card || !base()) return;
     let state;
     try {
       state = await request(`${base()}/${encodeURIComponent(card.id)}/memory-consent`);
     } catch (error) {
       return; // Consent is best-effort; never block the chat on it.
     }
-    if (active.cardId !== card.id) return;
+    if (token !== generation) return;
     // Session default: remember ON only if this card is already consented.
-    setRemember(Boolean(state && state.enabled && (state.approved || !state.requiresConsent)));
+    if (!active.remember) setRemember(Boolean(state && state.enabled && (state.approved || !state.requiresConsent)));
     if (!state || !state.enabled || !state.requiresConsent || state.approved) return;
     if (state.choice === "deny") return;
     if (state.choice === "allow" && state.choiceKey && state.choiceKey === state.key) {
       // The card already trusts this exact destination — grant silently.
       await postConsent("allow", true);
-      setRemember(true);
+      if (token === generation) setRemember(true);
       return;
     }
     showConsentPrompt();
   }
 
   window.openSimpleChat = async (card) => {
+    const scopeUrl = base();
+    if (active.cardId === card?.id && active.scopeUrl === scopeUrl && active.sending) {
+      view().hidden = false;
+      element("native-view").hidden = true;
+      return;
+    }
+    ++generation;
+    active.scopeUrl = scopeUrl;
+    active.controller = null;
+    loading = false;
+    selection = null;
+    savedConversations = [];
     active.card = card;
     active.cardId = card?.id || null;
     active.turns = [];
@@ -260,17 +306,11 @@
     populateConversations();
     hideConsent();
     if (!card || !base()) return;
+    const history = loadHistory(card);
+    const token = generation;
     loadConsentState();
-    try {
-      const data = await request(`${base()}/${encodeURIComponent(card.id)}`);
-      if (active.cardId !== card.id) return;
-      active.turns = Array.isArray(data.turns) ? data.turns : [];
-      renderTranscript();
-      populateConversations();
-    } catch (error) {
-      if (active.cardId === card.id) show("simple-chat-error", error.message);
-    }
-    element("simple-chat-question").focus();
+    await history;
+    if (token === generation) element("simple-chat-question").focus();
   };
 
   // Hide the view without touching the saved conversation (click-outside/resume).
@@ -281,7 +321,8 @@
   element("simple-chat-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const card = active.card;
-    if (!card || active.sending || !base()) return;
+    if (!card || active.sending || loading || selection === "recovered" || !base()) return;
+    const token = generation;
     const question = element("simple-chat-question").value;
     if (!question.trim() && !attachmentsCtl().items.length) {
       show("simple-chat-error", "Enter a message.");
@@ -294,17 +335,20 @@
     active.turns.push(optimistic);
     renderTranscript();
     element("simple-chat-question").value = "";
+    setBusy(true);
     // Reading an attached file counts as "thinking" too.
     if (attachmentsCtl().items.length) setStatus("Thinking...", "busy");
     const resolved = attachmentsCtl().items.length
       ? await attachmentsCtl().resolveFiles()
       : { files: [], error: "" };
+    if (token !== generation) return;
     if (resolved.error) {
       active.turns = active.turns.filter((t) => t !== optimistic);
       renderTranscript();
       element("simple-chat-question").value = question;
       show("simple-chat-error", resolved.error);
-      if (active.cardId === card.id) setStatus("Ready", "ready");
+      setBusy(false);
+      setStatus("Ready", "ready");
       return;
     }
     // Search is governed by the card's own "internet" setting, set in the card
@@ -315,25 +359,31 @@
     setStatus(card.internet === false ? "Thinking..." : "Searching...", "busy");
     try {
       const data = await request(base(), {
-        body: { presetId: card.id, question, files: resolved.files, remember: active.remember },
+        body: { presetId: card.id, conversationId: selection,
+          question: question.trim() ? question : "Please see the attached files.", files: resolved.files, remember: active.remember },
         signal: controller.signal,
       });
-      if (active.cardId !== card.id) return;
-      active.turns = Array.isArray(data.turns) ? data.turns : active.turns;
+      if (token !== generation) return;
+      selection = data.conversationId;
+      active.turns = data.turns;
+      const first = active.turns.find(({ role }) => role === "user");
+      const description = savedConversations.find(({ id }) => id === selection)?.title;
+      savedConversations = [{ id: selection, title: description || first?.text.trim().slice(0, 80) || "Saved conversation" },
+        ...savedConversations.filter(({ id }) => id !== selection)];
       renderTranscript();
       populateConversations();
       element("simple-chat-question").value = "";
       attachmentsCtl().clear();
     } catch (err) {
-      if (err.name === "AbortError") return;
-      if (active.cardId === card.id) {
+      if (token === generation) {
         active.turns = active.turns.filter((t) => t !== optimistic);
         renderTranscript();
         element("simple-chat-question").value = question;
-        show("simple-chat-error", err.message);
+        if (err.name !== "AbortError") show("simple-chat-error", err.message);
       }
     } finally {
-      if (active.cardId === card.id) {
+      if (token === generation) {
+        active.controller = null;
         setBusy(false);
         setStatus("Ready", "ready");
         element("simple-chat-question").focus();
@@ -345,23 +395,21 @@
     if (active.controller) active.controller.abort();
   });
 
-  element("simple-chat-new").addEventListener("click", async () => {
-    const card = active.card;
-    if (!card || !base()) return;
-    try {
-      await request(`${base()}/${encodeURIComponent(card.id)}`, { method: "DELETE" });
-      if (active.cardId !== card.id) return;
-      active.turns = [];
-      renderTranscript();
-      populateConversations();
-      show("simple-chat-error");
-      setStatus("Ready", "ready");
-      // A new conversation resets the session Remember toggle to its default.
-      loadConsentState();
-    } catch (error) {
-      show("simple-chat-error", error.message);
-    }
-  });
+  function startNewConversation() {
+    if (!active.card || active.sending || loading) return;
+    ++generation;
+    selection = null;
+    active.turns = [];
+    renderTranscript();
+    populateConversations();
+    show("simple-chat-error");
+    setStatus("Ready", "ready");
+    setBusy(false);
+    loadConsentState();
+    element("simple-chat-question").focus();
+  }
+
+  element("simple-chat-new").addEventListener("click", startNewConversation);
 
   // Session Remember latch: one action flips it ON; once ON it locks and can no
   // longer be turned off for this session. Never touches the card's stored choice.
@@ -370,17 +418,12 @@
     setRemember(true);
   });
 
-  element("simple-chat-conversations").addEventListener("change", async () => {
-    const card = active.card;
-    if (!card || !base()) return;
-    try {
-      const data = await request(`${base()}/${encodeURIComponent(card.id)}`);
-      if (active.cardId !== card.id) return;
-      active.turns = Array.isArray(data.turns) ? data.turns : [];
-      renderTranscript();
-    } catch (error) {
-      show("simple-chat-error", error.message);
-    }
+  element("simple-chat-conversations").addEventListener("change", async (event) => {
+    if (!active.card || active.sending || loading) return;
+    if (!event.target.value) { startNewConversation(); return; }
+    const task = loadHistory(active.card, event.target.value);
+    loadConsentState();
+    await task;
   });
 
   element("simple-chat-question").addEventListener("keydown", (event) => {

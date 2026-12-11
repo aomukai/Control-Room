@@ -39,7 +39,7 @@ NATIVE_ROUTE = re.compile(
     r"/api/mycelia/([a-f0-9]{32})/native/(start|history|([a-zA-Z0-9_-]{1,128})/(events|decide|cancel|steer))"
 )
 # Plain OpenAI-compatible chat bound to a core card (endpoint + model). POST a
-# turn to the collection; GET/DELETE the single saved conversation by preset id.
+# turn to the collection; GET history by preset and optional conversation id.
 SIMPLE_CHAT_ROUTE = re.compile(
     r"/api/mycelia/([a-f0-9]{32})/simple-chat(?:/([a-f0-9]{32}))?(?:/(memory-consent))?"
 )
@@ -453,11 +453,14 @@ class Handler(BaseHTTPRequestHandler):
                     return
             raise KeyError(target.path)
         if self.command == "GET" and preset_id is not None:
-            self.json(200, service.conversation(mycelium_id, preset_id))
+            result = (service.history(mycelium_id, preset_id, self.query(target, "conversationId") or None)
+                      if target.query
+                      else service.conversation(mycelium_id, preset_id))
+            self.json(200, result)
             return
         if self.command == "DELETE" and preset_id is not None:
-            self.json(200, service.clear(mycelium_id, preset_id))
-            return
+            # Old cached tabs used DELETE for New conversation. Do not erase their history.
+            raise InputError("Refresh Control Room to start a new conversation without erasing this one.")
         if self.command == "POST" and preset_id is None:
             data = self.body(("presetId", "question"), ("conversationId", "files", "remember"))
             self.json(201, service.turn(mycelium_id, data))

@@ -172,6 +172,42 @@ class SimpleChatTest(unittest.TestCase):
         resumed = self.service.conversation(SCOPE, CARD)
         self.assertEqual(len(resumed["turns"]), 4)
 
+    def test_workbench_history_isolates_threads_and_keeps_legacy(self):
+        svc = self.service
+        svc.turn(SCOPE, {"presetId": CARD, "question": "legacy question"})
+        first = svc.turn(SCOPE, {"presetId": CARD, "conversationId": None, "question": "thread one"})
+        second = svc.turn(SCOPE, {"presetId": CARD, "conversationId": None, "question": "thread two"})
+        ids = [second["conversationId"], first["conversationId"], CARD]
+        self.assertEqual([t["id"] for t in svc.history(SCOPE, CARD)["conversations"]], ids)
+        self.assertEqual([t["text"] for t in svc.history(SCOPE, CARD, CARD)["turns"]],
+                         ["legacy question", "canned reply"])
+        svc.turn(SCOPE, {"presetId": CARD, "conversationId": ids[1], "question": "resume one"})
+        messages = self.provider.requests[-1][2]["messages"]
+        self.assertEqual([m["content"] for m in messages if m["role"] == "user"], ["thread one", "resume one"])
+        self.assertEqual(svc.history(SCOPE, CARD, ids[0])["turns"], second["turns"])
+        other = "d" * 32
+        svc.presets = FakePresets({CARD: self.card, other: {**self.card, "id": other}})
+        with self.assertRaises(InputError):
+            svc.history(SCOPE, other, ids[1])
+        with self.assertRaises(InputError):
+            svc.turn(SCOPE, {"presetId": other, "conversationId": ids[1], "question": "reject this"})
+
+    def test_recovered_history_stays_read_only_and_separate(self):
+        class Remembered:
+            def read(self, scope, chat):
+                return {"turns": [{"state": "complete", "question": "remembered question",
+                                   "answer": "remembered answer", "created": "2026-01-01T00:00:00Z"}]}
+        svc = self.service
+        svc.conversations = Remembered()
+        recovered = svc.history(SCOPE, CARD)
+        self.assertEqual(recovered["conversationId"], "recovered")
+        self.assertEqual([t["text"] for t in recovered["turns"]], ["remembered question", "remembered answer"])
+        with self.assertRaises(InputError):
+            svc.turn(SCOPE, {"presetId": CARD, "conversationId": "recovered", "question": "no mutation"})
+        fresh = svc.turn(SCOPE, {"presetId": CARD, "conversationId": None, "question": "fresh", "remember": False})
+        self.assertNotEqual(fresh["conversationId"], "recovered")
+        self.assertEqual(svc.history(SCOPE, CARD, "recovered")["turns"], recovered["turns"])
+
     def test_image_attachment_is_sent_as_a_vision_part(self):
         import base64
         png = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 48).decode()
