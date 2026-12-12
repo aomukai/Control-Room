@@ -617,6 +617,7 @@ function refreshNativeControls(state) {
   syncNativeElapsedTimer();
   show("native-error", state.error);
   const queued = state.queued?.length || 0;
+  renderQueuedFollowUps(state, nativeView.workspaceId);
   show("native-capture", followUp ? "Files go with the next message, not into the running turn." : queued
     ? `${queued} message${queued > 1 ? "s" : ""} queued — will send when this turn finishes.`
     : running ? "Sending steers the running turn — it lands at its next step."
@@ -674,6 +675,29 @@ function latestAnswerTail(turn) {
   const last = (turn.steers || []).reduce(
     (max, steer) => Math.max(max, Math.min((typeof steer === "string" ? 0 : steer.offset) || 0, answer.length)), 0);
   return answer.slice(last);
+}
+
+function displayAttachmentNote(note) {
+  return (note || "").replace(/^!\[.*?\]\(data:image\/.*$/gm, "");
+}
+
+function renderQueuedFollowUps(state, workspaceId) {
+  const list = element("native-queued");
+  const entries = state.queued || [];
+  list.hidden = !entries.length;
+  if (list.children.length === entries.length && entries.every((entry, i) => list.children[i].entry === entry)) return;
+  list.replaceChildren(...entries.map((entry, i) => {
+    const row = document.createElement("div");
+    row.entry = entry;
+    const label = document.createElement("strong");
+    label.textContent = `Queued follow-up ${i + 1} · after this turn`;
+    const body = document.createElement("div");
+    const {text, images} = nativeImageMessage(entry.question + displayAttachmentNote(entry.attachmentNote), workspaceId);
+    body.textContent = text;
+    row.append(label, body);
+    if (images.length) row.append(nativeImageRow(images));
+    return row;
+  }));
 }
 
 function nativeImageMessage(question, workspaceId) {
@@ -1206,7 +1230,7 @@ async function startNativeTurn(view, previous, question, { editorContext, fresh 
     if (!queued) state.draft = "";
     savedNativeDrafts.delete(nativeDraftKey(view, conversationId));
     state.startedAt = Date.now();
-    const displayNote = view.workspaceId ? attachmentNote.replace(/^!\[.*?\]\(data:image\/.*$/gm, "") : "";
+    const displayNote = view.workspaceId ? displayAttachmentNote(attachmentNote) : "";
     state.turns.push({ question: question + displayNote, answer: "", speaker: view.mindName, created: new Date(state.startedAt).toISOString() });
     return true;
   } catch (error) {

@@ -204,6 +204,11 @@ body[data-has-mind="false"] #mind-setup-heading { margin-bottom: 1.25rem; }
 @keyframes strip-pulse { 0%, 100% { opacity: .35; transform: scale(.8); } 50% { opacity: 1; transform: scale(1.15); } }
 @media (prefers-reduced-motion: reduce) { .native-activity-strip.is-running .strip-pulse { animation: none; opacity: .9; } }
 .chat-message.steered h3 { color: var(--accent-color); }
+#native-queued { max-height: 22vh; overflow: auto; flex: none; margin: .35rem .6rem; }
+#native-queued > div { display: grid; grid-template-columns: minmax(0,1fr) auto; padding: .5rem .75rem; background: var(--field); border-left: 3px solid var(--accent-color); margin-bottom: .3rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+#native-queued strong { color: var(--text-bright); font-size: .8rem; }
+#native-queued .sent-images { grid-area: 1 / 2 / 3 / 3; margin: 0 0 0 .5rem; }
+#native-queued img { width: 5rem; height: 3.25rem; }
 .sent-images { display: flex; justify-content: flex-end; gap: .45rem; flex-wrap: wrap; margin-block: .4rem; }
 .sent-images button { border-radius: .6rem; padding: 0; overflow: hidden; cursor: zoom-in; max-width: 100%; }
 .sent-images button:disabled { padding: .35rem; cursor: default; }
