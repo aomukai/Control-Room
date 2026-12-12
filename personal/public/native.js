@@ -607,7 +607,7 @@ function renderNativeScope() {
 
 function renderNativeTranscript(state) {
   const scroller = element("chat-history");
-  const nearEnd = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 36;
+  const nearEnd = nearChatEnd(scroller);
   const history = element("native-history");
   history.replaceChildren();
   for (const turn of state.turns) addNativeTurn(turn);
@@ -859,7 +859,7 @@ function applyNativeEvent(view, state, event) {
 
 function showLatestAnswer(turn) {
   const history = element("chat-history");
-  const nearEnd = history.scrollHeight - history.clientHeight - history.scrollTop < 36;
+  const nearEnd = nearChatEnd(history);
   // Patch the trailing answer segment of the running turn (the text after the
   // last steer) instead of re-rendering the whole transcript on every chunk.
   const segments = element("native-history").querySelectorAll(".chat-message.assistant .answer-segment");
@@ -1185,10 +1185,28 @@ element("native-runtime").addEventListener("change", (event) => {
 element("native-plan-model").addEventListener("change", (event) => {
   selectManualNativeRoute(element("native-runtime").value, event.target.value);
 });
+const nativeChatScroll = element("chat-history");
+const nativeLatest = element("native-latest");
+function nearChatEnd(view) {
+  return view.scrollHeight - view.scrollTop - view.clientHeight < 36;
+}
+function updateLatestButton() {
+  nativeLatest.hidden = nearChatEnd(nativeChatScroll);
+}
+nativeChatScroll.addEventListener("scroll", updateLatestButton, { passive: true });
+const chatSizeObserver = new ResizeObserver(updateLatestButton);
+chatSizeObserver.observe(nativeChatScroll);
+for (const child of nativeChatScroll.children) chatSizeObserver.observe(child);
+nativeLatest.addEventListener("click", () => {
+  nativeChatScroll.scrollTop = nativeChatScroll.scrollHeight;
+  updateLatestButton();
+});
+
 element("native-question").addEventListener("keydown", (event) => {
+  if (event.isComposing || event.keyCode === 229) return;
   if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && !element("native-send").disabled) {
     event.preventDefault();
-    element("native-form").requestSubmit();
+    if (!event.repeat) element("native-form").requestSubmit();
   }
 });
 element("runtime-rescan").addEventListener("click", () => loadNativeRuntimes());
