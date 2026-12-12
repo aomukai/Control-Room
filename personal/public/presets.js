@@ -833,15 +833,14 @@
     deleteEndpoint.hidden = !endpoint;
     planLogin.hidden = !isPlan();
     planLogin.textContent = planStatus?.planUsage ? "Reconnect ChatGPT" : "Sign in with ChatGPT";
-    cliSelect.disabled = browseCli.disabled = internetField.disabled = isPlan();
-    internetRow.hidden = isPlan();
+    cliSelect.disabled = browseCli.disabled = isPlan();
     if (isPlan()) {
       baseUrlRow.hidden = keyRow.hidden = true;
       fetchModels.hidden = false;
       connectionHint.textContent = planStatus?.state === "connected" && planStatus.planUsage
         ? "Connected to ChatGPT. Fetch your subscription models below. No API key needed."
         : "Sign in to use an eligible ChatGPT plan. This is separate from an OpenAI API key.";
-      presetNote.textContent = "Workbench chat only for now; IDE routing and the Workbench web-search tools aren’t enabled on this connection.";
+      presetNote.textContent = "Workbench chat only for now; IDE routing isn’t enabled on this connection.";
       presetNote.hidden = false;
     }
     keyHint.textContent = endpoint?.hasKey
@@ -1294,7 +1293,7 @@
       }
       const preset = await request(prior ? `/api/core-presets/${encodeURIComponent(prior.id)}` : "/api/core-presets", {
         method: prior ? "PUT" : "POST",
-        body: { name, endpoint: endpointId || null, model: modelId || null, cli: cliId, internet: !isPlan() && internetField.checked },
+        body: { name, endpoint: endpointId || null, model: modelId || null, cli: cliId, internet: internetField.checked },
       });
       if (prior) {
         if (["endpoint", "model", "cli"].some((key) => preset[key] !== prior[key])) {

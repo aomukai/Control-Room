@@ -224,6 +224,7 @@ class SimpleChatTest(unittest.TestCase):
         self.assertEqual(result["reply"], "plan reply")
         self.assertEqual(plan.call[:2], (MODEL, "hello plan"))
         self.assertNotIn("recall", plan.call[2])
+        self.assertNotIn("web_call", plan.call[2])
         self.assertEqual(self.provider.requests, [])
         thread = result["conversationId"]
         self.service.turn(SCOPE, {"presetId": CARD, "conversationId": thread, "question": "follow-up"})
@@ -307,6 +308,53 @@ class SimpleChatTest(unittest.TestCase):
         service = SimpleChat(self.root, FakeLibrary(self.root), FakePresets({CARD: online}), self.store)
         out = service._run_tool_call(SCOPE, "web_search", {"query": "quantum reactor"})
         self.assertIn(stub.base_url, out)
+
+    def test_subscription_search_progress_and_saved_sources(self):
+        from unittest.mock import Mock, patch
+        from uuid import uuid4
+        key = str(uuid4())
+        self.card.update(endpoint=None, cli="codex", provider="chatgpt-plan", internet=True)
+        self.service.plan = plan = Mock()
+        plan.credentials_for_model.return_value = ("plan-secret", "account")
+        self.service.library.identity = lambda scope: None
+        url = "https://example.org/doc"
+
+        def search(query, count):
+            events = self.service.activity(SCOPE, key)["events"]
+            self.assertEqual(events[-1]["status"], "running")
+            self.assertEqual(self.service.activity("other", key)["events"], [])
+            return ([{"url": url, "title": "Doc", "snippet": "example"}], "ok")
+
+        def reply(*args, web_tools, web_call, **options):
+            self.assertEqual({t["function"]["name"] for t in web_tools}, {"web_search", "web_fetch", "check_search"})
+            self.assertNotIn("recall", options)
+            self.assertIn("Doc", web_call("web_search", {"query": "first"}))
+            self.assertIn("Doc", web_call("web_search", {"query": "refined"}))
+            self.assertIn("page content", web_call("web_fetch", {"url": url}))
+            self.assertIn("failed", web_call("web_fetch", {"url": url + "/bad"}))
+            self.assertIn("empty", web_call("web_fetch", {"url": url + "/blank"}))
+            self.assertIn("Credential", web_call("web_search", {"query": "plan-secret"}))
+            return "done", [], None
+
+        plan.ask.side_effect = reply
+        with patch("web_search.search_with_status", side_effect=search), patch("web_search.fetch_details",
+                side_effect=[("page content", "ok", True), ("", "failed", False), ("", "empty", False)]):
+            result = self.service.turn(SCOPE, {"presetId": CARD, "question": "look", "requestId": key,
+                                               "conversationId": None, "remember": False})
+        self.assertEqual(self.service.activity(SCOPE, key)["events"], [])
+        saved = self.service.history(SCOPE, CARD, result["conversationId"])["turns"][-1]
+        self.assertEqual(saved["sources"], [{"title": "Doc", "url": url, "opened": True, "truncated": True}])
+        self.assertEqual([e["status"] for e in saved["webActivity"]], ["ok", "ok", "ok", "failed", "empty"])
+        self.assertNotIn("page content", json.dumps(saved))
+
+    def test_disabled_card_cannot_call_unadvertised_web_tool(self):
+        from unittest.mock import patch
+        call = {"id": "x", "function": {"name": "web_search", "arguments": '{"query":"test"}'}}
+        with patch("simple_chat.chat_completion_message", side_effect=[{"tool_calls": [call]},
+                   {"content": "done"}]), patch("web_search.search_with_status") as search:
+            result = self.service.turn(SCOPE, {"presetId": CARD, "question": "test"})
+        search.assert_not_called()
+        self.assertEqual(result["webActivity"], [])
 
     def test_unknown_scope_and_card(self):
         with self.assertRaises(KeyError):

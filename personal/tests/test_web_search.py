@@ -82,6 +82,16 @@ class WebSearchTest(unittest.TestCase):
     def setUp(self):
         self.stub = SearxStub()
         self.addCleanup(self.stub.close)
+        # The fixture deliberately hosts its public-page stand-ins on loopback.
+        # Only permit that exact test server here. Production URL validation is
+        # exercised independently, including redirect targets, in test_web_search_status.
+        from unittest.mock import patch
+        def fixture_address(host, port):
+            self.assertEqual((host, port), ("127.0.0.1", self.stub.port))
+            return host
+        local_page = patch.object(web_search, "_public_address", side_effect=fixture_address)
+        local_page.start()
+        self.addCleanup(local_page.stop)
         import os
         self._old = os.environ.get("CONTROL_ROOM_SEARXNG_URL")
         os.environ["CONTROL_ROOM_SEARXNG_URL"] = self.stub.url
@@ -115,6 +125,15 @@ class WebSearchTest(unittest.TestCase):
         self.assertNotIn("<script", text)
         self.assertNotIn("evil()", text)
         self.assertNotIn(".x{}", text)
+
+    def test_excerpts_mark_character_and_byte_limits(self):
+        from unittest.mock import patch
+        for raw, limit, expected in [("abcd", 4, False), ("abcde", 4, True)]:
+            with patch.object(web_search, "_page_get", return_value=(raw, "text/plain", False)), \
+                    patch.object(web_search, "PAGE_TEXT_CHARS", limit):
+                self.assertEqual(web_search.fetch_details("https://example.org"), ("abcd", "ok", expected))
+        with patch.object(web_search, "FETCH_MAX_BYTES", 1):
+            self.assertTrue(web_search.fetch_details(f"{self.stub.url}/page")[2])
 
     def test_fetch_rejects_non_http(self):
         self.assertEqual(web_search.fetch("ftp://example.com/x"), "")

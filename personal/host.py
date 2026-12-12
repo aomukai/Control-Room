@@ -474,7 +474,7 @@ class Handler(BaseHTTPRequestHandler):
             # Old cached tabs used DELETE for New conversation. Do not erase their history.
             raise InputError("Refresh Control Room to start a new conversation without erasing this one.")
         if self.command == "POST" and preset_id is None:
-            data = self.body(("presetId", "question"), ("conversationId", "files", "remember", "memoryGrant"))
+            data = self.body(("presetId", "question"), ("conversationId", "files", "remember", "memoryGrant", "requestId"))
             self.json(201, service.turn(mycelium_id, data))
             return
         raise KeyError(target.path)
@@ -562,6 +562,13 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     data = self.body((), ("yolo",))
                     self.json(200, write_settings(root, yolo=bool(data.get("yolo"))))
+                return
+            progress = re.fullmatch(r"/api/simple-chat/activity/([a-f0-9-]{36})", target.path)
+            if progress and self.command == "GET":
+                active = self.server.library.personal_ai()
+                if not active:
+                    raise KeyError(target.path)
+                self.json(200, self.server.simple_chat.activity(active["id"], progress[1]))
                 return
             preview = re.fullmatch(r"/api/attachments/([a-f0-9]{24})/image", target.path)
             if preview and self.command == "GET":

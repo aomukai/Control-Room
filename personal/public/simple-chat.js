@@ -75,28 +75,86 @@
     if (bar) bar.dataset.state = state || "ready";
   }
 
-  function renderSources(sources) {
-    if (!Array.isArray(sources) || !sources.length) return null;
-    const list = document.createElement("ul");
-    list.className = "chat-sources";
-    const label = document.createElement("li");
-    label.className = "chat-sources-label";
-    label.textContent = "Sources";
-    list.append(label);
-    for (const source of sources) {
-      const item = document.createElement("li");
-      const link = document.createElement("a");
-      link.href = source.url;
-      link.textContent = source.title || source.url;
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-      item.append(link);
-      list.append(item);
-    }
-    return list;
+  function disclosure(label, list) {
+    const panel = document.createElement("details");
+    panel.className = "chat-web";
+    const summary = document.createElement("summary");
+    summary.textContent = `${label} (${list.childElementCount})`;
+    panel.append(summary, list);
+    return panel;
   }
 
-  function renderBlock(title, text, className, created, sources) {
+  function renderSources(sources) {
+    if (!Array.isArray(sources)) return null;
+    const list = document.createElement("ol");
+    for (const source of sources) {
+      if (typeof source?.url !== "string") continue;
+      let url;
+      try { url = new URL(source.url); } catch { continue; }
+      if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) continue;
+      const item = document.createElement("li");
+      const link = document.createElement("a");
+      link.href = url.href;
+      link.title = url.href;
+      link.textContent = source.title || url.href;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      const kind = source.opened === true ? (source.truncated ? "Opened · excerpt" : "Opened")
+        : source.opened === false ? "Search result only" : "";
+      item.append(link, ` · ${url.host}${kind ? ` · ${kind}` : ""}`);
+      list.append(item);
+    }
+    return list.childElementCount ? disclosure("Sources", list) : null;
+  }
+
+  const actions = { search: "Searching", fetch: "Fetching", check: "Checking" };
+  const results = { running: "In progress", ok: "Done", empty: "No results", failed: "Failed" };
+
+  function renderActivity(events) {
+    if (!Array.isArray(events) || !events.length) return null;
+    const list = document.createElement("ul");
+    for (const event of events) {
+      const item = document.createElement("li");
+      const count = Number.isInteger(event.count) ? ` (${event.count})` : "";
+      item.textContent = `${actions[event.kind]}: ${event.label} — ${results[event.status]}${count}`;
+      list.append(item);
+    }
+    return disclosure("Web activity", list);
+  }
+
+  function watchActivity(requestId, token, signal) {
+    const box = element("simple-chat-history");
+    let panel, previous, timer;
+    async function poll() {
+      if (signal.aborted || token !== generation) return;
+      try {
+        const { events } = await request(`/api/simple-chat/activity/${requestId}`, { signal });
+        if (signal.aborted || token !== generation) return;
+        const snapshot = JSON.stringify(events);
+        if (events?.length && snapshot !== previous) {
+          const running = events.findLast(event => event.status === "running");
+          setStatus(running ? `${actions[running.kind]}...` : "Thinking...", "busy");
+          const pinned = box.scrollHeight - box.scrollTop - box.clientHeight < 24;
+          const next = renderActivity(events);
+          if (panel) {
+            panel.querySelector("summary").textContent = next.querySelector("summary").textContent;
+            panel.lastElementChild.replaceWith(next.lastElementChild);
+          } else {
+            panel = next;
+            panel.open = true;
+            box.append(panel);
+          }
+          if (pinned) box.scrollTop = box.scrollHeight;
+          previous = snapshot;
+        }
+      } catch { /* Activity is optional; registration can race the first GET. */ }
+      if (!signal.aborted && token === generation) timer = setTimeout(poll, 750);
+    }
+    timer = setTimeout(poll, 300);
+    signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+  }
+
+  function renderBlock(title, text, className, created, sources, webActivity) {
     const container = document.createElement("div");
     container.className = className;
     const heading = document.createElement("h3");
@@ -117,6 +175,8 @@
     if (window.Markdown) window.Markdown.renderInto(content, text);
     else content.textContent = text;
     container.append(heading, content);
+    const activity = renderActivity(webActivity);
+    if (activity) container.append(activity);
     const sourcesNode = renderSources(sources);
     if (sourcesNode) container.append(sourcesNode);
     return container;
@@ -129,7 +189,7 @@
     for (const turn of active.turns) {
       const isUser = turn.role === "user";
       box.append(renderBlock(isUser ? "You" : label, turn.text,
-        isUser ? "chat-message user" : "chat-message assistant", turn.created, turn.sources));
+        isUser ? "chat-message user" : "chat-message assistant", turn.created, turn.sources, turn.webActivity));
     }
     box.scrollTop = box.scrollHeight;
   }
@@ -356,10 +416,12 @@
     const controller = new AbortController();
     active.controller = controller;
     setBusy(true);
-    setStatus(card.internet === false ? "Thinking..." : "Searching...", "busy");
+    setStatus("Thinking...", "busy");
     try {
+      const requestId = crypto.randomUUID();
+      watchActivity(requestId, token, controller.signal);
       const data = await request(base(), {
-        body: { presetId: card.id, conversationId: selection,
+        body: { presetId: card.id, requestId, conversationId: selection,
           question: question.trim() ? question : "Please see the attached files.", files: resolved.files,
           remember: active.remember, memoryGrant: window.memoryGrantFor?.({ presetId: card.id }) },
         signal: controller.signal,
@@ -383,6 +445,7 @@
         if (err.name !== "AbortError") show("simple-chat-error", err.message);
       }
     } finally {
+      controller.abort(); // Stop activity polling, including any outstanding GET.
       if (token === generation) {
         active.controller = null;
         setBusy(false);
