@@ -35,7 +35,8 @@ class RecallTools:
         for tool in TOOLS
     ]
 
-    def __init__(self, library, scope, on_recall, *, permitted=None):
+    def __init__(self, library, scope, on_recall, *, permitted=None, recent=None):
+        self.recent = recent
         self.library = library
         self.scope = scope
         self.on_recall = on_recall
@@ -50,7 +51,7 @@ class RecallTools:
             query = arguments["query"]
             if query != "":
                 query = clean_text(query, label="Search query", max_bytes=1024)
-            matches = self.library.memories(self.scope, query, limit=4)
+            matches = self.recent() if self.recent and not query else self.library.memories(self.scope, query, limit=4)
             self.on_recall([row["id"] for row in matches])
             return {"memories": memory_excerpts(matches)}
         if name == "inspect_memory" and set(arguments) == {"id"}:

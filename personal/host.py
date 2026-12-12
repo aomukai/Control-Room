@@ -311,6 +311,27 @@ class Handler(BaseHTTPRequestHandler):
             return True
         return False
 
+    def _memory_destination(self, route, card_id):
+        runtime = clean_text(route.get("runtimeId"), label="Runtime", max_bytes=64)
+        provider = route.get("provider", "configured")
+        if provider not in ("configured", "chatgpt-plan", "openai-compatible"):
+            raise InputError("Choose an available provider.")
+        from acp_runtime import omp_card
+        if card_id and omp_card(route):
+            agent = self.server.agents.card_runtime(route, required=False)
+            destination = agent.memory_destination("configured")
+        elif provider == "openai-compatible":
+            try:
+                destination = ("openai-compatible", self.server.openai_providers.label(runtime))
+            except InputError:
+                raise InputError("Choose a configured OpenAI-compatible provider.") from None
+        else:
+            try:
+                destination = self.server.agents.memory_destination(runtime, provider)
+            except ValueError as error:
+                raise InputError(str(error)) from error
+        return destination
+
     def memory_access(self, action):
         access = self.server.library.memory_access
         if action == "release":
@@ -331,24 +352,7 @@ class Handler(BaseHTTPRequestHandler):
             route = self.server.presets.get(card_id)
         else:
             route = data
-        runtime = clean_text(route.get("runtimeId"), label="Runtime", max_bytes=64)
-        provider = route.get("provider", "configured")
-        if provider not in ("configured", "chatgpt-plan", "openai-compatible"):
-            raise InputError("Choose an available provider.")
-        from acp_runtime import omp_card
-        if card_id and omp_card(route):
-            agent = self.server.agents.card_runtime(route, required=False)
-            destination = agent.memory_destination("configured")
-        elif provider == "openai-compatible":
-            try:
-                destination = ("openai-compatible", self.server.openai_providers.label(runtime))
-            except InputError:
-                raise InputError("Choose a configured OpenAI-compatible provider.") from None
-        else:
-            try:
-                destination = self.server.agents.memory_destination(runtime, provider)
-            except ValueError as error:
-                raise InputError(str(error)) from error
+        destination = self._memory_destination(route, card_id)
         if action == "choose" and (destination is None or data["destination"] != destination[0]):
             raise InputError("The destination changed. Select this core again to review the new destination.")
         if destination is None:
@@ -475,7 +479,11 @@ class Handler(BaseHTTPRequestHandler):
             raise InputError("Refresh Control Room to start a new conversation without erasing this one.")
         if self.command == "POST" and preset_id is None:
             data = self.body(("presetId", "question"), ("conversationId", "files", "remember", "memoryGrant", "requestId"))
-            self.json(201, service.turn(mycelium_id, data))
+            def allowed(preset):
+                destination = self._memory_destination(preset, preset["id"])
+                return destination is None or self.server.library.memory_access.allowed(
+                    destination[0], data.get("memoryGrant"), card_id=preset["id"])
+            self.json(201, service.turn(mycelium_id, data, allowed=allowed))
             return
         raise KeyError(target.path)
 

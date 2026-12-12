@@ -52,6 +52,7 @@
   // changes the card's stored Ask/On/Off choice, and it resets on New conversation.
   function setRemember(on) {
     active.remember = Boolean(on);
+    if (!active.sending) setStatus("Ready", "ready");
     const button = element("simple-chat-remember");
     if (!button) return;
     button.classList.toggle("is-on", active.remember);
@@ -61,8 +62,8 @@
     button.disabled = active.remember;
     button.textContent = active.remember ? "\uD83D\uDD12 Remember: On" : "Remember: Off";
     button.title = active.remember
-      ? "Remembered for this session \u2014 an active chat stays in memory once remembered, so it can't be switched off mid-session."
-      : "Turn on to remember this conversation in memory";
+      ? "Mycelium native: each message starts fresh, with memory recall instead of chat history. Locked on for this session."
+      : "Using conventional chat history. Turn on to use Mycelium for future exchanges.";
   }
 
   // One simple status at a time in the slim bar above the composer:
@@ -71,7 +72,7 @@
   function setStatus(text, state) {
     const bar = element("simple-chat-statusbar");
     const label = element("simple-chat-status");
-    if (label) label.textContent = text;
+    if (label) label.textContent = text === "Ready" && active.remember ? "Ready · Mycelium native" : text;
     if (bar) bar.dataset.state = state || "ready";
   }
 
@@ -128,8 +129,11 @@
     async function poll() {
       if (signal.aborted || token !== generation) return;
       try {
-        const { events } = await request(`/api/simple-chat/activity/${requestId}`, { signal });
+        const { events, waitingForMemory } = await request(`/api/simple-chat/activity/${requestId}`, { signal });
         if (signal.aborted || token !== generation) return;
+        if (waitingForMemory) setStatus("Waiting for Mycelium to save the last exchange…", "busy");
+        else if (previous === "waiting") setStatus("Thinking...", "busy");
+        if (waitingForMemory) previous = "waiting";
         const snapshot = JSON.stringify(events);
         if (events?.length && snapshot !== previous) {
           const running = events.findLast(event => event.status === "running");
@@ -428,6 +432,7 @@
       });
       if (token !== generation) return;
       selection = data.conversationId;
+      if (data.memoryWarning) show("simple-chat-error", "Reply saved to chat, but Mycelium capture failed. The next turn may lack context.");
       active.turns = data.turns;
       const first = active.turns.find(({ role }) => role === "user");
       const description = savedConversations.find(({ id }) => id === selection)?.title;

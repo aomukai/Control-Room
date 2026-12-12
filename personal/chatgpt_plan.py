@@ -233,7 +233,7 @@ class ChatGPTPlan:
                 raise ValueError("Choose a reasoning effort advertised by the selected Codex model.")
 
     def ask(self, model, question, memories, *, history, token, account=None, identity=None, recall=None, content=None,
-            web_tools=None, web_call=None, web_disabled=False):
+            web_tools=None, web_call=None, web_disabled=False, session_note=None):
         """Return the visible reply and the exact items to append for this turn."""
         web = _web_functions(web_tools, web_call)
         anchor = identity_anchor(identity)
@@ -247,7 +247,7 @@ class ChatGPTPlan:
         recall = recall if anchor else None
         with self._lock:
             thresholds = self._cache[3] if self._cache and self._cache[0] == account else {}
-        prefix = _input_history(history)
+        prefix = [] if session_note else _input_history(history)
         payload = {
             "model": model,
             "instructions": anchor or (
@@ -264,6 +264,9 @@ class ChatGPTPlan:
                 "type": "compaction", "compact_threshold": thresholds.get(model, DEFAULT_COMPACT_THRESHOLD),
             }],
         }
+        if session_note:
+            payload.pop("context_management", None)
+            payload["instructions"] += "\n" + session_note
         if recall is not None:
             payload["tools"] = [{
                 "type": "namespace", "name": "mind_memory", "description": "Read this mind's saved memories.",
