@@ -1,0 +1,123 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const src = require('node:fs').readFileSync(`${__dirname}/../public/native.js`, 'utf8');
+const part = (a, b) => src.slice(src.indexOf(a), src.indexOf(b, src.indexOf(a)));
+const flush = () => new Promise(resolve => setImmediate(resolve));
+
+async function fixture() {
+  const nodes = {}, timers = new Map(), prefs = new Map(), starts = [], checks = [];
+  const element = id => nodes[id] ??= { addEventListener(type, fn) { this[type] = fn; } };
+  const view = { key: 'card', base: '/native', available: true, workspaceId: 'w', supportsRollover: true };
+  const state = { queued: [], turns: [], draft: '', approvals: new Map() };
+  const ctx = vm.createContext({
+    AbortController, element, nativeView: view, mode: 'files-view', workspaceView: { id: 'w' },
+    document: element('doc'), window: Object.assign(element('win'), {
+      authorizeMemoryDestination: async () => ({ accepted: true }),
+      activateMemoryDestination() {}, memoryGrantFor: () => ctx.grant,
+    }),
+    localStorage: { getItem: k => prefs.get(k) ?? null, setItem: (k,v) => prefs.set(k,v) },
+    terminalStatuses: new Set(['completed','failed']), currentConversation: () => state,
+    show(id, text) { element(id).text = text; }, refreshNativeControls() {},
+    setTimeout(fn, ms) { timers.set(fn, ms); return fn; }, clearTimeout(fn) { timers.delete(fn); },
+    nativeMemoryRoute() {}, bindingBody: () => ({ memoryGrant: ctx.grant }),
+    storeNativeState() {}, nativeDraftKey() {}, savedNativeDrafts: new Map(), displayAttachmentNote: () => '',
+    renderNativeScope() {}, loadNativeHistory() {}, reconcileNativeTranscript() {},
+    request: async (url, { body }) => {
+      if (url === '/native/start') {
+        starts.push(body);
+        if (ctx.failStart) throw Object.assign(new Error('Resume rejected'), { status: 404 });
+        return { conversationId: 'chat', sessionId: `t${starts.length}` };
+      }
+      checks.push([url, body.workspaceId]);
+      if (ctx.fail) throw new Error('Offline');
+      return { ready: ctx.ready ?? false };
+    }, pollNative() {},
+  });
+  vm.runInContext(part('const rolloverPrefs', 'function changeNativeScope') +
+    part('function turnRunning', 'async function steerNativeTurn') +
+    part('function applyNativeEvent', 'function showLatestAnswer') +
+    part('async function startNativeTurn', 'element("native-stop").addEventListener'), ctx);
+  ctx.renderRolloverPreference(view);
+  await ctx.startNativeTurn(view, state, 'hello');
+  state.draft = 'unsent';
+  state.turns[0].answer = 'done';
+  const event = (stage, turnId = 't1') => ctx.applyNativeEvent(view, state, { type: 'rollover', stage, turnId, used: 20, size: 80 });
+  async function finish(status = 'completed') {
+    event('checkpoint');
+    state.status = status;
+    ctx.finishRollover(view, state);
+    ctx.dispatchQueuedTurn(view, state);
+    await flush();
+  }
+  async function tick(n) {
+    for (let i = 0; i < n && timers.size; i++) {
+      const [[fn, delay]] = timers;
+      assert.equal(delay, 1000);
+      timers.delete(fn); fn(); await flush();
+    }
+  }
+  return { ctx, element, view, state, starts, checks, event, finish, tick };
+}
+
+test('live checkpoint waits for readiness then five seconds; preserves chat and draft', async () => {
+  const f = await fixture();
+  assert.equal(f.starts[0].rollover, true);
+  f.event('offered');
+  assert.match(f.element('native-rollover-status').text, /20 \/ 80/);
+  assert.equal(f.checks.length, 0);
+  await f.finish(); await f.tick(6);
+  assert.deepEqual(f.checks[0], ['/native/t1/rollover', 'w']);
+  f.ctx.ready = true; await f.tick(1);
+  assert.match(f.element('native-rollover-status').text, /5s/);
+  await f.tick(4); assert.equal(f.starts.length, 1);
+  await f.tick(3); assert.equal(f.starts.length, 2);
+  assert.equal(f.starts[1].resumeFrom, 't1');
+  assert.equal(f.starts[1].question, 'Resume from your verified checkpoint.');
+  assert.equal(f.starts[1].conversationId, 'chat');
+  assert.equal(f.state.draft, 'unsent'); assert.equal(f.state.turns[0].answer, 'done');
+});
+
+test('real queue wins in FIFO order without resume', async () => {
+  const f = await fixture();
+  f.state.queued.push({ question: 'one' }, { question: 'two' });
+  await f.finish(); await f.finish();
+  assert.deepEqual(f.starts.map(b => b.question), ['hello', 'one', 'two']);
+  assert.equal(f.checks.length, 0); assert.equal(f.state.draft, 'unsent');
+});
+
+for (const scenario of ['cancel','hidden','changed','replay','failed','denied','grant','offline','mismatch','mode']) {
+  test(`no auto-resume: ${scenario}`, async () => {
+    const f = await fixture(); f.ctx.ready = true;
+    if (scenario === 'replay') delete f.view.rolloverJob;
+    if (scenario === 'offline') f.ctx.fail = true;
+    if (scenario === 'mismatch') f.event('checkpoint', 'wrong');
+    await f.finish(scenario === 'failed' ? 'failed' : 'completed');
+    if (scenario === 'cancel') f.element('native-rollover-cancel').click();
+    if (scenario === 'hidden') { f.ctx.document.hidden = true; f.ctx.document.visibilitychange(); f.ctx.document.hidden = false; }
+    if (scenario === 'changed') f.ctx.nativeView = { ...f.view };
+    if (scenario === 'mode') f.ctx.mode = 'workbench';
+    if (scenario === 'denied') f.ctx.window.authorizeMemoryDestination = async () => ({ accepted: false });
+    if (scenario === 'grant') f.ctx.grant = 'changed';
+    await f.tick(8);
+    assert.equal(f.starts.length, 1); assert.equal(f.state.turns[0].answer, 'done');
+    if (['offline','denied','grant','mismatch'].includes(scenario)) assert.ok(f.state.error);
+  });
+}
+
+test('resume rejection leaves completed transcript, error and draft', async () => {
+  const f = await fixture(); f.ctx.ready = f.ctx.failStart = true;
+  await f.finish(); await f.tick(10);
+  assert.equal(f.starts.length, 2); assert.equal(f.state.error, 'Resume rejected');
+  assert.equal(f.state.turns.length, 1); assert.equal(f.state.draft, 'unsent');
+});
+
+test('toggle is binding-specific, persisted and disabled outside workspace OMP', async () => {
+  const f = await fixture(); const box = f.element('native-rollover');
+  box.checked = false; box.change({ target: box });
+  f.ctx.renderRolloverPreference({ ...f.view, key: 'manual' }); assert.equal(box.checked, true);
+  f.ctx.renderRolloverPreference(f.view); assert.equal(box.checked, false);
+  f.ctx.renderRolloverPreference({ ...f.view, supportsRollover: false }); assert.equal(box.disabled, true);
+  f.ctx.renderRolloverPreference({ key: 'workbench', supportsRollover: false });
+  assert.equal(f.element('native-rollover-label').hidden, true);
+});

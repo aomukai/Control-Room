@@ -114,7 +114,7 @@ class OmpCatalog:
                 settings = self.settings(name, provider, [model], selector)
                 row = {"id": key, "name": f"Oh My Pi · {model.get('name') or model['id']}"[:64],
                        "command": "omp", "args": ["acp"], "modelBinding": [selector, base], "settings": settings}
-                metadata = {"family": "oh-my-pi", "modelProvider": name, "model": model["id"], "endpoint": public_url,
+                metadata = {"family": "oh-my-pi", "modelProvider": name, "model": model["id"], "endpoint": public_url, "contextWindow": model.get("contextWindow"),
                             "recallLocal": public_url is not None and endpoint.hostname in ("127.0.0.1", "::1", "localhost")}
                 if selector == self.selectors[0]:
                     result.append(({**row, "id": "oh-my-pi"}, {**metadata, "aliasFor": key}))
@@ -153,7 +153,7 @@ class OmpCatalog:
                 runtime_id = "omp-model-" + sha256(selector.encode()).hexdigest()[:24]
                 provider = {"baseUrl": base, "api": "openai-completions"}
                 metadata = {"family": "oh-my-pi", "modelProvider": entry["name"], "model": model_id,
-                            "endpoint": base, "recallLocal": False}
+                            "endpoint": base, "recallLocal": False, "contextWindow": DEFAULT_MODEL["contextWindow"]}
                 if key:
                     provider["apiKey"] = KEY_ENV
                     metadata["env"] = {KEY_ENV: key}

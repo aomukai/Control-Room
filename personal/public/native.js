@@ -243,7 +243,108 @@ function layoutNativeFields(inIDE) {
 
 }
 
+// Only a live /start can arm a rollover. Never reconstruct this from history.
+const rolloverPrefs = new Map();
+function renderRolloverPreference(view) {
+  const box = element("native-rollover");
+  element("native-rollover-label").hidden = !view.workspaceId;
+  box.disabled = !view.supportsRollover;
+  show("native-rollover-support", box.disabled ? "(requires Oh My Pi or Codex)" : "");
+  view.rolloverKey = `control-room.rollover.${view.key}`;
+  let enabled = rolloverPrefs.get(view.rolloverKey) ?? true;
+  try {
+    const saved = localStorage.getItem(view.rolloverKey);
+    if (saved !== null) enabled = saved === "1";
+  } catch { /* session preference */ }
+  box.checked = view.rollover = view.supportsRollover && enabled;
+}
+
+function cancelRollover(view = nativeView) {
+  const job = view?.rolloverJob;
+  if (!job) return;
+  view.rolloverJob = null;
+  clearTimeout(job.timer);
+  job.controller.abort();
+  if (view === nativeView) element("native-rollover-banner").hidden = true;
+}
+
+element("native-rollover").addEventListener("change", ({ target }) => {
+  const view = nativeView;
+  if (!view?.supportsRollover) return;
+  view.rollover = target.checked;
+  if (!view.rollover) cancelRollover();
+  rolloverPrefs.set(view.rolloverKey, view.rollover);
+  try { localStorage.setItem(view.rolloverKey, view.rollover ? "1" : "0"); } catch { /* session only */ }
+});
+element("native-rollover-cancel").addEventListener("click", () => cancelRollover());
+document.addEventListener("visibilitychange", () => { if (document.hidden) cancelRollover(); });
+window.addEventListener("pagehide", () => cancelRollover());
+window.addEventListener("storage", (event) => {
+  if (nativeView && event.key === nativeView.rolloverKey) {
+    cancelRollover();
+    renderRolloverPreference(nativeView);
+  }
+});
+
+function rolloverStatus(text) {
+  show("native-rollover-status", text);
+  element("native-rollover-banner").hidden = false;
+}
+
+function liveRollover(view, state, job) {
+  return job && view.rolloverJob === job && view === nativeView && currentConversation() === state
+    && mode === "files-view" && !document.hidden && view.available && view.rollover
+    && workspaceView?.id === view.workspaceId && state.conversationId === job.conversationId
+    && state.sessionId === job.turnId && !state.needsTranscript && !state.stopping
+    && !state.sending && !state.queued.length && !state.error;
+}
+
+function finishRollover(view, state) {
+  const job = view.rolloverJob;
+  if (!job?.checkpoint || state.status !== "completed" || !liveRollover(view, state, job)) {
+    cancelRollover(view);
+    return;
+  }
+  if (job.waiting) return;
+  job.waiting = true;
+  rolloverStatus("Waiting for Mycelium to verify the checkpoint…");
+  const deadline = Date.now() + 45000;
+  let seconds = 5;
+  function countdown() {
+    if (view.rolloverJob !== job) return;
+    if (!liveRollover(view, state, job) || turnRunning(state)) return cancelRollover(view);
+    if (seconds === 0) {
+      rolloverStatus("Checking permission to resume…");
+      startNativeTurn(view, state, "Resume from your verified checkpoint.", { resumeFrom: job.turnId });
+      return;
+    }
+    rolloverStatus(`Checkpoint verified. Resuming in this chat in ${seconds--}s…`);
+    job.timer = setTimeout(countdown, 1000);
+  }
+  async function check() {
+    if (view.rolloverJob !== job) return;
+    if (!liveRollover(view, state, job)) return cancelRollover(view);
+    try {
+      const result = await request(`${view.base}/${encodeURIComponent(job.turnId)}/rollover`, {
+        body: { workspaceId: view.workspaceId }, signal: job.controller.signal,
+      });
+      if (view.rolloverJob !== job) return;
+      if (result.ready === true) countdown();
+      else if (Date.now() >= deadline) throw new Error("Checkpoint still pending after 45 seconds.");
+      else if (result.ready === false) job.timer = setTimeout(check, 1000);
+      else throw new Error("Invalid checkpoint response.");
+    } catch (error) {
+      if (view.rolloverJob !== job) return;
+      cancelRollover(view);
+      state.error = `Auto-resume stopped: ${error.message}`;
+      refreshNativeControls(state);
+    }
+  }
+  check();
+}
+
 function changeNativeScope() {
+  cancelRollover();
   layoutNativeFields(false);
   element("native-editor-context").hidden = nativeMode !== "files-view";
   element("native-context-kind").value = "none";
@@ -292,9 +393,11 @@ function changeNativeScope() {
   nativeView = {
     key, base: `${activeView.base}/native`, workspaceId, runtimeId, model,
     available: Boolean(runtime && runtime.available !== false && modelAvailable),
+    supportsRollover: Boolean(workspaceId && (runtimeId === "codex" || runtime?.family === "oh-my-pi" || preset?.cli === "oh-my-pi" || runtimeId?.startsWith("omp-model-"))),
     presetId: preset?.id, effort: preset?.effort || null, cardRoute,
     identityId: activeView.identity?.id || null, mindName: mindDisplayName(), controller: new AbortController(),
   };
+  renderRolloverPreference(nativeView);
   const isWorkbenchChat = nativeMode === "chat-workbench";
   const scopeLabel = isWorkbenchChat
     ? (preset?.name || "Chat")
@@ -603,7 +706,7 @@ new MutationObserver(() => {
 function refreshNativeControls(state) {
   const running = turnRunning(state);
   element("native-new").disabled = running && !state.needsTranscript;
-  element("native-stop").disabled = !running || !state.sessionId || state.status === "cancelling" || state.stopping;
+  element("native-stop").disabled = state.starting || !running || !state.sessionId || state.status === "cancelling" || state.stopping;
   element("native-send").disabled = state.needsTranscript || state.sending || state.starting || !nativeView.available;
   element("native-conversations").disabled = state.starting;
   element("native-question").readOnly = state.sending || !nativeView.available;
@@ -912,6 +1015,24 @@ function removeApproval(id) {
 
 function applyNativeEvent(view, state, event) {
   switch (event.type) {
+    case "rollover": {
+      const job = view.rolloverJob;
+      if (!job || job.turnId !== state.sessionId || view !== nativeView) break;
+      if (event.stage === "offered") {
+        const tier = Math.min(3, Math.floor(4 * event.used / event.size));
+        const next = tier === 3 ? "Safety buffer · checkpoint requested" : `Next decision at ${Math.ceil((tier + 1) * event.size / 4).toLocaleString()}`;
+        rolloverStatus(`Context ${event.used} / ${event.size} · ${next}`);
+      } else if (event.stage === "checkpoint") {
+        if (event.turnId !== job.turnId) {
+          cancelRollover(view);
+          state.error = "Auto-resume stopped: checkpoint turn mismatch.";
+          break;
+        }
+        job.checkpoint = true;
+        rolloverStatus("Checkpoint received. Waiting for the turn to finish…");
+      }
+      break;
+    }
     case "phase":
       state.phase = event.phase === "thinking" ? "Thinking…" : "Working…";
       break;
@@ -930,6 +1051,7 @@ function applyNativeEvent(view, state, event) {
       state.status = event.status;
       break;
     case "error":
+      cancelRollover(view);
       state.error = event.message;
       break;
     case "tool":
@@ -970,6 +1092,7 @@ function applyNativeEvent(view, state, event) {
       renderActivityStrip(state);
       break;
     case "capture":
+      if (event.state === "failed") cancelRollover(view);
       state.capture = event.state === "failed"
         ? (event.message || "Agent memory capture failed.")
         : "Memory capture queued. Check the saved transcript in ChatGPT & history for the result.";
@@ -1013,6 +1136,7 @@ async function pollNative(view) {
       state.pollError = "";
     }
     if (result.truncated) {
+      cancelRollover(view);
       state.error = "Some earlier agent events are unavailable.";
     }
     for (const event of result.events) applyNativeEvent(view, state, event);
@@ -1025,6 +1149,7 @@ async function pollNative(view) {
       state.approvals.clear();
       element("native-approvals").replaceChildren();
       reconcileNativeTranscript(view, state, sessionId);
+      finishRollover(view, state);
       dispatchQueuedTurn(view, state);
     }
     refreshNativeControls(state);
@@ -1034,6 +1159,7 @@ async function pollNative(view) {
       "Unknown turn for this conversation.",
     ].includes(error.serverMessage || error.message));
     if (missing) {
+      cancelRollover(view);
       state.sessionId = null;
       state.status = "";
       state.cursor = 0;
@@ -1086,6 +1212,7 @@ function nativeDraftKey(view, conversationId) {
 element("native-new").addEventListener("click", () => {
   const state = currentConversation();
   if (!state || turnRunning(state)) return;
+  cancelRollover();
   const fresh = newConversationState();
   const draftKey = nativeDraftKey(nativeView, null);
   fresh.draft = savedNativeDrafts.get(draftKey) || "";
@@ -1114,6 +1241,7 @@ element("native-form").addEventListener("submit", async (event) => {
     return;
   }
   if (state.sending || state.starting) return;
+  if (view.rolloverJob?.waiting) cancelRollover(view);
   const batch = nativeAttachments.items.slice();
   if (turnRunning(state) && !batch.length && event.submitter?.id !== "native-queue") {
     state.sending = true;
@@ -1183,11 +1311,15 @@ async function startWidgetChat(sourceWorkspaceId, description) {
   startNativeTurn(view, state, widgetTurnPrompt(description), { fresh: true });
 }
 
-async function startNativeTurn(view, previous, question, { editorContext, fresh = false, attachmentNote = "", queued = false } = {}) {
+async function startNativeTurn(view, previous, question, { editorContext, fresh = false, attachmentNote = "", queued = false, resumeFrom } = {}) {
+  const resumeJob = resumeFrom && view.rolloverJob;
+  if (resumeFrom && (!liveRollover(view, previous, resumeJob) || !resumeJob.waiting
+      || resumeJob.turnId !== resumeFrom || previous.status !== "completed" || turnRunning(previous))) return;
+  if (!resumeFrom) cancelRollover(view);
   let state = previous;
   previous.starting = true;
   previous.error = "";
-  if (!fresh) previous.capture = "";
+  if (!fresh && !resumeFrom) previous.capture = "";
   previous.turnTools = 0;
   previous.turnMemories = 0;
   previous.turnIn = null;
@@ -1204,7 +1336,14 @@ async function startNativeTurn(view, previous, question, { editorContext, fresh 
     const route = nativeMemoryRoute(view);
     const valid = () => nativeView === view && currentConversation() === previous
       && (mode === "files-view" || (mode === "chat-workbench" && workbenchAgent === "codex"));
-    const choice = await window.authorizeMemoryDestination(route, valid);
+    const consentCurrent = () => !resumeFrom || (liveRollover(view, previous, resumeJob)
+      && resumeJob.grant === window.memoryGrantFor(route));
+    if (!consentCurrent()) throw new Error("Auto-resume stopped: memory permission changed.");
+    const choice = await window.authorizeMemoryDestination(route, () => valid() && consentCurrent());
+    if (resumeFrom && (!choice.accepted || !consentCurrent())) {
+      if (view.rolloverJob === resumeJob) previous.error = "Auto-resume stopped: memory permission not confirmed.";
+      return;
+    }
     if (!valid() || !choice.accepted) {
       if (valid() && choice.remembered) {
         previous.error = "Memory lookups were canceled for this card. Reset its choice in Manage core cards to change it.";
@@ -1212,15 +1351,23 @@ async function startNativeTurn(view, previous, question, { editorContext, fresh 
       return;
     }
     window.activateMemoryDestination(route);
-    element("native-context-kind").value = "none";
+    if (!resumeFrom && !queued) element("native-context-kind").value = "none";
+    cancelRollover(view);
+    const rollover = Boolean(view.rollover && view.supportsRollover);
+    const binding = bindingBody(view);
+    const job = rollover && !document.hidden && mode === "files-view"
+      ? { controller: new AbortController(), grant: binding.memoryGrant } : null;
+    view.rolloverJob = job;
     const { conversationId, sessionId } = await request(`${view.base}/start`, {
       body: {
-        ...bindingBody(view),
+        ...binding, rollover, resumeFrom,
         conversationId: fresh ? undefined : previous.conversationId || undefined,
         editorContext,
         question: attachmentNote ? question + attachmentNote : question,
       },
     });
+    if (resumeFrom && (!sessionId || conversationId !== previous.conversationId)) throw new Error("Auto-resume conversation mismatch.");
+    if (job && conversationId && sessionId) Object.assign(job, { conversationId, turnId: sessionId });
     if (fresh) {
       if (previous.draft) savedNativeDrafts.set(nativeDraftKey(view, previous.conversationId), previous.draft);
       state = newConversationState();
@@ -1232,20 +1379,22 @@ async function startNativeTurn(view, previous, question, { editorContext, fresh 
     state.status = "queued";
     state.cursor = 0;
     state.replayAnswer = true;
-    if (!queued) state.draft = "";
+    if (!queued && !resumeFrom) state.draft = "";
     savedNativeDrafts.delete(nativeDraftKey(view, conversationId));
     state.startedAt = Date.now();
     const displayNote = view.workspaceId ? displayAttachmentNote(attachmentNote) : "";
     state.turns.push({ question: question + displayNote, answer: "", speaker: view.mindName, created: new Date(state.startedAt).toISOString() });
     return true;
   } catch (error) {
-    if (error.status === 404) {
+    cancelRollover(view);
+    if (!resumeFrom && error.status === 404) {
       window.clearStaleWorkspace?.();
       state.error = "That workspace is no longer available. Choose a workspace to continue.";
     } else {
       state.error = error.message;
     }
   } finally {
+    if (resumeFrom && view.rolloverJob === resumeJob) cancelRollover(view);
     previous.starting = false;
     if (nativeView?.key === view.key && currentConversation() === state) {
       renderNativeScope();
@@ -1258,7 +1407,8 @@ async function startNativeTurn(view, previous, question, { editorContext, fresh 
 element("native-stop").addEventListener("click", async () => {
   const view = nativeView;
   const state = currentConversation();
-  if (!state?.sessionId || state.stopping || !turnRunning(state)) return;
+  if (!state?.sessionId || state.starting || state.stopping || !turnRunning(state)) return;
+  cancelRollover(view);
   state.stopping = true;
   state.error = "";
   refreshNativeControls(state);
@@ -1294,6 +1444,7 @@ document.addEventListener("workspace-change", () => {
   if (nativeMode === "files-view") changeNativeScope();
 });
 document.addEventListener("mode-change", () => {
+  if (mode !== "files-view") cancelRollover();
   if (!["files-view", "chat-workbench"].includes(mode) || nativeMode === mode) return;
   nativeMode = mode;
   renderNativeProviderControls();

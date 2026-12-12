@@ -15,6 +15,7 @@ from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
+import rollover
 from agent_sandbox import sandbox_command
 from yolo import yolo_enabled
 from assistant_provider import _split_inline_images, MAX_INLINE_IMAGE_BASE64
@@ -120,6 +121,56 @@ def _zvec_grep_mcp():
     except OSError:
         return None
     return {"type": "http", "name": "zvec_grep", "url": f"http://{host}:{port}/mcp", "headers": []}
+
+
+class _OmpUsage:
+    """ACP can emit usage only at agent_end. Sample the active root session,
+    never a subagent or another conversation. Ignore incomplete JSONL writes."""
+    def __init__(self, root, runtime, chat, sid):
+        self.root = root
+        self.parts = ("acp-profiles", runtime, chat, ".omp", "agent", "sessions", "--workspace--")
+        self.sid = sid
+        self.signature = None
+
+    def sample(self):
+        if not re.fullmatch(r"[a-f0-9-]{36}", self.sid or "") or any(
+                p in ("", ".", "..") or "/" in p for p in self.parts):
+            return None
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+        try:
+            fd = os.open(self.root, flags)
+            try:
+                for part in self.parts:
+                    nxt = os.open(part, flags, dir_fd=fd)
+                    os.close(fd)
+                    fd = nxt
+                names = [n for n in os.listdir(fd) if n.endswith("_" + self.sid + ".jsonl")]
+                if len(names) != 1:
+                    return None
+                file = os.open(names[0], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            finally:
+                os.close(fd)
+            try:
+                st = os.fstat(file)
+                sign = (st.st_ino, st.st_size, st.st_mtime_ns)
+                if self.signature == sign or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                    return None
+                offset = max(0, st.st_size - 512 * 1024)
+                data = os.pread(file, st.st_size - offset, offset)
+                self.signature = sign
+            finally:
+                os.close(file)
+            for line in reversed(data.split(b"\n")[int(bool(offset)):-1]):
+                if b'"usage"' not in line:
+                    continue
+                row = json.loads(line)
+                msg = row.get("message") or {}
+                if row.get("type") == "message" and msg.get("role") == "assistant":
+                    used = (msg.get("usage") or {}).get("totalTokens")
+                    return used if type(used) is int and used > 0 else None
+        except (OSError, ValueError, AttributeError, RecursionError):
+            pass
+        return None
 
 
 class ACPRuntime(Runtime):
@@ -288,6 +339,8 @@ class ACPRuntime(Runtime):
     def _run(self, session, command, question, excerpts):
         server = None
         permissions = {}
+        rollover_requests = {}
+        offered_tier = 0
         status = "failed"
         try:
             if self._cancel_before_turn(session):
@@ -303,12 +356,28 @@ class ACPRuntime(Runtime):
                 session.server = server
 
             def dispatch(message):
+                nonlocal offered_tier
                 method, params = message.get("method"), message.get("params") or {}
                 if not method:
                     return
                 with self._lock:
                     if method == "session/update" and session.started_turn and params.get("sessionId") == session.thread_id:
-                        self._update(session, params.get("update") or {})
+                        update = params.get("update") or {}
+                        self._update(session, update)
+                        if (update.get("sessionUpdate") == "usage_update" and session.status == "running"
+                                and not session.closing and getattr(session, "rollover_enabled", False)
+                                and session.workspace and session.path and self._approval_supported
+                                and session.steering_supported and self._uses_omp_memory_skill()):
+                            used, size = update.get("used"), update.get("size")
+                            level = rollover.tier(used, size)
+                            if level > offered_tier:
+                                # Skip crossed tiers, even on rejection. Never log an internal steer as user input.
+                                offered_tier = level
+                                rpc = server.request(SESSION_STEERING_METHOD, {
+                                    "sessionId": session.thread_id,
+                                    "prompt": [{"type": "text", "text": rollover.instruction(level, used, size)}],
+                                })
+                                rollover_requests[rpc] = (used, size)
                     elif method == "session/request_permission" and "id" in message:
                         options = {o.get("kind"): o.get("optionId") for o in params.get("options", []) if isinstance(o, dict)}
                         active = (session.started_turn and params.get("sessionId") == session.thread_id
@@ -379,7 +448,19 @@ class ACPRuntime(Runtime):
             parts = self._prompt_parts(session, question, excerpts)
             prompt = server.request("session/prompt", {"sessionId": session.thread_id, "prompt": parts})
             deadline = time.monotonic() + TURN_TIMEOUT
+            size = self.config.get("contextWindow")
+            meter = None
+            if (session.rollover_enabled and session.steering_supported and self._uses_omp_memory_skill()
+                    and type(size) is int and size > 0):
+                meter = _OmpUsage(self._data_root, self.config["id"], session.conversation, session.thread_id)
+            sample_at = 0
             while time.monotonic() < deadline:
+                if meter and time.monotonic() >= sample_at:
+                    sample_at = time.monotonic() + 1
+                    used = meter.sample()
+                    if used is not None:
+                        dispatch({"method": "session/update", "params": {"sessionId": session.thread_id,
+                                  "update": {"sessionUpdate": "usage_update", "used": used, "size": size}}})
                 self._checkpoint_capture(session)
                 with self._lock:
                     if session.closing:
@@ -405,6 +486,14 @@ class ACPRuntime(Runtime):
                         session.emit("steer", text=text, status="sent")
                 message = server.receive()
                 if message is None:
+                    continue
+                if "method" not in message and message.get("id") in rollover_requests:
+                    used, size = rollover_requests.pop(message["id"])
+                    result = message.get("result")
+                    if "error" not in message and isinstance(result, dict) and result.get("outcome") == "injected":
+                        with self._lock:
+                            session.rollover_offered = True
+                            session.emit("rollover", stage="offered", used=used, size=size)
                     continue
                 if "method" not in message and message.get("id") in session.steer_requests:
                     text = session.steer_requests.pop(message["id"])

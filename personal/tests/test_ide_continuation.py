@@ -1,0 +1,83 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase, skipUnless
+from unittest.mock import Mock
+from time import monotonic, sleep
+from tests.test_native_workbench import SOURCE
+from conversations import Conversations
+from memories import Library
+from native_runtime import Runtime
+
+
+@skipUnless((SOURCE/'mycelium/store.py').is_file(), 'requires Mycelium')
+class IdeContinuation(TestCase):
+    def test_live_usage(self):
+        from acp_runtime import _OmpUsage
+        with TemporaryDirectory() as tmp:
+            sid = 'b'*36
+            sample = _OmpUsage(tmp, 'agent', 'chat', sid)
+            folder = Path(tmp).joinpath(*sample.parts)
+            folder.mkdir(parents=True)
+            row = b'{"type":"message","message":{"role":"assistant","usage":{"totalTokens":32770}}}'
+            file = folder / ('date_' + sid + '.jsonl')
+            file.write_bytes(row)
+            self.assertIsNone(sample.sample())
+            file.write_bytes(row+b'\n')
+            self.assertEqual(sample.sample(), 32770)
+            self.assertIsNone(sample.sample())
+            other = folder / 'different.jsonl'
+            file.rename(other)
+            file.symlink_to(other)
+            self.assertIsNone(sample.sample())
+
+    def test_sealed_handoff(self):
+        with TemporaryDirectory() as tmp, TemporaryDirectory() as work:
+            lib = Library(Path(tmp), SOURCE)
+            scope = lib.start_personal_ai('TestMind')['id']
+            conv = Conversations(lib, Path(tmp))
+            try:
+                runtime = Runtime(tmp, conversations=conv)
+                runtime.memory_destination = lambda provider: None
+                runtime._run = Mock()
+                def start(text, chat=None, resume=None):
+                    result = runtime.start(scope, 'ws', work, chat, text, [], identity=lib.identity(scope),
+                                           rollover=True, resume_from=resume)
+                    turn = runtime._sessions[result['turnId']]
+                    turn.worker.join()
+                    return turn
+                first = start('original private transcript')
+                self.assertTrue(first.rollover_enabled)
+                first.started_turn = True
+                first.thread_id, first.turn_id = 'thread', 'turn'
+                with runtime._conversation_db() as db:
+                    db.execute('UPDATE conversations SET thread_id=? WHERE id=?', ('thread',first.conversation))
+                first.set_status('running')
+                server = Mock()
+                server.request.return_value = 9
+                usage = {'method':'thread/tokenUsage/updated', 'params':{'turnId':'turn','threadId':'thread',
+                         'tokenUsage':{'modelContextWindow':131072,'last':{'totalTokens':32768},'total':{'totalTokens':400000}}}}
+                for _ in range(2):
+                    runtime._dispatch(first, server, usage)
+                server.request.assert_called_once()
+                self.assertFalse(first.rollover_offered)
+                runtime._dispatch(first, server, {'id':9,'result':{'turnId':'turn'}})
+                self.assertTrue(first.rollover_offered)
+                first.remember_message('item', 'not repeated '*400+'\n[MYCELIUM_CHECKPOINT]\nObjective: test\nVerified: checked\nNext: run fixture',complete=True)
+                runtime._finish_capture(first,'completed')
+                first.set_status('completed')
+                with self.assertRaises(ValueError):
+                    runtime.rollover_ready(scope, first.id, 'wrong')
+                end = monotonic()+8
+                while not runtime.rollover_ready(scope,first.id,'ws')['ready']:
+                    self.assertLess(monotonic(),end)
+                    sleep(.05)
+                second = start('Resume from your verified checkpoint.', first.conversation, first.id)
+                self.assertEqual(first.conversation,second.conversation)
+                self.assertIsNone(second.thread_id)
+                self.assertIn('Next: run fixture',second.editor_context)
+                self.assertNotIn('not repeated',second.editor_context)
+                self.assertNotIn('private transcript',second.editor_context)
+                with self.assertRaises(ValueError):
+                    runtime.rollover_ready(scope,first.id,'ws')
+            finally:
+                conv.close()

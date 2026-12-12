@@ -519,6 +519,9 @@
                     </label>
                     <button type="button" id="native-new">New conversation</button>
                     <button type="button" id="native-stop" disabled>Stop</button>
+                    <label id="native-rollover-label" hidden title="Resume in this chat with fresh context after Mycelium verifies a checkpoint, unless canceled.">
+                      <input type="checkbox" id="native-rollover"> Adaptive rollover <span id="native-rollover-support"></span>
+                    </label>
                     <button type="button" id="native-yolo" aria-pressed="false" title="Approve every agent request automatically">Auto-approve: off</button>
                   </div>
                   <p class="error" id="native-runtime-error" role="alert"></p>
@@ -554,6 +557,10 @@
                       Context used <b id="native-strip-context-used">0</b><span class="strip-sep" aria-hidden="true">/</span><b id="native-strip-context-size">0</b><span id="native-strip-percent"></span>
                     </span>
                     <span class="strip-last" id="native-strip-last"></span>
+                  </div>
+                  <div id="native-rollover-banner" hidden>
+                    <span role="status" id="native-rollover-status"></span>
+                    <button type="button" id="native-rollover-cancel">Cancel auto-resume</button>
                   </div>
                   <div id="native-queued" aria-label="Queued follow-ups" hidden></div>
                   <form id="native-form" class="chat-input-container">

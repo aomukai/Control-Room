@@ -37,7 +37,7 @@ OPENAI_ROUTE = re.compile(r"/api/openai-providers(?:/([a-f0-9]{32}))?")
 EXPLORE_ROUTE = re.compile(r"/api/mycelia/([a-f0-9]{32})/memories/([^/]{1,2048})")
 WORKSPACE_ROUTE = re.compile(r"/api/workspaces/([a-zA-Z0-9_-]{1,128})/(files|file|search)")
 NATIVE_ROUTE = re.compile(
-    r"/api/mycelia/([a-f0-9]{32})/native/(start|history|([a-zA-Z0-9_-]{1,128})/(events|decide|cancel|steer))"
+    r"/api/mycelia/([a-f0-9]{32})/native/(start|history|([a-zA-Z0-9_-]{1,128})/(events|decide|cancel|steer|rollover))"
 )
 # Plain OpenAI-compatible chat bound to a core card (endpoint + model). POST a
 # turn to the collection; GET history by preset and optional conversation id.
@@ -402,7 +402,7 @@ class Handler(BaseHTTPRequestHandler):
             if action == "history":
                 data = self.body(("workspaceId",), options)
             else:
-                data = self.body(("workspaceId", "question"), options + ("conversationId", "editorContext"))
+                data = self.body(("workspaceId", "question"), options + ("conversationId", "editorContext", "rollover", "resumeFrom"))
             workspace_id = data["workspaceId"]
             if workspace_id is not None:
                 workspace_id = clean_text(workspace_id, label="Workspace ID", max_bytes=128)
@@ -428,6 +428,8 @@ class Handler(BaseHTTPRequestHandler):
                 clean_text(attachment["text"], label="Editor context", max_bytes=12 * 1024, strip=False)
                 editor_context = "User-attached editor context (quoted source):\n" + json.dumps(attachment, ensure_ascii=False)
             memories = [] if config["identity"] else self.server.library.memories(mycelium_id, _split_inline_images(question)[0], limit=4)
+            if "rollover" in data or "resumeFrom" in data:
+                config.update(rollover=data.get("rollover", False), resume_from=data.get("resumeFrom"))
             self.json(201, self.server.agents.start(runtime_id, mycelium_id, workspace_id, workspace_path, conversation_id,
                                          question, memories, editor_context=editor_context, **config))
             return
@@ -446,6 +448,9 @@ class Handler(BaseHTTPRequestHandler):
         elif operation == "cancel" and self.command == "POST":
             self.body()
             self.json(200, runtime.cancel(mycelium_id, session_id))
+        elif operation == "rollover" and self.command == "POST":
+            data = self.body(("workspaceId",))
+            self.json(200, runtime.rollover_ready(mycelium_id, session_id, data["workspaceId"]))
         elif operation == "steer" and self.command == "POST":
             data = self.body(("message",))
             self.json(200, runtime.steer(mycelium_id, session_id, data["message"]))
