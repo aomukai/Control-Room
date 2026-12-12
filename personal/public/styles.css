@@ -305,9 +305,16 @@ body { line-height: 1.55; }
 #native-history .answer-segment.markdown-body { white-space: normal; }
 #native-history .answer-segment pre { white-space: pre; overflow-x: auto; }
 #native-history .steer-note { background: color-mix(in srgb, var(--accent-color) 15%, transparent); border-left: 3px solid var(--accent-color); padding: .55rem .8rem; margin: .8rem 0; font-size: .94rem; color: var(--text-bright); overflow-wrap: anywhere; }
-#ide-card { max-width: min(18rem, 100%); min-width: 0; }
-.native-toolbar:has(#ide-card:not([hidden])) { flex-wrap: wrap; min-width: 0; }
-.native-toolbar:has(#ide-card:not([hidden]) option:checked:not([value=""])) :is(#native-runtime-control, #native-plan-control) { display: none; }
+/* Keep the Workbench layout intact; the IDE uses one responsive row. */
+.chat-header .ide-core, .ide-controls #native-plan-control, .ide-controls #native-runtime-control { display: none; }
+.ide-session, .ide-controls .native-toolbar { display: contents; }
+.native-actions.ide-controls { display: flex; align-items: center; gap: .45rem; flex-wrap: wrap; font-size: 12px; }
+.ide-controls .ide-field { display: flex; align-items: center; gap: .35rem; min-width: 0; color: var(--muted); margin: 0; }
+.ide-controls .ide-session { flex: 2 1 14rem; }
+.ide-controls .ide-core { flex: 1 1 10rem; }
+.ide-controls :is(select, #native-conversations) { min-width: 0; width: 0; flex: 1 1 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
+.ide-controls #native-scope { max-width: 9rem; }
+.ide-controls button { white-space: nowrap; }
 .attach-btn:hover, .attach-btn:focus-visible { border-color: var(--accent); }
 .actions .attach-btn { margin-right: auto; }
 .web-toggle { display: inline-flex; align-items: center; gap: .35rem; font-size: .82rem; color: var(--muted); cursor: pointer; user-select: none; flex: 0 0 auto; }

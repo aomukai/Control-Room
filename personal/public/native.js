@@ -77,6 +77,7 @@ function renderNativeProviderControls() {
   }
   runtime.value = preset?.runtimeId || (runtimeOptions.some(({ id }) => id === selectedRuntime) ? selectedRuntime : firstAvailable || "");
   runtime.disabled = !firstAvailable;
+  if (nativeMode === "files-view") window.refreshIdeCore?.();
   model.replaceChildren(nativeOption("", "Runtime default"),
     ...planModels.map(({id, name}) => {
       const option = nativeOption(id, `${name} · Using ChatGPT plan`);
@@ -224,7 +225,26 @@ function storeNativeState(key, state) {
   }
 }
 
+function layoutNativeFields(inIDE) {
+  const actions = element("native-new").parentElement;
+  const toolbar = element("ide-card").closest(".native-toolbar");
+  const scope = element("native-scope");
+  const header = element("native-heading").closest(".chat-header");
+  actions.classList.toggle("ide-controls", inIDE);
+  actions.querySelector(".ide-session span").classList.toggle("sr-only", !inIDE);
+  header.hidden = inIDE;
+  if (inIDE) {
+    actions.prepend(scope);
+    actions.insertBefore(toolbar, element("native-new"));
+  } else {
+    element("native-heading").parentElement.append(scope);
+    header.append(toolbar);
+  }
+
+}
+
 function changeNativeScope() {
+  layoutNativeFields(false);
   element("native-editor-context").hidden = nativeMode !== "files-view";
   element("native-context-kind").value = "none";
   show("native-history-error");
@@ -288,6 +308,7 @@ function changeNativeScope() {
   show("native-question-label", composerLabel);
   element("native-question").placeholder = composerLabel;
   element("native-panel").hidden = false;
+  if (!isWorkbenchChat) layoutNativeFields(true);
   renderNativeScope();
   nativeView.historyTask = loadNativeHistory(nativeView);
   if (!currentConversation().needsTranscript) pollNative(nativeView);
@@ -318,12 +339,21 @@ function bindingBody(view) {
 function showSavedNativeHistory(view, state) {
   const selector = element("native-conversations");
   const history = view.history || [];
-  const choices = history.map(({ id, title }) => nativeOption(id, title));
+  const choices = history.map(({ id, title }) => {
+    const runtime = runtimeOptions.find(({ id }) => id === view.runtimeId)?.name;
+    const prefix = runtime && `${runtime} · `;
+    const label = view.workspaceId && prefix && title.startsWith(prefix) ? title.slice(prefix.length) : title;
+    const entry = nativeOption(id, label);
+    entry.title = title;
+    return entry;
+  });
   if (state.conversationId && !history.some(({ id }) => id === state.conversationId)) {
     choices.unshift(nativeOption(state.conversationId, state.turns[0]?.question || "Current conversation"));
   }
   selector.replaceChildren(nativeOption("", "Unsaved conversation"), ...choices);
   selector.value = state.conversationId || "";
+  const selected = selector.selectedOptions[0];
+  selector.title = selected?.title || selected?.textContent || "";
 }
 
 async function loadNativeHistory(view) {

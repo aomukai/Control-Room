@@ -392,21 +392,34 @@
         return option(preset.id, preset.name + suffix, !available(preset));
       }));
     selector.value = current?.id || "";
-    ideCard.hidden = surface() !== "files-view";
-    if (!ideCard.hidden) {
-      ideCard.replaceChildren(option("", "Manual runtime"), ...presets.map((preset) => {
-        const reason = !preset.cli ? "Chat only" : !available(preset) ? "Unavailable" : "";
-        const entry = option(preset.id, `${preset.name} · ${reason || cliDisplayName(preset)}`, Boolean(reason));
-        entry.title = cardTooltip(preset);
-        return entry;
-      }));
-      ideCard.value = current?.id || "";
-      ideCard.title = current ? cardTooltip(current) : "Select a saved Workbench card or choose a runtime manually";
-    }
+    renderIdeCore();
     if (cardList) renderCards(current);
     show("core-preset-status", current
       ? available(current) ? "Matching sessions can resume." : "This core is unavailable. Choose another core."
       : "");
+  }
+
+  function renderIdeCore() {
+    const current = preference(surface());
+    ideCard.hidden = surface() !== "files-view";
+    if (!ideCard.hidden) {
+      const cards = document.createElement("optgroup");
+      cards.label = "Saved cores";
+      cards.append(...presets.map((preset) => {
+        const reason = !preset.cli ? "Chat only" : !available(preset) ? "Unavailable" : "";
+        const entry = option(preset.id, reason ? `${preset.name} (${reason})` : preset.name, Boolean(reason));
+        entry.title = preset.name;
+        return entry;
+      }));
+      const manual = document.createElement("optgroup");
+      manual.label = "Manual runtimes";
+      for (const runtime of runtimeOptions.filter(row => !row.aliasFor)) {
+        manual.append(option(`runtime:${runtime.id}`, runtime.name, runtime.available === false));
+      }
+      ideCard.replaceChildren(cards, manual);
+      ideCard.value = current?.id || `runtime:${element("native-runtime").value}`;
+      ideCard.title = current?.name || ideCard.selectedOptions[0]?.textContent || "Choose a core";
+    }
   }
 
   // ---- Free-canvas positioning + docking ---------------------------------------
@@ -1169,7 +1182,13 @@
       if (stillCurrent()) show("core-preset-error", error.message);
     }
   }
-  ideCard.addEventListener("change", () => choosePreset(ideCard.value));
+  window.refreshIdeCore = renderIdeCore;
+  ideCard.addEventListener("change", () => {
+    const value = ideCard.value;
+    if (!value.startsWith("runtime:")) return choosePreset(value);
+    renderIdeCore();
+    return selectManualNativeRoute(value.slice("runtime:".length), "");
+  });
   selector.addEventListener("change", () => choosePreset(selector.value));
   edit.addEventListener("change", () => editFields(edit.value));
 

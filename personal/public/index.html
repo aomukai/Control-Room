@@ -495,7 +495,7 @@
                     <p id="native-scope" class="project-context-badge"></p>
                   </div>
                   <div class="chat-header-agent native-toolbar">
-                    <select id="ide-card" aria-label="Workbench core card" hidden></select>
+                    <label class="ide-field ide-core">Core: <select id="ide-card" hidden></select></label>
                     <div id="native-runtime-control">
                       <label class="sr-only" for="native-runtime">Runtime</label>
                       <select id="native-runtime">
@@ -512,10 +512,11 @@
                 </header>
                 <div class="native-panel" id="native-panel" hidden>
                   <div class="actions native-actions">
-                    <label class="sr-only" for="native-conversations">Saved agent conversation</label>
+                    <label class="ide-field ide-session"><span class="sr-only">Session:</span>
                     <select id="native-conversations">
                       <option value="">Unsaved conversation</option>
                     </select>
+                    </label>
                     <button type="button" id="native-new">New conversation</button>
                     <button type="button" id="native-stop" disabled>Stop</button>
                     <button type="button" id="native-yolo" aria-pressed="false" title="Approve every agent request automatically">Auto-approve: off</button>
