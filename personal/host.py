@@ -563,6 +563,11 @@ class Handler(BaseHTTPRequestHandler):
                     data = self.body((), ("yolo",))
                     self.json(200, write_settings(root, yolo=bool(data.get("yolo"))))
                 return
+            preview = re.fullmatch(r"/api/attachments/([a-f0-9]{24})/image", target.path)
+            if preview and self.command == "GET":
+                image, mime = self.server.workspaces.attachment_image(preview[1], self.query(target, "name"))
+                self.respond(200, image, mime)
+                return
             if target.path == "/api/attachments" and self.command == "POST":
                 self.attachment()
                 return

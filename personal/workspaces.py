@@ -203,6 +203,30 @@ class Workspaces:
         finally:
             os.close(fd)
 
+    def attachment_image(self, key, name):
+        import re
+        if not re.fullmatch(r"[a-f0-9]{32}-[A-Za-z0-9._ -]{1,200}", name):
+            raise KeyError(name)
+        try:
+            with self.directory(key, (".control-room", "attachments")) as parent:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+                with os.fdopen(fd, "rb") as stream:
+                    info = os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        raise KeyError(name)
+                    data = stream.read(3 * 1024 * 1024 + 1)
+        except OSError as error:
+            raise KeyError(name) from error
+        if len(data) > 3 * 1024 * 1024:
+            raise KeyError(name)
+        for magic, mime in ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"),
+                            (b"GIF87a", "image/gif"), (b"GIF89a", "image/gif")):
+            if data.startswith(magic):
+                return data, mime
+        if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+            return data, "image/webp"
+        raise KeyError(name)
+
     def files(self, key, path=""):
         rows = []
         with self.directory(key, parts(path, allow_empty=True)) as parent, os.scandir(parent) as entries:

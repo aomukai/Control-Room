@@ -676,6 +676,58 @@ function latestAnswerTail(turn) {
   return answer.slice(last);
 }
 
+function nativeImageMessage(question, workspaceId) {
+  const marker = "[Attached files]\n";
+  const index = question.lastIndexOf(marker);
+  if (!workspaceId || index < 0) return { text: question, images: [] };
+  const images = [], remaining = [];
+  for (const line of question.slice(index + marker.length).split("\n")) {
+    const match = line.match(/^- (.+) \(image\/[^,]+, [^)]+\): .*\/\.control-room\/attachments\/([0-9a-f]{32}-[A-Za-z0-9._ -]+)$/);
+    if (match) images.push({ name: match[1], src: `/api/attachments/${workspaceId}/image?name=${encodeURIComponent(match[2])}` });
+    else if (line && !/^\[attached image: image\/[^\]]+\]$/.test(line)) remaining.push(line);
+  }
+  if (!images.length) return { text: question, images };
+  const text = question.slice(0, index).trimEnd() + (remaining.length ? `\n\n${marker}${remaining.join("\n")}` : "");
+  return { text, images };
+}
+
+function nativeImageRow(images) {
+  const row = document.createElement("div");
+  row.className = "sent-images";
+  for (const { name, src } of images) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.title = `View ${name}`;
+    const image = new Image();
+    image.alt = name;
+    image.loading = "lazy";
+    image.onerror = () => {
+      button.disabled = true;
+      button.textContent = `${name} · preview unavailable`;
+    };
+    image.src = src;
+    button.append(image);
+    button.onclick = () => {
+      const dialog = document.createElement("dialog");
+      dialog.className = "sent-image-preview";
+      dialog.setAttribute("aria-label", name);
+      const full = new Image();
+      full.alt = name;
+      full.src = src;
+      const close = document.createElement("button");
+      close.textContent = "Close";
+      close.type = "button";
+      dialog.append(close, full);
+      dialog.onclick = () => dialog.close();
+      dialog.onclose = () => dialog.remove();
+      document.body.append(dialog);
+      dialog.showModal();
+    };
+    row.append(button);
+  }
+  return row;
+}
+
 function addNativeTurn(turn) {
   const history = element("native-history");
   if (turn.steered !== undefined) {
@@ -683,7 +735,9 @@ function addNativeTurn(turn) {
     return;
   }
   if (turn.question !== undefined) {
-    const userBlock = block("You", turn.question, "chat-message user", "div", { markdown: true });
+    const { text, images } = nativeImageMessage(turn.question ?? "", nativeView?.workspaceId);
+    const userBlock = block("You", text, "chat-message user", "div", { markdown: true });
+    if (images.length) userBlock.querySelector("h3").after(nativeImageRow(images));
     appendChatTime(userBlock, turn.created, userBlock.querySelector("h3"));
     history.append(userBlock);
   }
@@ -1152,7 +1206,8 @@ async function startNativeTurn(view, previous, question, { editorContext, fresh 
     if (!queued) state.draft = "";
     savedNativeDrafts.delete(nativeDraftKey(view, conversationId));
     state.startedAt = Date.now();
-    state.turns.push({ question, answer: "", speaker: view.mindName, created: new Date(state.startedAt).toISOString() });
+    const displayNote = view.workspaceId ? attachmentNote.replace(/^!\[.*?\]\(data:image\/.*$/gm, "") : "";
+    state.turns.push({ question: question + displayNote, answer: "", speaker: view.mindName, created: new Date(state.startedAt).toISOString() });
     return true;
   } catch (error) {
     if (error.status === 404) {
