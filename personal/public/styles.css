@@ -220,6 +220,14 @@ dialog.sent-image-preview { max-width: 96vw; width: fit-content; padding: .5rem;
 .chat-input-container textarea { margin: 0 0 .4rem; min-height: 60px; max-height: 8rem; }
 .chat-input-actions { align-items: center; justify-content: space-between; }
 .chat-input-actions .status { margin: 0; }
+#native-form .chat-input-actions { flex-wrap: wrap; }
+#native-capture { flex: 1 1 8rem; min-width: 0; }
+.native-submit-actions { display: flex; gap: .35rem; margin-left: auto; }
+.native-submit-actions button { min-width: 4.5rem; }
+.native-submit-actions #native-send { background: #1268bd; border: 1px solid #3287dc; color: white; }
+.native-submit-actions #native-queue { background: #19456f; border: 1px solid #3976aa; color: white; }
+.native-submit-actions button:enabled:hover { filter: brightness(1.18); }
+.native-submit-actions button:disabled { opacity: .5; cursor: not-allowed; }
 .ai-tools-bar { justify-content: space-between; }
 .ai-tools-bar label { margin: 0; }
 .ai-scope-select { width: auto; }

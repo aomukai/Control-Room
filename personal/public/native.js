@@ -609,10 +609,15 @@ function refreshNativeControls(state) {
   element("native-question").readOnly = state.sending || !nativeView.available;
   element("native-context-kind").disabled = running;
   const followUp = running && nativeAttachments.items.length > 0;
-  element("native-send").textContent = followUp ? "Queue follow-up" : running ? "Steer"
-    : state.conversationId ? "Continue conversation" : "Send";
-  element("native-send").title = followUp ? "Attachments will be sent after the current turn finishes" : running
-    ? "Send into the running turn — it lands at the model's next step" : "";
+  const send = element("native-send");
+  const queue = element("native-queue");
+  queue.hidden = !running;
+  queue.disabled = !running || send.disabled;
+  queue.title = "Send after this turn finishes (Ctrl+Shift+Enter)";
+  send.disabled ||= followUp;
+  send.textContent = running ? "Steer" : state.conversationId ? "Continue conversation" : "Send";
+  send.title = followUp ? "Attachments require Queue" : running
+    ? "Send at the agent’s next step, or queue if unavailable (Ctrl+Enter)" : "Send (Ctrl+Enter)";
   setNativeStatus(state);
   syncNativeElapsedTimer();
   show("native-error", state.error);
@@ -620,7 +625,7 @@ function refreshNativeControls(state) {
   renderQueuedFollowUps(state, nativeView.workspaceId);
   show("native-capture", followUp ? "Files go with the next message, not into the running turn." : queued
     ? `${queued} message${queued > 1 ? "s" : ""} queued — will send when this turn finishes.`
-    : running ? "Sending steers the running turn — it lands at its next step."
+    : running ? "Steer at the next step · Queue for the next turn"
     : state.capture || "Exchanges are saved to memory.");
   renderActivityStrip(state);
 }
@@ -1110,7 +1115,7 @@ element("native-form").addEventListener("submit", async (event) => {
   }
   if (state.sending || state.starting) return;
   const batch = nativeAttachments.items.slice();
-  if (turnRunning(state) && !batch.length) {
+  if (turnRunning(state) && !batch.length && event.submitter?.id !== "native-queue") {
     state.sending = true;
     try {
       await steerNativeTurn(view, state, question);
@@ -1349,9 +1354,11 @@ nativeLatest.addEventListener("click", () => {
 
 element("native-question").addEventListener("keydown", (event) => {
   if (event.isComposing || event.keyCode === 229) return;
-  if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && !element("native-send").disabled) {
+  if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
     event.preventDefault();
-    if (!event.repeat) element("native-form").requestSubmit();
+    const queue = element("native-queue");
+    const button = !queue.hidden && (event.shiftKey || nativeAttachments.items.length) ? queue : element("native-send");
+    if (!event.repeat && !button.disabled) element("native-form").requestSubmit(button);
   }
 });
 element("runtime-rescan").addEventListener("click", () => loadNativeRuntimes());
