@@ -205,6 +205,9 @@ body[data-has-mind="false"] #mind-setup-heading { margin-bottom: 1.25rem; }
 @media (prefers-reduced-motion: reduce) { .native-activity-strip.is-running .strip-pulse { animation: none; opacity: .9; } }
 .chat-message.steered h3 { color: var(--accent-color); }
 #native-rollover-label:not([hidden]), #native-rollover-banner:not([hidden]) { display: flex; align-items: center; flex-wrap: wrap; gap: .35rem; margin: 0; font-size: 12px; }
+#native-ripcord[hidden] { display: none; }
+#native-ripcord:not(:disabled) { border-color: var(--accent); }
+#native-ripcord:disabled { cursor: progress; }
 #native-rollover-label input { width: auto; margin: 0; }
 #native-rollover-support { color: var(--muted); }
 #native-rollover-banner:not([hidden]) { flex: none; justify-content: space-between; padding: .4rem .65rem; background: var(--field); border-left: 3px solid var(--accent-color); }

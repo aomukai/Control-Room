@@ -37,7 +37,7 @@ OPENAI_ROUTE = re.compile(r"/api/openai-providers(?:/([a-f0-9]{32}))?")
 EXPLORE_ROUTE = re.compile(r"/api/mycelia/([a-f0-9]{32})/memories/([^/]{1,2048})")
 WORKSPACE_ROUTE = re.compile(r"/api/workspaces/([a-zA-Z0-9_-]{1,128})/(files|file|search)")
 NATIVE_ROUTE = re.compile(
-    r"/api/mycelia/([a-f0-9]{32})/native/(start|history|([a-zA-Z0-9_-]{1,128})/(events|decide|cancel|steer|rollover))"
+    r"/api/mycelia/([a-f0-9]{32})/native/(start|history|([a-zA-Z0-9_-]{1,128})/(events|decide|cancel|steer|rollover|ripcord))"
 )
 # Plain OpenAI-compatible chat bound to a core card (endpoint + model). POST a
 # turn to the collection; GET history by preset and optional conversation id.
@@ -448,6 +448,9 @@ class Handler(BaseHTTPRequestHandler):
         elif operation == "cancel" and self.command == "POST":
             self.body()
             self.json(200, runtime.cancel(mycelium_id, session_id))
+        elif operation == "ripcord" and self.command == "POST":
+            self.body()
+            self.json(200, runtime.request_ripcord(mycelium_id, session_id))
         elif operation == "rollover" and self.command == "POST":
             data = self.body(("workspaceId",))
             self.json(200, runtime.rollover_ready(mycelium_id, session_id, data["workspaceId"]))

@@ -1,0 +1,43 @@
+"""Submit an IDE handoff using only the current turn's loopback capability."""
+
+import argparse
+from http.client import HTTPConnection, HTTPException
+import json
+import os
+import re
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--objective", required=True)
+    parser.add_argument("--verified", required=True)
+    parser.add_argument("--outstanding", default="")
+    parser.add_argument("--next-action", required=True)
+    parser.add_argument("--blockers", default="")
+    fields = vars(parser.parse_args())
+    match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})(/[a-zA-Z0-9_-]{43})",
+                         os.environ.get("CONTROL_ROOM_RECALL_URL", ""))
+    if not match or int(match[1]) > 65535:
+        raise SystemExit("Ripcord is unavailable outside an enabled IDE turn.")
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": {"name": "ripcord", "arguments": fields}})
+    # Direct loopback only: never proxy or follow redirects with the capability.
+    connection = HTTPConnection("127.0.0.1", int(match[1]), timeout=30)
+    try:
+        connection.request("POST", match[2], body, {"Content-Type": "application/json"})
+        response = connection.getresponse()
+        if response.status != 200:
+            raise SystemExit("Ripcord unavailable or handoff rejected.")
+        result = json.loads(response.read(512 * 1024))["result"]
+        text = result["content"][0]["text"]
+        if result.get("isError"):
+            raise SystemExit(text)
+        print(text)
+    except (HTTPException, OSError, ValueError, KeyError, IndexError, TypeError):
+        raise SystemExit("Could not confirm the ripcord handoff.") from None
+    finally:
+        connection.close()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,4 +1,4 @@
-"""Read-only memory tools shared by native agents and plan chat."""
+"""Read-only memory tools and an optional native turn handoff capability."""
 
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -6,6 +6,7 @@ import json
 import secrets
 import sqlite3
 import threading
+from typing import Callable, Optional, cast
 
 from assistant_provider import memory_excerpts
 from memories import clean_text
@@ -66,6 +67,35 @@ class RecallTools:
 # a fresh loopback capability, usable only while this turn is running.
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 MAX_REQUEST = 16 * 1024
+RIPCORD_LIMIT = 32768
+RIPCORD_FIELDS = ("objective", "verified", "outstanding", "next_action", "blockers")
+RIPCORD_REQUIRED = ("objective", "verified", "next_action")
+RIPCORD_TOOL = {
+    "name": "ripcord",
+    "description": "Submit a concise IDE handoff for this turn (32768 UTF-8 bytes total).",
+    "inputSchema": {
+        "type": "object", "additionalProperties": False, "required": RIPCORD_REQUIRED,
+        "properties": {key: {"type": "string", "minLength": int(key in RIPCORD_REQUIRED)}
+                       for key in RIPCORD_FIELDS},
+    },
+}
+
+
+def _handoff(arguments):
+    if not isinstance(arguments, dict) or set(arguments).difference(RIPCORD_FIELDS):
+        raise ValueError("Invalid handoff fields.")
+    fields = {key: arguments.get(key, "") for key in RIPCORD_FIELDS}
+    if (not all(isinstance(value, str) for value in fields.values())
+            or any(not fields[key].strip() for key in RIPCORD_REQUIRED)
+            or sum(len(value.encode("utf-8")) for value in fields.values()) > RIPCORD_LIMIT):
+        raise ValueError("Invalid or oversized handoff.")
+    return {key: value.strip() for key, value in fields.items()}
+
+
+class _TurnHTTPServer(ThreadingHTTPServer):
+    tools: Optional[RecallTools]
+    ripcord: Optional[Callable[[dict], str]]
+    capability: bytes
 
 
 class _MCPHandler(BaseHTTPRequestHandler):
@@ -90,16 +120,19 @@ class _MCPHandler(BaseHTTPRequestHandler):
         self.reply(405)
 
     def do_POST(self):
+        server = cast(_TurnHTTPServer, self.server)
         # Native clients send no browser origin. Browser pages have no access.
-        address = "127.0.0.1:" + str(self.server.server_port)
+        address = "127.0.0.1:" + str(server.server_port)
         if (self.headers.get_all("Host") != [address] or self.headers.get_all("Origin")
-                or not hmac.compare_digest(self.path.encode("utf-8"), self.server.capability)):
+                or not hmac.compare_digest(self.path.encode("utf-8"), server.capability)):
             self.reply(403)
             return
         lengths = self.headers.get_all("Content-Length") or []
+        # Allow JSON escaping and the RPC envelope only on handoff-enabled turns.
+        limit = MAX_REQUEST if server.ripcord is None else 6 * RIPCORD_LIMIT + MAX_REQUEST
         if (self.headers.get_content_type() != "application/json" or len(lengths) != 1
-                or not lengths[0].isascii() or not lengths[0].isdigit() or len(lengths[0]) > 5
-                or not 0 < int(lengths[0]) <= MAX_REQUEST or self.headers.get("Transfer-Encoding")):
+                or not lengths[0].isascii() or not lengths[0].isdigit() or len(lengths[0]) > len(str(limit))
+                or not 0 < int(lengths[0]) <= limit or self.headers.get("Transfer-Encoding")):
             self.reply(400)
             return
         try:
@@ -128,13 +161,25 @@ class _MCPHandler(BaseHTTPRequestHandler):
         elif method == "ping":
             result = {}
         elif method == "tools/list":
-            result = {"tools": TOOLS}
+            catalogue = TOOLS if server.tools is not None else ()
+            if server.ripcord is not None:
+                catalogue += (RIPCORD_TOOL,)
+            result = {"tools": catalogue}
         elif method == "tools/call":
+            handoff = params.get("name") == "ripcord"
             try:
-                value = self.server.tools.call(params.get("name"), params.get("arguments", {}))
-                result = {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}]}
+                arguments = params.get("arguments", {})
+                if handoff and server.ripcord is not None:
+                    text = server.ripcord(_handoff(arguments))
+                elif not handoff and server.tools is not None:
+                    text = json.dumps(server.tools.call(params.get("name"), arguments), ensure_ascii=False)
+                else:
+                    raise ValueError("Tool unavailable.")
+                result = {"content": [{"type": "text", "text": text}]}
             except (ValueError, KeyError, RuntimeError, OSError, sqlite3.Error):
-                result = {"content": [{"type": "text", "text": "The requested memory lookup was unavailable."}],
+                message = ("Ripcord unavailable or handoff rejected." if handoff else
+                           "The requested memory lookup was unavailable.")
+                result = {"content": [{"type": "text", "text": message}],
                           "isError": True}
         else:
             self.reply(200, {**base, "error": {"code": -32601, "message": "Method unavailable."}})
@@ -143,9 +188,10 @@ class _MCPHandler(BaseHTTPRequestHandler):
 
 
 class TurnRecallServer:
-    def __init__(self, tools):
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _MCPHandler)
+    def __init__(self, tools, *, ripcord=None):
+        self._server = _TurnHTTPServer(("127.0.0.1", 0), _MCPHandler)
         self._server.tools = tools
+        self._server.ripcord = ripcord
         path = "/" + secrets.token_urlsafe(32)
         self._server.capability = path.encode("ascii")
         self.url = f"http://127.0.0.1:{self._server.server_port}{path}"

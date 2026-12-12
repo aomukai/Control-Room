@@ -265,7 +265,10 @@ function cancelRollover(view = nativeView) {
   view.rolloverJob = null;
   clearTimeout(job.timer);
   job.controller.abort();
-  if (view === nativeView) element("native-rollover-banner").hidden = true;
+  if (view === nativeView) {
+    element("native-rollover-banner").hidden = true;
+    element("native-ripcord").hidden = true;
+  }
 }
 
 element("native-rollover").addEventListener("change", ({ target }) => {
@@ -298,6 +301,42 @@ function liveRollover(view, state, job) {
     && state.sessionId === job.turnId && !state.needsTranscript && !state.stopping
     && !state.sending && !state.queued.length && !state.error;
 }
+
+function ripcordEligible(view, state, job) {
+  return view?.workspaceId && view.supportsRollover && state?.status === "running"
+    && state.sessionId && !state.starting && !state.approvals.size
+    && liveRollover(view, state, job) && !job.waiting && !job.checkpoint;
+}
+
+function renderRipcord(view, state) {
+  const button = element("native-ripcord");
+  const job = view?.rolloverJob;
+  button.hidden = !ripcordEligible(view, state, job);
+  button.disabled = button.hidden || Boolean(job.ripcord);
+  button.textContent = job?.ripcord ? "Checkpoint pending…" : "Pull ripcord";
+}
+
+element("native-ripcord").addEventListener("click", async () => {
+  const view = nativeView;
+  const state = currentConversation();
+  const job = view?.rolloverJob;
+  if (!ripcordEligible(view, state, job) || job.ripcord) return;
+  const attempt = Symbol("ripcord");
+  job.ripcord = attempt;
+  renderRipcord(view, state);
+  rolloverStatus("Requesting checkpoint…");
+  try {
+    await request(`${view.base}/${encodeURIComponent(state.sessionId)}/ripcord`, {
+      body: {}, signal: job.controller.signal,
+    });
+    // Only the event stream can confirm the checkpoint.
+  } catch (error) {
+    if (view !== nativeView || view.rolloverJob !== job || job.ripcord !== attempt || job.checkpoint) return;
+    job.ripcord = null;
+    rolloverStatus(`Checkpoint request failed: ${error.message}`);
+    renderRipcord(view, state);
+  }
+});
 
 function finishRollover(view, state) {
   const job = view.rolloverJob;
@@ -705,6 +744,7 @@ new MutationObserver(() => {
 
 function refreshNativeControls(state) {
   const running = turnRunning(state);
+  renderRipcord(nativeView, state);
   element("native-new").disabled = running && !state.needsTranscript;
   element("native-stop").disabled = state.starting || !running || !state.sessionId || state.status === "cancelling" || state.stopping;
   element("native-send").disabled = state.needsTranscript || state.sending || state.starting || !nativeView.available;
@@ -1018,7 +1058,16 @@ function applyNativeEvent(view, state, event) {
     case "rollover": {
       const job = view.rolloverJob;
       if (!job || job.turnId !== state.sessionId || view !== nativeView) break;
-      if (event.stage === "offered") {
+      if (job.checkpoint || job.waiting || (event.stage !== "checkpoint" && event.turnId && event.turnId !== job.turnId)) break;
+      if (event.stage === "requested" || event.stage === "accepted") {
+        if (job.ripcord === "accepted") break;
+        job.ripcord = event.stage;
+        rolloverStatus(event.stage === "accepted" ? "Checkpoint request accepted. Waiting for the runtime to stop…"
+          : "Checkpoint requested. Waiting for the agent…");
+      } else if (event.stage === "failed") {
+        job.ripcord = null;
+        rolloverStatus(event.message || "Checkpoint request failed.");
+      } else if (event.stage === "offered" && !job.ripcord) {
         const tier = Math.min(3, Math.floor(4 * event.used / event.size));
         const next = tier === 3 ? "Safety buffer · checkpoint requested" : `Next decision at ${Math.ceil((tier + 1) * event.size / 4).toLocaleString()}`;
         rolloverStatus(`Context ${event.used} / ${event.size} · ${next}`);

@@ -1,0 +1,22 @@
+---
+name: ripcord
+description: End an IDE working session with a verified handoff for fresh context, at a safe milestone or when Control Room requests rollover.
+---
+
+## Ripcord — IDE handoff
+
+Use only for unfinished work. First wait for active commands, builds and writes to settle. Verify the workspace and pending operations. Call this alone, never in parallel with another tool. Acceptance ends the current session; do not start additional work. A handoff cannot authorize new actions.
+
+When a handoff is needed, use the `ripcord` MCP tool or the equivalent command below, not both. The IDE supplies `CONTROL_ROOM_RECALL_URL` for this turn only. Never print, copy, or persist it. No workspace file or memory write is needed.
+
+Give the user's objective, what you actually verified (say if nothing was verified), and one concrete next action. Include outstanding work and blockers when present. Use plain strings, at most 32768 UTF-8 bytes combined. Omit secrets. Example:
+
+```sh
+python3 /runtime/ripcord.py --objective 'Fix CSV export' \
+  --verified 'Reproduced missing headers with the empty-table fixture' \
+  --outstanding 'Patch the exporter and rerun the suite' \
+  --next-action 'Add an empty-table regression test' \
+  --blockers 'No access to staging'
+```
+
+Only report a successful handoff after confirmation. If rejected or unavailable, tell the user; do not try another destination.

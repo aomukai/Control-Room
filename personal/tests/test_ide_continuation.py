@@ -63,7 +63,26 @@ class IdeContinuation(TestCase):
                 runtime._dispatch(first, server, {'id':9,'result':{'turnId':'turn'}})
                 self.assertTrue(first.rollover_offered)
                 first.remember_message('item', 'not repeated '*400+'\n[MYCELIUM_CHECKPOINT]\nObjective: test\nVerified: checked\nNext: run fixture',complete=True)
-                runtime._finish_capture(first,'completed')
+                self.assertFalse(first.rollover_saved)
+                runtime.request_ripcord(scope, first.id)
+                payload = dict(objective='test', verified='checked '+('実'*3700), next_action='run fixture')
+                import subprocess, os, sys
+                runtime._start_recall(first)
+                try:
+                    result = subprocess.run([sys.executable, 'ripcord.py', '--objective', 'test',
+                                             '--verified', payload['verified'], '--next-action', 'run fixture'],
+                                            env={**os.environ, 'CONTROL_ROOM_RECALL_URL': first.recall_url},
+                                            cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn('accepted',result.stdout)
+                finally:
+                    runtime._close_recall(first)
+                with self.assertRaises(ValueError):
+                    runtime._accept_ripcord(first, payload)
+                runtime._dispatch(first, server, {'method':'turn/completed', 'params':{
+                    'threadId':'thread','turn':{'id':'turn','status':'interrupted'}}})
+                self.assertEqual(first.final_status,'completed')
+                runtime._finish_capture(first,first.final_status)
                 first.set_status('completed')
                 with self.assertRaises(ValueError):
                     runtime.rollover_ready(scope, first.id, 'wrong')

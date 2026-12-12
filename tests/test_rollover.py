@@ -84,9 +84,9 @@ class AdaptiveTest(unittest.TestCase):
         self.assertEqual(events, [('offered', n, 100) for n in (25, 50, 75)])
         self.assertIn('continue to 50%', prompts[0])
         self.assertIn('continue to 75%', prompts[1])
-        self.assertIn('No more actions', prompts[2])
+        self.assertIn('No more ordinary actions', prompts[2])
         for prompt in prompts:
-            self.assertIn(MARKER, prompt)
+            self.assertIn("ripcord", prompt)
             self.assertIsNone(checkpoint(prompt))
         self.assertEqual(len(self.turn([80, 25, 51])[0]), 1)
 

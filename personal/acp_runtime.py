@@ -270,6 +270,9 @@ class ACPRuntime(Runtime):
                      "/profile/.omp/agent/skills/mind-memory/SKILL.md"),
                     (Path(__file__).with_name("omp_memory.py"), "/runtime/omp_memory.py"),
                 ]
+                if session.rollover_enabled:
+                    settings += [(Path(__file__).with_name("ripcord_skill.md"), "/profile/.omp/agent/skills/ripcord/SKILL.md"),
+                                 (Path(__file__).with_name("ripcord.py"), "/runtime/ripcord.py")]
                 env["CONTROL_ROOM_RECALL_URL"] = session.recall_server.url
             else:
                 settings.append((Path(__file__).with_name("recall_stdio.py"), "/runtime/recall_stdio.py"))
@@ -318,7 +321,7 @@ class ACPRuntime(Runtime):
             session = self._get(mycelium_id, session_id)
             if not session.steering_supported:
                 raise InputError("This runtime does not support mid-turn steering.")
-            if session.status in TERMINAL or not session.started_turn:
+            if session.status in TERMINAL or not session.started_turn or session.ripcord_payload:
                 raise InputError("That turn is no longer running.")
             if len(session.steers) >= MAX_STEERS:
                 raise InputError("Too many steering messages are waiting.")
@@ -370,7 +373,7 @@ class ACPRuntime(Runtime):
                                 and session.steering_supported and self._uses_omp_memory_skill()):
                             used, size = update.get("used"), update.get("size")
                             level = rollover.tier(used, size)
-                            if level > offered_tier:
+                            if level > offered_tier and not session.ripcord_payload:
                                 # Skip crossed tiers, even on rejection. Never log an internal steer as user input.
                                 offered_tier = level
                                 rpc = server.request(SESSION_STEERING_METHOD, {
@@ -381,7 +384,7 @@ class ACPRuntime(Runtime):
                     elif method == "session/request_permission" and "id" in message:
                         options = {o.get("kind"): o.get("optionId") for o in params.get("options", []) if isinstance(o, dict)}
                         active = (session.started_turn and params.get("sessionId") == session.thread_id
-                                  and options.get("allow_once"))
+                                  and not session.ripcord_payload and options.get("allow_once"))
                         if active and yolo_enabled(self._data_root):
                             # YOLO: grant the runtime's own request outright, no card.
                             server.send({"id": message["id"], "result": {
@@ -466,7 +469,11 @@ class ACPRuntime(Runtime):
                     if session.closing:
                         status = "cancelled"
                         return
-                    if session.status == "cancelling" and session.interrupt_deadline is None:
+                    if (session.ripcord_requested and session.ripcord_sent is None and not session.ripcord_payload
+                            and session.status == "running"):
+                        session.ripcord_sent = server.request(SESSION_STEERING_METHOD, {
+                            "sessionId": session.thread_id, "prompt": [{"type": "text", "text": rollover.REQUEST}]})
+                    if (session.status == "cancelling" or session.ripcord_payload) and session.interrupt_deadline is None:
                         server.send({"method": "session/cancel", "params": {"sessionId": session.thread_id}})
                         session.interrupt_deadline = time.monotonic() + CANCEL_TIMEOUT
                         deadline = min(deadline, session.interrupt_deadline)
@@ -487,6 +494,14 @@ class ACPRuntime(Runtime):
                 message = server.receive()
                 if message is None:
                     continue
+                if "method" not in message and session.ripcord_sent is not None and message.get("id") == session.ripcord_sent:
+                    result = message.get("result")
+                    if not isinstance(result, dict) or result.get("outcome") != "injected":
+                        with self._lock:
+                            session.ripcord_sent = None
+                            session.ripcord_requested = False
+                            session.emit("rollover", stage="failed")
+                    continue
                 if "method" not in message and message.get("id") in rollover_requests:
                     used, size = rollover_requests.pop(message["id"])
                     result = message.get("result")
@@ -505,7 +520,9 @@ class ACPRuntime(Runtime):
                     if "error" in message:
                         raise RuntimeError("Agent prompt failed")
                     stop = (message.get("result") or {}).get("stopReason")
-                    if stop == "cancelled" or session.interrupt_deadline:
+                    if session.ripcord_payload and stop in ("cancelled", "end_turn"):
+                        status = "cancelled" if session.status == "cancelling" or session.closing else "completed"
+                    elif stop == "cancelled" or session.interrupt_deadline:
                         status = "cancelled"
                     elif stop in ("end_turn", "refusal"):
                         status = "completed"

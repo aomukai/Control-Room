@@ -3,7 +3,11 @@
 import re
 
 MARKER = "[MYCELIUM_CHECKPOINT]"
-MAX_CHECKPOINT_BYTES = 8192
+MAX_CHECKPOINT_BYTES = 36 * 1024
+REQUEST = ("Control Room requests a handover now. Do not start more ordinary work. "
+           "Settle outstanding operations; then call the ripcord skill as your only action. "
+           "Use the ripcord tool or python3 /runtime/ripcord.py with structured working state, not a summary. "
+           "A prose response does not trigger rollover. Never include secrets.")
 _MARKER_LINE = re.compile(r"^" + re.escape(MARKER) + r"[ \t]*\r?$", re.MULTILINE)
 
 
@@ -40,13 +44,8 @@ def instruction(level, used, size):
     choice = {
         1: "Checkpoint now if useful, continue to 50%, or finish normally without rollover.",
         2: "Checkpoint now if useful, continue to 75%, or finish normally without rollover.",
-        3: "Safety threshold reached. Finish normally now if done; otherwise checkpoint now. No more actions.",
+        3: "Safety threshold reached. No more ordinary actions.",
     }[level]
-    return (f"Context {used}/{size} tokens. Decision tiers: {size//4}, {size//2}, {3*size//4}. "
-            "Estimate whether the remaining task fits before the safety buffer. Choose a natural cutoff "
-            "now or at a later tier, or finish without rollover if it fits. Do not narrate the decision. "
-            f"{choice} The 75% safety threshold always applies. "
-            f"To checkpoint, take no more actions or tool calls. Start your final message with {MARKER} "
-            f"alone on its own line, then working state, not a summary (max {MAX_CHECKPOINT_BYTES} UTF-8 bytes). "
-            "Use these literal labels in order, each with a value on its line: Objective: goal and constraints; "
-            "Verified: evidence, files, tests and gaps; Next: exact next step and blockers.")
+    prefix = f"Context {used}/{size}. Safety buffer starts at {3*size//4}. {choice} "
+    return prefix + (REQUEST if level == 3 else
+                     "Estimate remaining work. At a natural cutoff use the ripcord skill, not a prose checkpoint.")

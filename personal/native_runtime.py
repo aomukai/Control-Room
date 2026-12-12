@@ -315,6 +315,10 @@ class _Session:
     rollover_enabled: bool = False
     rollover_offered: bool = False
     rollover_saved: bool = False
+    ripcord_requested: bool = False
+    ripcord_sent: int | None = None
+    ripcord_payload: str | None = field(default=None, repr=False)
+    ripcord_digest: str | None = None
     rollover_tier: int = 0
     rollover_depth: int = 0
     rollover_pending: dict = field(default_factory=dict)
@@ -411,6 +415,9 @@ class Runtime:
                  "/profile/.codex/skills/mind-memory/SKILL.md"),
                 (Path(__file__).with_name("omp_memory.py"), "/runtime/omp_memory.py"),
             ]
+            if session.rollover_enabled:
+                settings += [(Path(__file__).with_name("ripcord_skill.md"), "/profile/.codex/skills/ripcord/SKILL.md"),
+                             (Path(__file__).with_name("ripcord.py"), "/runtime/ripcord.py")]
             shell_env += f", CONTROL_ROOM_RECALL_URL={json.dumps(session.recall_server.url)}"
         args = sandbox_command(profile, session.path, command, "/codex", settings=settings,
                                workspace_id=session.workspace or None, data_root=self._data_root) + [
@@ -781,13 +788,14 @@ class Runtime:
             raise ValueError("Checkpoint capture failed.")
         if not all(r[1] == "sealed" and r[2] for r in rows):
             return None
-        if not read:
-            return True
         library = self._conversations.library
-        ids = [r[2] for r in rows if r[0] == "assistant"][-4:]
+        ids = [r[2] for r in rows if r[0] == "assistant"][-12:]
         with library.open(scope) as store:
             text = "".join(library.entry(store, store.recall(key))["text"].removeprefix("Assistant: ") for key in ids)
-        return checkpoint(text)
+        body = checkpoint(text)
+        if not body or sha256(body.encode()).hexdigest() != session.ripcord_digest:
+            raise ValueError("Checkpoint could not be verified against Mycelium.")
+        return body if read else True
 
     def events(self, mycelium_id, session_id, after):
         if type(after) is not int or after < 0:
@@ -827,6 +835,45 @@ class Runtime:
         Runtimes without mid-turn steering reject this, so callers fall back to
         queueing a follow-up for the next turn."""
         raise RuntimeError("This runtime does not support mid-turn steering.")
+
+    def request_ripcord(self, mycelium_id, session_id):
+        with self._lock:
+            s = self._get(mycelium_id, session_id)
+            if (not s.rollover_enabled or not s.workspace or not s.started_turn or s.status != "running"
+                    or s.final_status or s.closing or s.ripcord_payload or s.ripcord_requested
+                    or (not s.steering_supported and not s.turn_id)):
+                raise ValueError("Ripcord is unavailable for this turn.")
+            s.ripcord_requested = True
+            s.emit("rollover", stage="requested")
+            return {"status": "requested"}
+
+    def _accept_ripcord(self, s, data):
+        from rollover import MARKER, checkpoint
+        with self._lock:
+            if (not s.rollover_enabled or not s.workspace or not s.started_turn or not s.recall_enabled
+                    or s.status != "running" or s.final_status or s.closing or s.ripcord_payload
+                    or s.approvals or s.steers or s.steer_requests or self._closing
+                    or (s.recall_permission and not s.recall_permission())):
+                raise ValueError("Turn is not eligible for a checkpoint.")
+            # The invoking CLI/MCP tool may itself still be marked in progress.
+            active = sum(state in {"started", "running", "pending", "in_progress"}
+                         for _, state in s.capture_tools.values())
+            if active > 1:
+                raise ValueError("Wait for outstanding tools before pulling ripcord.")
+            fields = (("Objective", "objective"), ("Verified", "verified"), ("Outstanding", "outstanding"),
+                      ("Next", "next_action"), ("Blockers", "blockers"))
+            body = "\n".join(f"{label}: {data[key].strip()}" for label, key in fields if data.get(key))
+            if MARKER in body:
+                raise ValueError("Nested checkpoint marker.")
+            if s.recall_url:
+                body = body.replace(s.recall_url, "[redacted]").replace(s.recall_url.rsplit("/", 1)[-1], "[redacted]")
+            body = _capture_text(body, token=s.plan_token)
+            if checkpoint(MARKER + "\n" + body) != body:
+                raise ValueError("Incomplete handover.")
+            s.ripcord_payload = body
+            s.ripcord_digest = sha256(body.encode()).hexdigest()
+            s.emit("rollover", stage="accepted")
+            return "Handover accepted. Stop now; Control Room handles persistence and continuation."
 
     def cancel(self, mycelium_id, session_id):
         with self._lock:
@@ -1005,7 +1052,10 @@ class Runtime:
                 ),
                 **({"permitted": permission} if permission else {}),
             )
-            session.recall_server = TurnRecallServer(tools)
+            if session.rollover_enabled:
+                session.recall_server = TurnRecallServer(tools, ripcord=lambda data: self._accept_ripcord(session, data))
+            else:
+                session.recall_server = TurnRecallServer(tools)
             session.recall_url = session.recall_server.url
 
     @staticmethod
@@ -1065,6 +1115,12 @@ class Runtime:
                 activity = f"{activity}\n{outcome}" if activity else outcome
         try:
             work = bool(session.capture_tools) or session.capture_size > 0
+            if session.ripcord_payload and state == "complete":
+                from rollover import MARKER
+                handoff = MARKER + "\n" + session.ripcord_payload
+                answer = ((answer + "\n\n") if answer else "") + handoff
+                session.emit("message", text="\n\n" + handoff)
+                work = True
             self._conversations.finish_native(
                 session.mycelium, session.conversation, session.id,
                 state, answer, activity=activity, error=error, observed=session.observed,
@@ -1076,12 +1132,13 @@ class Runtime:
         else:
             with self._lock:
                 session.emit("capture", state="queued")
-                if (state == "complete" and session.rollover_enabled and session.rollover_offered
+                if (state == "complete" and session.rollover_enabled and session.ripcord_payload
                         and not session.closing and answer):
                     from rollover import checkpoint
                     if checkpoint(answer):
                         session.rollover_saved = True
                         session.emit("rollover", stage="checkpoint", turnId=session.id)
+                        session.ripcord_payload = None
 
     def _cancel_before_turn(self, session):
         with self._lock:
@@ -1100,7 +1157,13 @@ class Runtime:
                     return
                 decisions = list(session.decisions)
                 session.decisions.clear()
-                interrupt = session.status == "cancelling" and interrupt_id is None
+                if (session.ripcord_requested and session.ripcord_sent is None and not session.ripcord_payload
+                        and session.status == "running"):
+                    from rollover import REQUEST
+                    session.ripcord_sent = server.request("turn/steer", {
+                        "threadId": session.thread_id, "expectedTurnId": session.turn_id,
+                        "input": [{"type": "text", "text": REQUEST}]})
+                interrupt = (session.status == "cancelling" or session.ripcord_payload) and interrupt_id is None
             if interrupt:
                 interrupt_id = server.request("turn/interrupt", {"threadId": session.thread_id, "turnId": session.turn_id})
                 session.interrupt_deadline = time.monotonic() + CANCEL_TIMEOUT
@@ -1121,6 +1184,13 @@ class Runtime:
         if not isinstance(method, str):
             with self._lock:
                 rpc = message.get("id")
+                if type(rpc) is int and rpc == session.ripcord_sent:
+                    result = message.get("result")
+                    if not isinstance(result, dict) or result.get("turnId") != session.turn_id:
+                        session.ripcord_requested = False
+                        session.ripcord_sent = None
+                        session.emit("rollover", stage="failed")
+                    return
                 pending = session.rollover_pending.pop(rpc, None) if type(rpc) is int else None
                 result = message.get("result")
                 if (pending and isinstance(result, dict) and result.get("turnId") == session.turn_id
@@ -1143,7 +1213,7 @@ class Runtime:
             if linked and isinstance(turn_id, str):
                 linked = session.turn_id == turn_id
             if "id" in message:
-                if linked and turn_id and method in APPROVAL_METHODS and session.status != "cancelling":
+                if linked and turn_id and method in APPROVAL_METHODS and session.status != "cancelling" and not session.ripcord_payload:
                     self._request_approval(session, server, message["id"], method, params)
                 else:
                     server.send({"id": message["id"], "error": {"code": -32601, "message": "Request is unsupported in Control Room."}})
@@ -1158,7 +1228,7 @@ class Runtime:
                     return
                 session.emit("usage", context_used=used, context_size=size)
                 level = rollover.tier(used, size)
-                if (session.rollover_enabled and level > session.rollover_tier and session.status == "running"
+                if (session.rollover_enabled and not session.ripcord_payload and level > session.rollover_tier and session.status == "running"
                         and not session.closing and session.turn_id):
                     session.rollover_tier = level
                     rpc = server.request("turn/steer", {
@@ -1261,7 +1331,9 @@ class Runtime:
             for request_id in session.approvals:
                 session.emit("approvalResolved", requestId=request_id, decision="expired")
             session.approvals.clear()
-            if status == "interrupted":
+            if session.ripcord_payload and status in ("interrupted", "completed"):
+                session.final_status = "cancelled" if session.status == "cancelling" or session.closing else "completed"
+            elif status == "interrupted":
                 session.final_status = "cancelled"
             elif status == "completed":
                 session.final_status = "completed"

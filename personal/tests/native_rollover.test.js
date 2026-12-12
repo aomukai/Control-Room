@@ -60,6 +60,72 @@ async function fixture() {
   return { ctx, element, view, state, starts, checks, event, finish, tick };
 }
 
+async function ripcordFixture() {
+  const f = await fixture();
+  f.state.status = 'running';
+  f.button = f.element('native-ripcord');
+  f.render = () => f.ctx.renderRipcord(f.view, f.state);
+  f.render();
+  return f;
+}
+
+test('ripcord only appears for an eligible live IDE turn', async () => {
+  for (const change of [
+    f => { f.view.rollover = false; }, f => { f.view.supportsRollover = false; },
+    f => { f.ctx.mode = 'workbench'; }, f => { f.state.status = 'queued'; },
+    f => { f.state.stopping = true; }, f => { f.state.queued.push({ question: 'next' }); },
+    f => { f.state.sessionId = 'other'; }, f => { delete f.view.rolloverJob; },
+  ]) {
+    const f = await ripcordFixture();
+    assert.equal(f.button.hidden, false);
+    change(f); f.render();
+    assert.equal(f.button.hidden, true);
+    await f.button.click();
+    assert.equal(f.checks.length, 0);
+  }
+});
+
+test('ripcord requests once; accepted without checkpoint never resumes', async () => {
+  const f = await ripcordFixture();
+  const calls = [];
+  f.ctx.request = async (url, options) => { calls.push([url, JSON.stringify(options.body)]); return { ready: true }; };
+  await Promise.all([f.button.click(), f.button.click()]);
+  assert.equal(f.button.disabled, true);
+  f.event('requested'); f.event('accepted'); f.event('offered');
+  assert.match(f.element('native-rollover-status').text, /runtime to stop/);
+  f.state.status = 'completed'; f.ctx.finishRollover(f.view, f.state);
+  await f.tick(8);
+  assert.deepEqual(calls, [['/native/t1/ripcord', '{}']]);
+});
+
+test('ripcord retries failures and waits for normal checkpoint verification', async () => {
+  const f = await ripcordFixture();
+  f.ctx.fail = true; await f.button.click();
+  assert.equal(f.button.disabled, false);
+  f.ctx.fail = false; await f.button.click();
+  f.event('failed'); f.render();
+  assert.equal(f.button.disabled, false);
+  await f.button.click(); f.event('accepted'); f.ctx.ready = true;
+  await f.finish(); await f.tick(4);
+  assert.equal(f.starts.length, 1);
+  await f.tick(2); assert.equal(f.starts[1].resumeFrom, 't1');
+});
+
+test('cancel ignores late ripcord failures and checkpoint; queued work wins', async () => {
+  const f = await ripcordFixture();
+  const request = f.ctx.request;
+  let reject;
+  f.ctx.request = () => new Promise((_, fail) => { reject = fail; });
+  const pending = f.button.click();
+  f.element('native-rollover-cancel').click();
+  reject(new Error('late')); await pending;
+  assert.equal(f.element('native-rollover-banner').hidden, true);
+  assert.equal(f.button.hidden, true);
+  f.ctx.request = request; f.state.queued.push({ question: 'next' });
+  await f.finish(); assert.equal(f.starts[1].question, 'next');
+  assert.equal(f.checks.length, 0);
+});
+
 test('live checkpoint waits for readiness then five seconds; preserves chat and draft', async () => {
   const f = await fixture();
   assert.equal(f.starts[0].rollover, true);
