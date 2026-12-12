@@ -7,6 +7,9 @@ import sys
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
+LOOKUP_TIMEOUT = 30
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
@@ -26,7 +29,7 @@ def main():
     }).encode(), headers={"Content-Type": "application/json"})
     try:
         opener = build_opener(ProxyHandler({}), NoRedirect())
-        with opener.open(request, timeout=5) as response:
+        with opener.open(request, timeout=LOOKUP_TIMEOUT) as response:
             result = json.loads(response.read(512 * 1024))["result"]
         for part in result["content"]:
             if part.get("type") == "text":
@@ -38,6 +41,8 @@ def main():
                     print(json.dumps(json.loads(part["text"]), indent=2, ensure_ascii=False))
         if result.get("isError"):
             raise SystemExit(1)
+    except TimeoutError:
+        raise SystemExit(f"Memory lookup timed out after {LOOKUP_TIMEOUT} seconds. The service may still be available.") from None
     except (OSError, ValueError, KeyError, TypeError):
         raise SystemExit("The requested memory lookup was unavailable.") from None
 
