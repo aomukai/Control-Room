@@ -2,6 +2,7 @@
 
 (() => {
   const selector = element("core-preset-select");
+  const ideCard = element("ide-card");
   const form = element("core-preset-form");
   const cardList = element("agent-list");
   const cardFooter = element("workbench-agent-footer");
@@ -268,7 +269,7 @@
       : selected[surfaceName];
     const preset = presets.find(({ id }) => id === lookup);
     if (!preset) return null;
-    return surfaceName === "direct" || (surfaceName === "files-view" && preset.provider === "chatgpt-plan") ? null : preset;
+    return surfaceName === "direct" || (surfaceName === "files-view" && !preset.cli) ? null : preset;
   }
 
   window.activeCorePreset = preference;
@@ -384,14 +385,24 @@
   function renderSelector() {
     const current = preference(surface());
     // Cards without a CLI are chat-only: they never appear in the IDE/workspace picker.
-    const choices = surface() === "files-view" ? presets.filter((preset) => preset.cli && preset.provider !== "chatgpt-plan") : presets;
+    const choices = surface() === "files-view" ? presets.filter((preset) => preset.cli) : presets;
     selector.replaceChildren(option("", "Manual selection"),
       ...choices.map((preset) => {
-        const opensWorkbench = mode === "files-view" && preset.runtimeId === "chatgpt-plan";
-        const suffix = !available(preset) ? " (unavailable)" : opensWorkbench ? " (opens Workbench)" : "";
+        const suffix = !available(preset) ? " (unavailable)" : "";
         return option(preset.id, preset.name + suffix, !available(preset));
       }));
     selector.value = current?.id || "";
+    ideCard.hidden = surface() !== "files-view";
+    if (!ideCard.hidden) {
+      ideCard.replaceChildren(option("", "Manual runtime"), ...presets.map((preset) => {
+        const reason = !preset.cli ? "Chat only" : !available(preset) ? "Unavailable" : "";
+        const entry = option(preset.id, `${preset.name} · ${reason || cliDisplayName(preset)}`, Boolean(reason));
+        entry.title = cardTooltip(preset);
+        return entry;
+      }));
+      ideCard.value = current?.id || "";
+      ideCard.title = current ? cardTooltip(current) : "Select a saved Workbench card or choose a runtime manually";
+    }
     if (cardList) renderCards(current);
     show("core-preset-status", current
       ? available(current) ? "Matching sessions can resume." : "This core is unavailable. Choose another core."
@@ -1158,6 +1169,7 @@
       if (stillCurrent()) show("core-preset-error", error.message);
     }
   }
+  ideCard.addEventListener("change", () => choosePreset(ideCard.value));
   selector.addEventListener("change", () => choosePreset(selector.value));
   edit.addEventListener("change", () => editFields(edit.value));
 

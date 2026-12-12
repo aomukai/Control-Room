@@ -39,11 +39,25 @@ class SplitInlineImagesTest(unittest.TestCase):
         self.assertEqual(images, [])
         self.assertIn("data:text/plain", text)
 
-    def test_oversized_payload_is_left_inline(self):
+    def test_oversized_payload_is_rejected(self):
         big = "A" * (MAX_INLINE_IMAGE_BASE64 + 1)
-        text, images = _split_inline_images(f"![h](data:image/png;base64,{big})")
-        self.assertEqual(images, [])
-        self.assertIn(big, text)
+        with self.assertRaisesRegex(ValueError, "2 MiB"):
+            _split_inline_images(f"![h](data:image/png;base64,{big})")
+
+    def test_full_size_image_and_long_message(self):
+        import base64
+        from native_runtime import Runtime
+        data = base64.b64encode(bytes(2 * 1024 * 1024)).decode()
+        message = "x" * 8000 + f"![h](data:image/png;base64,{data})"
+        text, images = _split_inline_images(message)
+        self.assertEqual(images, [("image/png", data)])
+        self.assertNotIn("base64", text)
+        # Stop before any I/O, after runtime message validation.
+        runtime = Runtime.__new__(Runtime)
+        with self.assertRaisesRegex(ValueError, "Unknown conversation"):
+            runtime.start("m", None, None, "invalid", message, [])
+        with self.assertRaisesRegex(ValueError, "UTF-8 bytes"):
+            runtime.start("m", None, None, "invalid", "é" * (2 * 1024 * 1024 + 1), [])
 
 
 class PromptPartsTest(unittest.TestCase):

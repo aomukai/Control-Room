@@ -17,6 +17,7 @@ from uuid import uuid4
 
 from agent_sandbox import sandbox_command
 from yolo import yolo_enabled
+from assistant_provider import _split_inline_images, MAX_INLINE_IMAGE_BASE64
 from memories import InputError, checked_path, clean_text, MAX_MESSAGE_BYTES
 from omp_catalog import OmpCatalog
 from omp_tunnel import prepare_tunnel
@@ -30,33 +31,6 @@ from runtime_discovery import RUNTIME_ID, RuntimeSettings, custom_row, discovere
 # `_meta.steering.queue: "followUp"` variant would route to the next-turn queue.
 SESSION_STEERING_METHOD = "_session/steering"
 MAX_STEERS = 16
-
-# Composer images arrive inlined as markdown data-URLs
-# (`![name](data:image/png;base64,…)`) inside the question text. A data-URL that
-# rides through as text is a multi-hundred-KB blob the model cannot see, so we
-# lift each one out and re-emit it as a first-class ACP `image` content block —
-# a vision-capable core then receives the actual pixels.
-_INLINE_IMAGE_DATA_URL = re.compile(r"!\[[^\]]*\]\(data:(image/[A-Za-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)\)")
-# Matches the frontend's 600 KB inline cap (base64 is ~4/3 of the byte size).
-MAX_INLINE_IMAGE_BASE64 = 900_000
-
-
-def _split_inline_images(text):
-    """Return (text with data-URLs replaced, [(mime, base64), ...]).
-
-    Oversized data-URLs (a broken or hostile payload) are left as-is rather than
-    lifted, so a single huge blob cannot balloon the image list."""
-    images = []
-
-    def _lift(match):
-        mime, data = match.group(1), match.group(2)
-        if len(data) > MAX_INLINE_IMAGE_BASE64:
-            return match.group(0)
-        images.append((mime, data))
-        return f"[attached image: {mime}]"
-
-    return _INLINE_IMAGE_DATA_URL.sub(_lift, text), images
-
 
 class ACPConnection(_AppServer):
     def send(self, message):
@@ -160,6 +134,16 @@ class ACPRuntime(Runtime):
 
     def _command(self):
         return self.config["command"]
+
+    def _selected_effort(self, provider, model, effort, core_preset):
+        if omp_card(core_preset):
+            selector = f"{core_preset['endpoint']}/{core_preset['model']}"
+            if (self.config["binding"][2] != [selector, self.config.get("endpoint")]
+                    or provider != "configured" or model is not None):
+                raise ValueError("The selected card does not match the Oh My Pi profile.")
+            # ACP gets the model from its isolated profile, not a Codex override.
+            core_preset = {**core_preset, "runtimeId": self._runtime_id, "provider": provider, "model": None}
+        return super()._selected_effort(provider, model, effort, core_preset)
 
     def _configured_binding(self):
         return self.config["binding"]
@@ -381,6 +365,9 @@ class ACPRuntime(Runtime):
                     db.execute("UPDATE conversations SET thread_id=? WHERE id=?", (sid, session.conversation))
             models = (result or {}).get("models")
             observed = models.get("currentModelId") if isinstance(models, dict) else None
+            if self.config.get("workspaceCard") and observed and observed not in (
+                    self.config["model"], self.config["binding"][2][0]):
+                raise RuntimeError("Oh My Pi selected a different model than the saved card.")
             if isinstance(observed, str) and re.fullmatch(r"[a-zA-Z0-9._:/-]{1,128}", observed):
                 session.observed["model"] = observed
             with self._lock:
@@ -468,6 +455,13 @@ class ACPRuntime(Runtime):
     @staticmethod
     def _update(session, update):
         kind = update.get("sessionUpdate")
+        if kind == "agent_thought_chunk":
+            if not getattr(session, "thinking", False):
+                session.thinking = True
+                session.emit("phase", phase="thinking")
+            return
+        if kind in ("agent_message_chunk", "tool_call", "tool_call_update"):
+            session.thinking = False
         if kind == "agent_message_chunk":
             content = update.get("content") or {}
             text = content.get("text")
@@ -590,7 +584,9 @@ class OmpWorkbenchRuntime(ACPRuntime):
         return ACPConnection([*args, "/runtime/omp_workbench.mjs"], environment)
 
     def _prompt_parts(self, session, question, excerpts):
-        return [{"type": "text", "text": question}]
+        # The workbench SDK bridge accepts exactly one text block.
+        text, _ = _split_inline_images(question)
+        return [{"type": "text", "text": text}]
 
     def _session_options(self, session):
         if session.thread_id:
@@ -647,11 +643,19 @@ class OmpWorkbenchRuntime(ACPRuntime):
         return super().start(scope, workspace, path, conversation, question, [], **options)
 
 
+def omp_card(card):
+    if not card or not card.get("endpoint") or not card.get("model"):
+        return False
+    cli = card.get("cli") or ""
+    return cli == "oh-my-pi" or bool(re.fullmatch(r"omp-model-[a-f0-9]{24}", cli))
+
+
 class AgentRuntimes:
     def __init__(self, root, conversations, codex, config_file=None, omp_model=None, providers=None):
         self.root = Path(root)
         self.conversations = conversations
         self.items = {"codex": codex}
+        self.card_items = {}
         self.catalog = {"codex": {
             "id": "codex", "name": codex._runtime_name, "protocol": "codex",
             "source": "builtin", "available": True, "planSupported": codex._plan is not None,
@@ -797,6 +801,44 @@ class AgentRuntimes:
             self.custom.add(row)
             return self.choices()
 
+    def card_runtime(self, card, *, required=True):
+        # A saved OMP CLI is a harness, not the endpoint/model selection. Keep
+        # card profiles out of the manually selectable registry and its defaults.
+        with self.lock:
+            if not omp_card(card) or card["cli"] in self.custom.rows or (
+                    card["cli"] in self.configured and card["cli"] not in self.omp_ids):
+                raise InputError("Choose Oh My Pi and a saved endpoint and model for this workspace.")
+            row, metadata = self.omp_catalog.card_profile(card["endpoint"], card["model"])
+            binding = json.dumps([card["id"], row["modelBinding"]]).encode()
+            key = "omp-card-" + sha256(binding).hexdigest()[:24]
+            metadata["workspaceCard"] = True
+            if key in self.configured or key in self.custom.rows:
+                raise InputError("The card runtime ID conflicts with a configured agent.")
+            row["id"] = key
+            config = {**self._prepare(row, required=required, env=metadata.pop("env", None)), **metadata}
+            if required and not config["command"]:
+                raise InputError("Install Oh My Pi to use this card in a workspace.")
+            agent = self.card_items.get(key)
+            if agent is None or agent.config != config:
+                if agent is not None and self._running(agent):
+                    raise InputError("Finish the active turn before changing endpoint settings.")
+                if agent is None:
+                    agent = self.card_items[key] = ACPRuntime(self.root, self.conversations, config)
+                else:
+                    agent.config = config
+                    agent._runtime_name = config["name"]
+            return agent
+
+    def _workspace_agent(self, runtime_id, workspace, path, card):
+        if not omp_card(card):
+            return None
+        if not workspace or not path:
+            raise InputError("Choose a granted workspace for this card.")
+        agent = self.card_runtime(card)
+        if runtime_id != agent._runtime_id:
+            raise InputError("The saved endpoint changed. Select this card again.")
+        return agent
+
     def memory_destination(self, runtime_id, provider):
         if runtime_id == "chatgpt-plan" and provider == "chatgpt-plan":
             return "openai", "OpenAI"
@@ -811,7 +853,7 @@ class AgentRuntimes:
                 identity=None, core_preset=None, effort=None, memory_grant=None):
         with self.lock:
             self._refresh()
-            agent = self.items.get(runtime_id)
+            agent = self._workspace_agent(runtime_id, workspace, path, core_preset) or self.items.get(runtime_id)
             if agent is None:
                 raise ValueError("Choose an available agent runtime.")
             agent = self._transport(agent, workspace, path)
@@ -822,11 +864,13 @@ class AgentRuntimes:
     def start(self, runtime_id, scope, workspace, path, conversation, question, memories, **options):
         with self.lock:
             self._refresh()
-            agent = self.items.get(runtime_id)
-            if agent is None or not self.catalog.get(runtime_id, {}).get("available"):
-                raise ValueError("Choose an available agent runtime.")
+            agent = self._workspace_agent(runtime_id, workspace, path, options.get("core_preset"))
+            if agent is None:
+                agent = self.items.get(runtime_id)
+                if agent is None or not self.catalog.get(runtime_id, {}).get("available"):
+                    raise ValueError("Choose an available agent runtime.")
             if path:
-                for other in self.items.values():
+                for other in (*self.items.values(), *self.card_items.values()):
                     with other._lock:
                         if any(turn.path == str(path) and turn.status not in TERMINAL for turn in other._sessions.values()):
                             raise RuntimeError("An agent turn is still active in this workspace.")
@@ -855,7 +899,7 @@ class AgentRuntimes:
 
     def for_turn(self, scope, session_id):
         with self.lock:
-            for agent in self.items.values():
+            for agent in (*self.items.values(), *self.card_items.values()):
                 for runtime in self._transports(agent):
                     with runtime._lock:
                         turn = runtime._sessions.get(session_id)
@@ -864,7 +908,7 @@ class AgentRuntimes:
         raise ValueError("Unknown turn for this conversation.")
 
     def close(self):
-        for agent in self.items.values():
+        for agent in (*self.items.values(), *self.card_items.values()):
             for runtime in self._transports(agent):
                 runtime.close()
         self.temporary.cleanup()

@@ -23,8 +23,9 @@ class UsageTokensTest(unittest.TestCase):
         self.assertEqual(_usage_tokens({"token_usage": {"input_tokens": 4, "output_tokens": 2}}),
                          {"input": 4, "output": 2})
 
-    def test_partial_counts_fill_zero(self):
-        self.assertEqual(_usage_tokens({"inputTokens": 9}), {"input": 9, "output": 0})
+    def test_partial_counts_keep_missing_distinct_from_zero(self):
+        self.assertEqual(_usage_tokens({"inputTokens": 9}), {"input": 9})
+        self.assertEqual(_usage_tokens({"outputTokens": 0}), {"output": 0})
 
     def test_missing_shape_is_none(self):
         self.assertIsNone(_usage_tokens({"unrelated": 1}))

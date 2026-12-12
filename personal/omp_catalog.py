@@ -121,12 +121,24 @@ class OmpCatalog:
                 result.append((row, metadata))
         return result
 
-    def _read_configured(self):
+    def card_profile(self, endpoint, model):
+        # Workbench also accepts manually entered models outside the discovery list.
+        if self.providers is None:
+            raise ValueError("Choose a saved endpoint.")
+        entry, key = self.providers.agent_snapshot(endpoint)
+        rows = self._read_configured([{**entry, "models": [model]}], lambda _: key)
+        if not rows:
+            raise ValueError("Choose a valid saved Oh My Pi endpoint.")
+        return rows[0]
+
+    def _read_configured(self, entries=None, key_for=None):
         if self.providers is None:
             return []
         try:
-            entries = self.providers.agent_providers()
-            key_for = self.providers.key_for
+            if entries is None:
+                entries = self.providers.agent_providers()
+            if key_for is None:
+                key_for = self.providers.key_for
         except (AttributeError, TypeError):
             return []
         result = []

@@ -1,11 +1,29 @@
 """Context for plan chat and configuration for native agent runtimes."""
 
 import json
+import re
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler
 
 
-MAX_QUESTION_CHARS = 4_000
+# Match the composer's 2 MiB inline budget, including base64 padding.
+MAX_INLINE_IMAGE_BASE64 = ((2 * 1024 * 1024 + 2) // 3) * 4
+_INLINE_IMAGE = re.compile(r"!\[[^\]\n]{0,256}\]\(data:(image/[A-Za-z0-9.+-]{1,120});base64,([A-Za-z0-9+/=]+)\)")
+
+
+def _split_inline_images(text):
+    images = []
+
+    def lift(match):
+        mime, data = match.groups()
+        if len(data) > MAX_INLINE_IMAGE_BASE64 or (len(data) == MAX_INLINE_IMAGE_BASE64 and not data.endswith("=")):
+            raise ValueError("Inline images may be at most 2 MiB.")
+        images.append((mime, data))
+        return f"[attached image: {mime}]"
+
+    return _INLINE_IMAGE.sub(lift, text), images
+
+
 MAX_MEMORIES = 12
 MAX_EXCERPT_CHARS = 2_000
 

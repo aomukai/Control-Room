@@ -1,0 +1,159 @@
+"""Synthetic workspace bindings. No CLI, home settings, account or network."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import Mock, patch
+import json
+import sqlite3
+from contextlib import closing
+from email.message import Message
+from memories import Library
+from conversations import Conversations
+
+SCOPE = 'a' * 32
+OTHER = 'b' * 32
+
+from acp_runtime import AgentRuntimes, ACPRuntime
+from core_presets import CorePresets
+from host import Handler
+from memory_access import MemoryAccess
+from native_runtime import Runtime
+from openai_provider import OpenAICompatible
+
+
+class WorkspaceCards(TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name) / 'data'
+        root.mkdir()
+        self.path = root.parent / 'project'
+        self.path.mkdir()
+        self.providers = OpenAICompatible(root)
+        self.endpoint = self.providers.configure({'name': 'Synthetic', 'baseUrl': 'https://example.invalid/v1'})
+        self.cards = CorePresets(root, None, None, self.providers)
+        self.plan = Mock()
+        self.plan.credentials_for_model.return_value = ('synthetic', 'test-account')
+        self.plan.auth.status.return_value = {'planUsage': True, 'account': {'id': 'test-account'}}
+        library = Library.__new__(Library)
+        library.root, library.catalog, library.attachments = root, root / 'catalog.sqlite3', {}
+        with closing(sqlite3.connect(library.catalog)) as db, db:
+            db.executescript('''
+                CREATE TABLE mycelia(id PRIMARY KEY,name,normalized_name);
+                CREATE TABLE identities(id PRIMARY KEY,name);
+                CREATE TABLE identity_bindings(scope PRIMARY KEY,identity);
+                CREATE TABLE personal_ai(singleton PRIMARY KEY,scope,source_scope);
+            ''')
+            for scope in (SCOPE, OTHER):
+                db.execute('INSERT INTO mycelia VALUES (?,?,?)', (scope, scope, scope))
+                with closing(sqlite3.connect(root / f'{scope}.sqlite3')) as store, store:
+                    store.execute('CREATE TABLE legacy(value)')
+                    store.execute('INSERT INTO legacy VALUES (?)', (scope,))
+        library.start_personal_ai('Test', source_id=SCOPE)
+        self.access = library.memory_access = MemoryAccess(library.catalog)
+        chats = Conversations(library, root)
+        self.addCleanup(chats.close)
+        self.codex = Runtime(root, conversations=chats, plan=self.plan)
+        self.codex._command = Mock(return_value='/bin/false')
+        self.codex._provider_settings = Mock(return_value=(None, None, None))
+        for target, value in [('acp_runtime.discovered', []), ('acp_runtime.executable', Path('/bin/false')),
+                              ('acp_runtime.shutil.which', '/bin/false')]:
+            mock = patch(target, return_value=value)
+            mock.start()
+            self.addCleanup(mock.stop)
+        self.agents = AgentRuntimes(root, chats, self.codex, providers=self.providers)
+        self.addCleanup(self.agents.close)
+        self.handler = Handler.__new__(Handler)
+        self.handler.server = SimpleNamespace(presets=self.cards, agents=self.agents, library=library,
+                                              openai_providers=self.providers)
+
+    def card(self, name='One', cli='oh-my-pi'):
+        return self.cards.create({'name': name, 'endpoint': self.endpoint['id'], 'model': 'vendor/exact', 'cli': cli})
+
+    def route(self, card, **changes):
+        data = {key: card[key] for key in ('runtimeId', 'provider', 'model', 'effort')}
+        data.update(presetId=card['id'], workspaceId='project')
+        return self.handler.native_configuration(SCOPE, {**data, **changes})
+
+    def start(self, card, runtime_class):
+        runtime, config = self.route(card)
+        with patch.object(runtime_class, '_run') as run:
+            result = self.agents.start(runtime, SCOPE, 'project', self.path, None, 'test', [], **config)
+            agent = self.agents.for_turn(SCOPE, result['sessionId'])
+            session = agent._sessions[result['sessionId']]
+            session.worker.join(2)
+            run.assert_called_once()
+            session.status = 'completed'
+        rows = self.agents.history(runtime, SCOPE, 'project', self.path, **config)
+        self.assertEqual([row['id'] for row in rows], [result['conversationId']])
+        return agent, session
+
+    def test_plan_uses_exact_model_and_subscription(self):
+        card = self.cards.create({'name': 'Plan', 'cli': 'codex', 'model': 'plan-test'})
+        self.assertEqual(card['runtimeId'], 'chatgpt-plan')
+        agent, session = self.start(card, Runtime)
+        self.assertIs(agent, self.codex)
+        self.plan.credentials_for_model.assert_called_once_with('plan-test')
+        self.assertEqual((session.provider, session.model), ('chatgpt-plan', 'plan-test'))
+        with self.assertRaises(ValueError):
+            self.route(card, workspaceId=None)
+
+    def test_endpoint_profile_not_harness_default(self):
+        card = self.card(cli='omp-model-' + 'a' * 24)
+        agent, _ = self.start(card, ACPRuntime)
+        self.assertIsNone(agent.workbench)
+        files = {path.name: json.loads(path.read_text()) for path, _ in agent.config['settings']}
+        provider = files['models.yml']['providers'][card['endpoint']]
+        self.assertEqual(provider['baseUrl'], self.endpoint['baseUrl'])
+        self.assertEqual([m['id'] for m in provider['models']], [card['model']])
+        self.assertEqual(set(files['config.yml']['modelRoles'].values()), {card['endpoint'] + '/' + card['model']})
+        self.assertNotIn(agent._runtime_id, self.agents.catalog)
+        with self.assertRaises(ValueError):
+            self.agents.history(agent._runtime_id, SCOPE, 'project', self.path)
+
+    def test_card_consent_isolated_and_destination_bound(self):
+        first, second = self.card(), self.card('Two')
+        self.handler.body = Mock(return_value={'presetId': first['id']})
+        self.handler.json = Mock()
+        self.handler.memory_access('check')
+        key = self.handler.json.call_args.args[1]['destination']
+        self.access.choose(first['id'], key, 'allow', True)
+        agent = self.agents.card_runtime(first)
+        agent._conversations = SimpleNamespace(library=self.handler.server.library)
+        for card, allowed in ((first, True), (second, False)):
+            self.assertEqual(agent._recall_access({'id': 'mind'}, 'configured', card, None)[0], allowed)
+        self.providers.configure({'id': first['endpoint'], 'name': 'Changed', 'baseUrl': 'https://other.invalid/v1'})
+        self.assertNotEqual(self.agents.card_runtime(first).memory_destination('configured')[0], key)
+
+    def test_only_adopted_store_can_route(self):
+        handler = self.handler
+        handler.server.expected_host = 'localhost'
+        handler.server.auth_route = handler.server.conversation_route = Mock(return_value=False)
+        handler.headers = Message()
+        handler.headers['Host'] = 'localhost'
+        handler.command = 'POST'
+        handler.authenticated = Mock(return_value=True)
+        handler.configuration = Mock(return_value=False)
+        handler.native = Mock()
+        handler.path = f'/api/mycelia/{OTHER}/native/history'
+        with self.assertRaises(KeyError):
+            handler.dispatch()
+        handler.native.assert_not_called()
+        handler.path = f'/api/mycelia/{SCOPE}/native/history'
+        handler.dispatch()
+        handler.native.assert_called_once()
+
+    def test_fail_closed(self):
+        card = self.card()
+        for changes in ({'runtimeId': 'oh-my-pi'}, {'model': 'other'}, {'workspaceId': None}, {'provider': 'configured'}):
+            with self.assertRaises(ValueError):
+                self.route(card, **changes)
+        for cli in (None, 'codex', 'custom'):
+            with self.assertRaises(ValueError):
+                self.route(self.card(str(cli), cli))
+        with patch('acp_runtime.executable', return_value=None), self.assertRaises(ValueError):
+            self.route(card)
+        self.providers.remove(card['endpoint'])
+        with self.assertRaises(ValueError):
+            self.route(card)

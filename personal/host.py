@@ -17,6 +17,7 @@ import traceback
 import uuid
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from assistant_provider import _split_inline_images
 from memories import InputError, Library, ReadOnlyError, checked_path, clean_text, MAX_MESSAGE_BYTES
 from pairing import CHALLENGE, COOKIE_LIFETIME, OPERATOR_ERROR, Pairing
 from widget_layout import route as widget_layout_route
@@ -334,7 +335,11 @@ class Handler(BaseHTTPRequestHandler):
         provider = route.get("provider", "configured")
         if provider not in ("configured", "chatgpt-plan", "openai-compatible"):
             raise InputError("Choose an available provider.")
-        if provider == "openai-compatible":
+        from acp_runtime import omp_card
+        if card_id and omp_card(route):
+            agent = self.server.agents.card_runtime(route, required=False)
+            destination = agent.memory_destination("configured")
+        elif provider == "openai-compatible":
             try:
                 destination = ("openai-compatible", self.server.openai_providers.label(runtime))
             except InputError:
@@ -371,6 +376,13 @@ class Handler(BaseHTTPRequestHandler):
         route = preset if preset is not None else data
         runtime = clean_text(route.get("runtimeId", "codex"), label="Runtime ID", max_bytes=64)
         provider, model, effort = route.get("provider", "configured"), route.get("model"), route.get("effort")
+        if preset and data.get("workspaceId"):
+            if runtime == "chatgpt-plan" and preset.get("cli") == "codex" and model and provider == "chatgpt-plan":
+                runtime = "codex"
+                preset = {**preset, "runtimeId": runtime}
+            elif provider == "openai-compatible":
+                agent = self.server.agents.card_runtime(preset)
+                runtime, provider, model = agent._runtime_id, "configured", None
         if runtime == "chatgpt-plan":
             raise InputError("Use Workbench plan chat for this core preset.")
         if runtime != "codex" and (provider != "configured" or model is not None or effort is not None):
@@ -411,7 +423,7 @@ class Handler(BaseHTTPRequestHandler):
                 parts(attachment["path"])
                 clean_text(attachment["text"], label="Editor context", max_bytes=12 * 1024, strip=False)
                 editor_context = "User-attached editor context (quoted source):\n" + json.dumps(attachment, ensure_ascii=False)
-            memories = [] if config["identity"] else self.server.library.memories(mycelium_id, question, limit=4)
+            memories = [] if config["identity"] else self.server.library.memories(mycelium_id, _split_inline_images(question)[0], limit=4)
             self.json(201, self.server.agents.start(runtime_id, mycelium_id, workspace_id, workspace_path, conversation_id,
                                          question, memories, editor_context=editor_context, **config))
             return

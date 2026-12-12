@@ -144,11 +144,11 @@
       render();
     }
 
-    async function resolve(workspaceId) {
-      if (!items.length) return { note: "", error: "" };
+    async function resolve(workspaceId, batch = items.slice()) {
+      if (!batch.length) return { note: "", error: "" };
       const lines = [];
       try {
-        for (const item of items) {
+        for (const item of batch) {
           const file = item.kind === "image" ? await fitImage(item.file, MAX_INLINE_IMAGE_BYTES) : item.file;
           const base64 = await readBase64(file);
           const uploaded = await request("/api/attachments", {
@@ -242,7 +242,7 @@
     }
 
     render();
-    return { add, resolve, resolveFiles, clear, items, get error() { return error; } };
+    return { add, resolve, resolveFiles, clear, removeItem, items, get error() { return error; } };
   }
 
   window.Attachments = { create };

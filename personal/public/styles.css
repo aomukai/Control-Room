@@ -185,7 +185,7 @@ body[data-has-mind="false"] #mind-setup-heading { margin-bottom: 1.25rem; }
 .activity-expand input { margin: 0; }
 #native-activity .activity-entry .memory-text { display: none; }
 #native-activity.show-detail .activity-entry .memory-text { display: block; white-space: pre-wrap; }
-.native-activity-strip { display: flex; align-items: center; gap: .8rem; padding: .32rem .6rem; margin: 0 0 .4rem; border: 1px solid var(--border-color); border-radius: 6px; color: var(--muted); font-size: .78rem; }
+.native-activity-strip { display: flex; align-items: center; flex-wrap: wrap; gap: .35rem .8rem; padding: .32rem .6rem; margin: 0 0 .4rem; border: 1px solid var(--border-color); border-radius: 6px; color: var(--muted); font-size: .78rem; }
 .native-activity-strip[hidden] { display: none; }
 .native-activity-strip .strip-item { display: inline-flex; align-items: center; gap: .3rem; }
 .native-activity-strip .strip-item b { color: var(--text-bright); font-variant-numeric: tabular-nums; }
@@ -301,6 +301,13 @@ body { line-height: 1.55; }
 .attachment-remove:hover, .attachment-remove:focus-visible { color: var(--error); }
 .attach-btn { display: inline-flex; align-items: center; justify-content: center; width: 2rem; height: 2rem; padding: 0; flex: 0 0 auto; border: 1px solid var(--border); border-radius: .35rem; background: var(--field); cursor: pointer; }
 .attach-btn img { width: 16px; height: 16px; }
+#native-attach img { filter: brightness(0) invert(.7); }
+#native-history .answer-segment.markdown-body { white-space: normal; }
+#native-history .answer-segment pre { white-space: pre; overflow-x: auto; }
+#native-history .steer-note { background: color-mix(in srgb, var(--accent-color) 15%, transparent); border-left: 3px solid var(--accent-color); padding: .55rem .8rem; margin: .8rem 0; font-size: .94rem; color: var(--text-bright); overflow-wrap: anywhere; }
+#ide-card { max-width: min(18rem, 100%); min-width: 0; }
+.native-toolbar:has(#ide-card:not([hidden])) { flex-wrap: wrap; min-width: 0; }
+.native-toolbar:has(#ide-card:not([hidden]) option:checked:not([value=""])) :is(#native-runtime-control, #native-plan-control) { display: none; }
 .attach-btn:hover, .attach-btn:focus-visible { border-color: var(--accent); }
 .actions .attach-btn { margin-right: auto; }
 .web-toggle { display: inline-flex; align-items: center; gap: .35rem; font-size: .82rem; color: var(--muted); cursor: pointer; user-select: none; flex: 0 0 auto; }

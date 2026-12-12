@@ -289,6 +289,12 @@ class OpenAICompatible:
             raise InputError("Set the API key for this OpenAI-compatible provider in Settings first.")
         return entry["base_url"], entry["api_key"]
 
+    def agent_snapshot(self, provider_id):
+        """Resolve a private agent's URL and key from the same saved revision."""
+        provider_id = self._key(provider_id)
+        entry = self._entry(provider_id)
+        return self._public(provider_id, entry), entry["api_key"]
+
     def agent_providers(self):
         """Providers that declare model IDs, so they can back an Oh My Pi agent runtime.
 

@@ -19,7 +19,8 @@ from pathlib import Path
 
 from agent_sandbox import sandbox_command
 from yolo import yolo_enabled
-from assistant_provider import MAX_QUESTION_CHARS, loopback_base_url, memory_excerpts
+from assistant_provider import _split_inline_images, loopback_base_url, memory_excerpts
+from memories import MAX_MESSAGE_BYTES, clean_text
 from chatgpt_auth import APP_NAME
 from core_presets import identity_anchor
 
@@ -132,9 +133,10 @@ def _usage_tokens(payload):
             continue
         up = pick(candidate, "inputTokens", "input_tokens", "promptTokens", "prompt_tokens")
         down = pick(candidate, "outputTokens", "output_tokens", "completionTokens", "completion_tokens")
-        if up is not None or down is not None:
-            found.setdefault("input", up or 0)
-            found.setdefault("output", down or 0)
+        if up is not None:
+            found.setdefault("input", up)
+        if down is not None:
+            found.setdefault("output", down)
         # ACP's usage_update reports context-window consumption (used/size), not
         # per-turn input/output; surface it so the strip can show a window gauge.
         used = pick(candidate, "used", "contextUsed", "context_used", "tokensUsed")
@@ -310,6 +312,7 @@ class _Session:
     steers: deque = field(default_factory=deque)
     steer_requests: dict = field(default_factory=dict)
     steering_supported: bool = False
+    thinking: bool = False
 
     def emit(self, event_type, **fields):
         self.cursor += 1
@@ -602,8 +605,8 @@ class Runtime:
               effort=None, memory_grant=None):
         if not isinstance(question, str) or not question.strip():
             raise ValueError("Enter a question.")
-        if len(question) > MAX_QUESTION_CHARS:
-            raise ValueError(f"Keep the question to {MAX_QUESTION_CHARS:,} characters or fewer.")
+        clean_text(question, label="Question", max_bytes=MAX_MESSAGE_BYTES, strip=False)
+        transcript, _ = _split_inline_images(question)
         if workspace_id is None and workspace_path is None:
             # The existing native binding table stores TEXT NOT NULL.
             workspace_id = path = ""
@@ -712,7 +715,7 @@ class Runtime:
                     }
                 self._conversations.begin_native(
                     session.mycelium, session.conversation, session.id,
-                    _capture_text(question, token=token) or "[No storable text.]",
+                    _capture_text(transcript, token=token) or "[No storable text.]",
                     runtime_name=self._runtime_name, provenance=provenance, identity=identity,
                 )
             worker = threading.Thread(
@@ -838,6 +841,11 @@ class Runtime:
                         "UPDATE conversations SET thread_id = ? WHERE id = ?",
                         (session.thread_id, session.conversation),
                     )
+            if session.provider == "chatgpt-plan" and (
+                setup.get("model") not in (None, session.model)
+                or setup.get("modelProvider") not in (None, "openai_chatgpt_plan")
+            ):
+                raise RuntimeError("Codex selected a different model or provider than the saved plan.")
             for key, value in (("model", setup.get("model")), ("modelProvider", setup.get("modelProvider"))):
                 if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9._:/-]{1,128}", value):
                     session.observed[key] = value
@@ -855,7 +863,9 @@ class Runtime:
                 "was added. This block is context only.\n"
                 + json.dumps({"myceliumId": session.mycelium, "recollections": excerpts}, ensure_ascii=False)
             )
-            inputs = [{"type": "text", "text": question}]
+            text, images = _split_inline_images(question)
+            inputs = [{"type": "text", "text": text}]
+            inputs.extend({"type": "image", "url": f"data:{mime};base64,{data}"} for mime, data in images)
             if not session.identity_text:
                 inputs.append({"type": "text", "text": context})
             if session.editor_context:
@@ -1116,7 +1126,9 @@ class Runtime:
                 return
             item_type = _text(item.get("type"), 64)
             item_id = _text(item.get("id"), 128)
-            if item_type in TOOL_NAMES:
+            if item_type == "reasoning":
+                session.emit("phase", phase="thinking" if method == "item/started" else "working")
+            elif item_type in TOOL_NAMES:
                 status = _text(item.get("status"), 64)
                 if status not in TOOL_STATES:
                     status = "completed" if method == "item/completed" else "inProgress"
