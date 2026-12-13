@@ -144,6 +144,27 @@ test('live checkpoint waits for readiness then five seconds; preserves chat and 
   assert.equal(f.state.draft, 'unsent'); assert.equal(f.state.turns[0].answer, 'done');
 });
 
+test('slow sealing after 75 seconds still resumes exactly once', async () => {
+  const f = await fixture();
+  let clock = 1000;
+  f.ctx.Date = class extends Date { static now() { return clock; } };
+  await f.finish(); clock += 75000; await f.tick(1);
+  assert.equal(f.starts.length, 1);
+  assert.match(f.element('native-rollover-status').text, /75s/);
+  f.ctx.ready = true; await f.tick(8);
+  assert.equal(f.starts.length, 2); assert.equal(f.starts[1].resumeFrom, 't1');
+});
+
+test('explicit recovery after reload verifies before starting; double click ignored', async () => {
+  const f = await fixture();
+  f.view.rolloverJob = null; f.state.sessionId = null; f.state.status = '';
+  f.state.turns[0].checkpointId = 't1'; f.ctx.ready = true;
+  const button = f.element('native-resume-checkpoint');
+  button.click(); button.click(); await flush();
+  assert.equal(f.checks.length, 1); assert.equal(f.starts.length, 1);
+  await f.tick(6); assert.equal(f.starts.length, 2); assert.equal(f.starts[1].resumeFrom,'t1');
+});
+
 test('real queue wins in FIFO order without resume', async () => {
   const f = await fixture();
   f.state.queued.push({ question: 'one' }, { question: 'two' });

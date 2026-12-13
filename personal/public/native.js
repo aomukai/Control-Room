@@ -279,7 +279,11 @@ element("native-rollover").addEventListener("change", ({ target }) => {
   rolloverPrefs.set(view.rolloverKey, view.rollover);
   try { localStorage.setItem(view.rolloverKey, view.rollover ? "1" : "0"); } catch { /* session only */ }
 });
-element("native-rollover-cancel").addEventListener("click", () => cancelRollover());
+element("native-rollover-cancel").addEventListener("click", () => {
+  cancelRollover();
+  const state = currentConversation();
+  if (state) refreshNativeControls(state);
+});
 document.addEventListener("visibilitychange", () => { if (document.hidden) cancelRollover(); });
 window.addEventListener("pagehide", () => cancelRollover());
 window.addEventListener("storage", (event) => {
@@ -338,6 +342,28 @@ element("native-ripcord").addEventListener("click", async () => {
   }
 });
 
+function retryCheckpointId(view, state) {
+  if (!view?.workspaceId || !view.available || !view.rollover || !view.supportsRollover || !state?.conversationId
+      || state.needsTranscript || state.sending || state.stopping || state.queued.length || turnRunning(state)
+      || view.rolloverJob?.waiting) return null;
+  const id = state.turns.at(-1)?.checkpointId;
+  return id && (!state.sessionId || id === state.sessionId) ? id : null;
+}
+
+element("native-resume-checkpoint").addEventListener("click", () => {
+  const view = nativeView, state = currentConversation();
+  const turnId = retryCheckpointId(view, state);
+  if (!turnId || document.hidden || mode !== "files-view" || workspaceView?.id !== view.workspaceId) return;
+  cancelRollover(view);
+  state.error = "";
+  state.sessionId = turnId;
+  state.status = "completed";
+  view.rolloverJob = { controller: new AbortController(), grant: bindingBody(view).memoryGrant,
+    checkpoint: true, conversationId: state.conversationId, turnId };
+  finishRollover(view, state);
+  refreshNativeControls(state);
+});
+
 function finishRollover(view, state) {
   const job = view.rolloverJob;
   if (!job?.checkpoint || state.status !== "completed" || !liveRollover(view, state, job)) {
@@ -347,7 +373,7 @@ function finishRollover(view, state) {
   if (job.waiting) return;
   job.waiting = true;
   rolloverStatus("Waiting for Mycelium to verify the checkpoint…");
-  const deadline = Date.now() + 45000;
+  const waitingSince = Date.now();
   let seconds = 5;
   function countdown() {
     if (view.rolloverJob !== job) return;
@@ -369,8 +395,12 @@ function finishRollover(view, state) {
       });
       if (view.rolloverJob !== job) return;
       if (result.ready === true) countdown();
-      else if (Date.now() >= deadline) throw new Error("Checkpoint still pending after 45 seconds.");
-      else if (result.ready === false) job.timer = setTimeout(check, 1000);
+      else if (result.ready === false) {
+        const elapsed = Math.floor((Date.now() - waitingSince) / 1000);
+        if (elapsed >= 600) throw new Error("Still waiting for memory. Use Resume checkpoint to retry.");
+        rolloverStatus(`Saving checkpoint to Mycelium… ${elapsed}s elapsed. Auto-resume is still on.`);
+        job.timer = setTimeout(check, elapsed < 90 ? 1000 : 5000);
+      }
       else throw new Error("Invalid checkpoint response.");
     } catch (error) {
       if (view.rolloverJob !== job) return;
@@ -556,6 +586,7 @@ async function loadNativeHistory(view) {
 
 function savedTurn(turn) {
   return {
+    checkpointId: turn.state === "complete" && turn.answer?.includes("[MYCELIUM_CHECKPOINT]") ? turn.id : null,
     question: turn.question, answer: turn.state === "running" ? "" : turn.answer || "",
     steers: turn.steers || [],
     evidence: turn.evidence, error: turn.error, provenance: turn.provenance, core: turn.core,
@@ -574,6 +605,7 @@ async function reconcileNativeTranscript(view, state, sessionId) {
     if (last?.id !== sessionId || last.state === "running") return;
     state.turns = detail.turns.map(savedTurn);
     renderNativeTranscript(state);
+    refreshNativeControls(state);
   } catch {
     // Live events remain visible if durable history is temporarily unavailable.
   }
@@ -745,6 +777,7 @@ new MutationObserver(() => {
 function refreshNativeControls(state) {
   const running = turnRunning(state);
   renderRipcord(nativeView, state);
+  element("native-resume-checkpoint").hidden = !retryCheckpointId(nativeView, state);
   element("native-new").disabled = running && !state.needsTranscript;
   element("native-stop").disabled = state.starting || !running || !state.sessionId || state.status === "cancelling" || state.stopping;
   element("native-send").disabled = state.needsTranscript || state.sending || state.starting || !nativeView.available;
