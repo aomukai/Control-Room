@@ -50,6 +50,7 @@ class IdeContinuation(TestCase):
                     return turn
                 first = start('original private transcript')
                 self.assertTrue(first.rollover_enabled)
+                self.assertEqual(first.context_status()['status'], 'unknown')
                 first.started_turn = True
                 first.thread_id, first.turn_id = 'thread', 'turn'
                 with runtime._conversation_db() as db:
@@ -72,6 +73,16 @@ class IdeContinuation(TestCase):
                 import subprocess, os, sys
                 runtime._start_recall(first)
                 try:
+                    import json
+                    def check():
+                        return json.loads(subprocess.check_output([sys.executable, 'ripcord.py', '--context-status'],
+                            env={**os.environ, 'CONTROL_ROOM_RECALL_URL': first.recall_url},
+                            cwd=Path(__file__).resolve().parents[1]))
+                    self.assertEqual(check()['used'], 32768)
+                    first.emit('usage', context_used=94000, context_size=131072)
+                    first.emit('usage', input=99, output=33)
+                    self.assertEqual(check()['before_safety'], 98304-94000)
+                    self.assertIsNone(first.ripcord_payload)
                     result = subprocess.run([sys.executable, 'ripcord.py', '--objective', 'test',
                                              '--verified', payload['verified'], '--next-action', 'run fixture',
                                              *(['--ask-user', 'Which option?'] if wait else [])],

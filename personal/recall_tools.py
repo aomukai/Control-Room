@@ -105,6 +105,7 @@ def _handoff(arguments):
 class _TurnHTTPServer(ThreadingHTTPServer):
     tools: Optional[RecallTools]
     ripcord: Optional[Callable[[dict], str]]
+    context_status: Optional[Callable[[], dict]]
     capability: bytes
 
 
@@ -174,12 +175,20 @@ class _MCPHandler(BaseHTTPRequestHandler):
             catalogue = TOOLS if server.tools is not None else ()
             if server.ripcord is not None:
                 catalogue += (RIPCORD_TOOL,)
+            if server.context_status is not None:
+                catalogue += ({"name": "context_status", "description":
+                               "Read latest context usage, sample age and room before safety. No handoff.",
+                               "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},)
             result = {"tools": catalogue}
         elif method == "tools/call":
             handoff = params.get("name") == "ripcord"
             try:
                 arguments = params.get("arguments", {})
-                if handoff and server.ripcord is not None:
+                if params.get("name") == "context_status":
+                    if arguments != {} or server.context_status is None:
+                        raise ValueError("Context status unavailable.")
+                    text = json.dumps(server.context_status())
+                elif handoff and server.ripcord is not None:
                     text = server.ripcord(_handoff(arguments))
                 elif not handoff and server.tools is not None:
                     text = json.dumps(server.tools.call(params.get("name"), arguments), ensure_ascii=False)
@@ -198,10 +207,11 @@ class _MCPHandler(BaseHTTPRequestHandler):
 
 
 class TurnRecallServer:
-    def __init__(self, tools, *, ripcord=None):
+    def __init__(self, tools, *, ripcord=None, context_status=None):
         self._server = _TurnHTTPServer(("127.0.0.1", 0), _MCPHandler)
         self._server.tools = tools
         self._server.ripcord = ripcord
+        self._server.context_status = context_status
         path = "/" + secrets.token_urlsafe(32)
         self._server.capability = path.encode("ascii")
         self.url = f"http://127.0.0.1:{self._server.server_port}{path}"

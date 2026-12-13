@@ -4,10 +4,12 @@ import argparse
 from http.client import HTTPConnection, HTTPException
 import json
 import os
+import sys
 import re
 
 
 def main():
+    checking = sys.argv[1:] == ["--context-status"]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--objective", required=True)
     parser.add_argument("--verified", required=True)
@@ -16,13 +18,13 @@ def main():
     parser.add_argument("--blockers", default="")
     parser.add_argument("--ask-user", default=argparse.SUPPRESS, help="Display these questions and wait for a reply")
     parser.add_argument("--continuation", choices=("resume", "wait"), default=argparse.SUPPRESS)
-    fields = vars(parser.parse_args())
+    fields = {} if checking else vars(parser.parse_args())
     match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})(/[a-zA-Z0-9_-]{43})",
                          os.environ.get("CONTROL_ROOM_RECALL_URL", ""))
     if not match or int(match[1]) > 65535:
         raise SystemExit("Ripcord is unavailable outside an enabled IDE turn.")
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                       "params": {"name": "ripcord", "arguments": fields}})
+                       "params": {"name": "context_status" if checking else "ripcord", "arguments": fields}})
     # Direct loopback only: never proxy or follow redirects with the capability.
     connection = HTTPConnection("127.0.0.1", int(match[1]), timeout=30)
     try:

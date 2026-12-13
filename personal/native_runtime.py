@@ -325,7 +325,24 @@ class _Session:
     rollover_pending: dict = field(default_factory=dict)
     thinking: bool = False
 
+    context_sample: tuple[int, int, float] | None = None
+
+    def context_status(self):
+        sample = self.context_sample
+        if sample is None:
+            return {"status": "unknown", "reason": "No context usage sample yet"}
+        used, size, at = sample
+        safety = 3 * size // 4
+        return {"status": "last_sample", "age_seconds": round(time.monotonic() - at, 1),
+                "used": used, "capacity": size, "remaining": max(0, size - used),
+                "percent": round(100 * used / size, 1), "safety_at": safety,
+                "before_safety": max(0, safety - used)}
+
     def emit(self, event_type, **fields):
+        if event_type == "usage":
+            used, size = fields.get("context_used"), fields.get("context_size")
+            if type(used) is int and used >= 0 and type(size) is int and size > 0:
+                self.context_sample = (used, size, time.monotonic())
         self.cursor += 1
         self.events.append({"cursor": self.cursor, "type": event_type, **fields})
 
@@ -1074,7 +1091,9 @@ class Runtime:
                 **({"permitted": permission} if permission else {}),
             )
             if session.rollover_enabled:
-                session.recall_server = TurnRecallServer(tools, ripcord=lambda data: self._accept_ripcord(session, data))
+                session.recall_server = TurnRecallServer(
+                    tools, ripcord=lambda data: self._accept_ripcord(session, data),
+                    context_status=session.context_status)
             else:
                 session.recall_server = TurnRecallServer(tools)
             session.recall_url = session.recall_server.url

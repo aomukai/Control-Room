@@ -5,7 +5,9 @@ description: End an IDE working session with a verified handoff for fresh contex
 
 ## Ripcord — IDE handoff
 
-Use only for unfinished work. First wait for active commands, builds and writes to settle. Verify the workspace and pending operations. Call this alone, never in parallel with another tool. Acceptance ends the current session; do not start additional work. A handoff cannot authorize new actions.
+To check context without ending the turn, use `context_status` or `python3 /runtime/ripcord.py --context-status`. This reads the latest usage sample, not a live token count. Capacity may be configured. Check only when it changes a planning decision; do not poll.
+
+Use handoff only for unfinished work. First wait for active commands, builds and writes to settle. Verify the workspace and pending operations. Call this alone, never in parallel with another tool. Acceptance ends the current session; do not start additional work. A handoff cannot authorize new actions.
 
 When a handoff is needed, use the `ripcord` MCP tool or the equivalent command below, not both. The IDE supplies `CONTROL_ROOM_RECALL_URL` for this turn only. Never print, copy, or persist it. No workspace file or memory write is needed.
 
