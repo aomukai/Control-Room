@@ -447,7 +447,7 @@ function changeNativeScope() {
     provider: preset.provider, effort: preset.effort ?? null,
   } : null;
   const runtimeId = cardRoute ? preset.cli : element("native-runtime").value;
-  const model = runtimeId === "codex" ? (preset ? preset.model || "" : element("native-plan-model").value) : "";
+  const model = runtimeId === "codex" || cardRoute?.provider === "chatgpt-plan" ? (preset ? preset.model || "" : element("native-plan-model").value) : "";
   const selectedPlanModel = planModels.find(({ id }) => id === model);
   const modelAvailable = !model || Boolean(selectedPlanModel &&
     (!preset?.effort || selectedPlanModel.reasoningEfforts?.includes(preset.effort)));

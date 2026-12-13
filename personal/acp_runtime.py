@@ -187,6 +187,10 @@ class ACPRuntime(Runtime):
         return self.config["command"]
 
     def _selected_effort(self, provider, model, effort, core_preset):
+        if self.config.get("subscription"):
+            if not plan_omp(core_preset) or core_preset["id"] != self.config["subscription"] or model != self.config["model"]:
+                raise ValueError("The subscription card changed.")
+            return super()._selected_effort(provider, model, effort, {**core_preset, "runtimeId": self._runtime_id})
         if omp_card(core_preset):
             selector = f"{core_preset['endpoint']}/{core_preset['model']}"
             if (self.config["binding"][2] != [selector, self.config.get("endpoint")]
@@ -204,6 +208,8 @@ class ACPRuntime(Runtime):
                 "effort": None}
 
     def memory_destination(self, provider):
+        if self.config.get("subscription") and provider == "chatgpt-plan":
+            return super().memory_destination(provider)
         if provider != "configured":
             raise ValueError("This CLI uses the provider in its own configuration.")
         if self.config.get("recallLocal") is True:
@@ -256,6 +262,26 @@ class ACPRuntime(Runtime):
         profile.mkdir(parents=True, mode=0o700, exist_ok=True)
         settings = [*self.config["settings"], *self.config["mounts"]]
         env = {"HOME": "/profile", "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", **self.config["env"]}
+        if self.config.get("subscription"):
+            from plan_proxy import PlanProxy
+            from omp_catalog import KEY_ENV
+            proxy = PlanProxy(session.plan_token, session.model,
+                              permitted=session.recall_permission if session.recall_enabled else None)
+            session.plan_proxy, session.plan_token = proxy, None
+            env[KEY_ENV] = proxy.capability
+            catalog = OmpCatalog([], session.plan_profile.name)
+            levels = [v for v in session.plan_metadata.get("reasoningEfforts", [])
+                      if v in ("minimal", "low", "medium", "high", "xhigh", "max")]
+            thinking = {}
+            if levels:
+                default = "low" if "low" in levels else levels[0]
+                thinking = {"reasoning": True, "thinking": {"mode": "effort", "efforts": levels, "defaultLevel": default}}
+            files = catalog.settings("control-plan", {"baseUrl": proxy.base_url, "api": "openai-responses", "apiKey": KEY_ENV},
+                                     [{"id": session.model, "name": session.model, "input": ["text", "image"],
+                                       "contextWindow": session.plan_metadata.get("contextWindow", 131072),
+                                       "maxTokens": 8192, **thinking}],
+                                     "control-plan/" + session.model)
+            settings.extend((Path(source), target) for target, source in files.items())
         # The declared extra mounts (shared, read-only host directories such as
         # the .NET toolchain cache) and their environment redirections are
         # applied centrally inside sandbox_command(), so every sandboxed core
@@ -354,6 +380,8 @@ class ACPRuntime(Runtime):
                 status = "cancelled"
                 return
             self._start_recall(session)
+            if self.config.get("subscription"):
+                session.plan_profile = TemporaryDirectory(prefix="omp-plan-")
             server = self._launch(session, command)
             with self._lock:
                 session.server = server
@@ -452,6 +480,8 @@ class ACPRuntime(Runtime):
             prompt = server.request("session/prompt", {"sessionId": session.thread_id, "prompt": parts})
             deadline = time.monotonic() + TURN_TIMEOUT
             size = self.config.get("contextWindow")
+            if self.config.get("subscription"):
+                size = session.plan_metadata.get("contextWindow", size)
             meter = None
             if (session.rollover_enabled and session.steering_supported and self._uses_omp_memory_skill()
                     and type(size) is int and size > 0):
@@ -549,9 +579,16 @@ class ACPRuntime(Runtime):
                     server.close()
             finally:
                 try:
+                    if self.config.get("subscription"):
+                        session.plan_token = None
+                        if session.plan_proxy is not None:
+                            session.plan_proxy.close()
+                        if getattr(session, "plan_profile", None):
+                            session.plan_profile.cleanup()
                     self._close_recall(session)
                 finally:
                     self._finish_capture(session, status)
+                    session.plan_proxy = None
                     with self._lock:
                         session.recall_url = None
                         session.server = None
@@ -749,7 +786,14 @@ class OmpWorkbenchRuntime(ACPRuntime):
         return super().start(scope, workspace, path, conversation, question, [], **options)
 
 
+def plan_omp(card):
+    return bool(card and card.get("runtimeId") == "chatgpt-plan-omp" and card.get("provider") == "chatgpt-plan"
+                and card.get("cli") == "oh-my-pi" and not card.get("endpoint") and card.get("model"))
+
+
 def omp_card(card):
+    if plan_omp(card):
+        return True
     if not card or not card.get("endpoint") or not card.get("model"):
         return False
     cli = card.get("cli") or ""
@@ -914,7 +958,13 @@ class AgentRuntimes:
             if not omp_card(card) or card["cli"] in self.custom.rows or (
                     card["cli"] in self.configured and card["cli"] not in self.omp_ids):
                 raise InputError("Choose Oh My Pi and a saved endpoint and model for this workspace.")
-            row, metadata = self.omp_catalog.card_profile(card["endpoint"], card["model"])
+            if plan_omp(card):
+                row = {"name": ("ChatGPT · " + card["model"])[:64], "command": "omp", "args": ["acp"],
+                       "modelBinding": ["chatgpt-plan", card["model"]]}
+                metadata = {"family": "oh-my-pi", "modelProvider": "chatgpt-plan", "model": card["model"],
+                            "subscription": card["id"], "contextWindow": 131072}
+            else:
+                row, metadata = self.omp_catalog.card_profile(card["endpoint"], card["model"])
             binding = json.dumps([card["id"], row["modelBinding"]]).encode()
             key = "omp-card-" + sha256(binding).hexdigest()[:24]
             metadata["workspaceCard"] = True
@@ -933,6 +983,8 @@ class AgentRuntimes:
                 else:
                     agent.config = config
                     agent._runtime_name = config["name"]
+            if plan_omp(card):
+                agent._plan = self.items["codex"]._plan
             return agent
 
     def _workspace_agent(self, runtime_id, workspace, path, card):

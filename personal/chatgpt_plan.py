@@ -205,7 +205,10 @@ class ChatGPTPlan:
                 if isinstance(slug, str) and MODEL.fullmatch(slug) and isinstance(name, str):
                     name = name.encode("utf-8", errors="replace").decode("utf-8").strip()[:128]
                     if name:
-                        option = {"id": slug, "name": name}
+                        option: dict = {"id": slug, "name": name}
+                        window = row.get("context_window") or row.get("max_context_window")
+                        if type(window) is int and window > 0:
+                            option["contextWindow"] = window
                         efforts = _reasoning_options(row)
                         if efforts:
                             option["reasoningEfforts"] = efforts
@@ -217,6 +220,11 @@ class ChatGPTPlan:
         with self._lock:
             self._cache = (account, time.monotonic() + 120, ordered, thresholds)
         return ordered
+
+    def cached_model(self, model, account):
+        with self._lock:
+            rows = self._cache[2] if self._cache and self._cache[0] == account else []
+            return next((dict(row) for row in rows if row["id"] == model), {})
 
     def credentials_for_model(self, model):
         if not isinstance(model, str) or not MODEL.fullmatch(model):

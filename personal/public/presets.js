@@ -291,7 +291,7 @@
   function renderAssignments() {
     for (const task of ["conversation", "coding"]) {
       const field = element(`core-default-${task}`);
-      const options = presets.filter((preset) => task !== "coding" || (preset.cli && preset.provider !== "chatgpt-plan"));
+      const options = presets.filter((preset) => task !== "coding" || preset.cli);
       field.replaceChildren(option("", task === "coding" ? "Same as conversation" : "No default"),
         ...options.map(({ id, name }) => option(id, name)));
       field.value = assignments[task] || "";
@@ -738,6 +738,11 @@
   }
 
   function renderCliChoices(preferred = cliSelect.value) {
+    if (isPlan()) {
+      cliSelect.replaceChildren(option("codex", "Codex"), option("oh-my-pi", "Oh My Pi"));
+      cliSelect.value = preferred === "oh-my-pi" ? preferred : "codex";
+      return;
+    }
     const rows = cliChoices();
     // Keep the card's own runtime selectable even if the CLI is not currently discovered.
     if (preferred && !rows.some((row) => row.id === preferred)) {
@@ -833,14 +838,15 @@
     deleteEndpoint.hidden = !endpoint;
     planLogin.hidden = !isPlan();
     planLogin.textContent = planStatus?.planUsage ? "Reconnect ChatGPT" : "Sign in with ChatGPT";
-    cliSelect.disabled = browseCli.disabled = isPlan();
+    cliSelect.disabled = false;
+    browseCli.disabled = isPlan();
     if (isPlan()) {
       baseUrlRow.hidden = keyRow.hidden = true;
       fetchModels.hidden = false;
       connectionHint.textContent = planStatus?.state === "connected" && planStatus.planUsage
         ? "Connected to ChatGPT. Fetch your subscription models below. No API key needed."
         : "Sign in to use an eligible ChatGPT plan. This is separate from an OpenAI API key.";
-      presetNote.textContent = "Workbench chat only for now; IDE routing isn’t enabled on this connection.";
+      presetNote.textContent = "Workbench uses the subscription directly. The IDE uses your chosen environment.";
       presetNote.hidden = false;
     }
     keyHint.textContent = endpoint?.hasKey
@@ -854,6 +860,7 @@
     if (!endpoint) return;
     endpointEditId = endpoint.id;
     draftProvider = "";
+    renderCliChoices(ompHarnessId());
     endpointSelect.value = endpoint.id;
     baseUrlField.value = endpoint.baseUrl;
     resetCatalog();
@@ -865,6 +872,7 @@
     resetCatalog();
     endpointEditId = null;
     draftProvider = key;
+    renderCliChoices(isPlan() ? "codex" : ompHarnessId());
     endpointSelect.value = key ? `new:${key}` : "";
     baseUrlField.value = PROVIDER_PRESETS.find((template) => template.key === key)?.baseUrl || "";
     apiKeyField.value = "";
@@ -1066,7 +1074,7 @@
     resetCatalog();
     if (planCard) {
       baseUrlField.value = "";
-      renderCliChoices("codex");
+      renderCliChoices(preset.cli);
       updateKeyHint();
       return;
     }
@@ -1253,7 +1261,7 @@
     const name = nameField.value.trim();
     const baseUrl = baseUrlField.value.trim();
     const modelId = modelField.value.trim();
-    const cliId = isPlan() ? "codex" : cliSelect.value || null;
+    const cliId = cliSelect.value || null;
     const prior = presets.find(({ id }) => id === edit.value);
     errorNote.textContent = "";
     if (isPlan() && !modelId) {
@@ -1293,7 +1301,7 @@
       }
       const preset = await request(prior ? `/api/core-presets/${encodeURIComponent(prior.id)}` : "/api/core-presets", {
         method: prior ? "PUT" : "POST",
-        body: { name, endpoint: endpointId || null, model: modelId || null, cli: cliId, internet: internetField.checked },
+        body: { name, endpoint: isPlan() && cliId === "oh-my-pi" ? "chatgpt-plan" : endpointId || null, model: modelId || null, cli: cliId, internet: internetField.checked },
       });
       if (prior) {
         if (["endpoint", "model", "cli"].some((key) => preset[key] !== prior[key])) {

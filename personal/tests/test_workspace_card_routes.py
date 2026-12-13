@@ -89,6 +89,17 @@ class WorkspaceCards(TestCase):
         self.assertEqual([row['id'] for row in rows], [result['conversationId']])
         return agent, session
 
+    def test_omp_plan(self):
+        card = self.cards.create({'name':'Plan OMP', 'endpoint':'chatgpt-plan', 'cli':'oh-my-pi', 'model':'plan-test'})
+        self.assertEqual(card['provider'], 'chatgpt-plan')
+        self.assertEqual(self.handler._memory_destination(card, card['id']), ('openai', 'OpenAI'))
+        with self.assertRaises(ValueError):
+            self.route(card, runtimeId='chatgpt-plan')
+        agent, session = self.start(card, ACPRuntime)
+        self.assertIsNot(agent, self.codex)
+        self.plan.credentials_for_model.assert_called_once_with('plan-test')
+        self.assertEqual((session.provider, session.model), ('chatgpt-plan', 'plan-test'))
+
     def test_plan_uses_exact_model_and_subscription(self):
         card = self.cards.create({'name': 'Plan', 'cli': 'codex', 'model': 'plan-test'})
         self.assertEqual(card['runtimeId'], 'chatgpt-plan')

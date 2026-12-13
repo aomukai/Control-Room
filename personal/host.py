@@ -338,6 +338,8 @@ class Handler(BaseHTTPRequestHandler):
         if provider not in ("configured", "chatgpt-plan", "openai-compatible"):
             raise InputError("Choose an available provider.")
         from acp_runtime import omp_card
+        if card_id and provider == "chatgpt-plan":
+            return ("openai", "OpenAI")
         if card_id and omp_card(route):
             agent = self.server.agents.card_runtime(route, required=False)
             destination = agent.memory_destination("configured")
@@ -405,6 +407,10 @@ class Handler(BaseHTTPRequestHandler):
             if runtime == "chatgpt-plan" and preset.get("cli") == "codex" and model and provider == "chatgpt-plan":
                 runtime = "codex"
                 preset = {**preset, "runtimeId": runtime}
+            elif runtime == "chatgpt-plan-omp" and provider == "chatgpt-plan":
+                agent = getattr(self.server, "agents").card_runtime(preset)
+                return agent._runtime_id, dict(provider=provider, model=model, effort=effort, identity=identity,
+                                               core_preset=preset, memory_grant=data.get("memoryGrant"))
             elif provider == "openai-compatible":
                 agent = self.server.agents.card_runtime(preset)
                 runtime, provider, model = agent._runtime_id, "configured", None
@@ -450,7 +456,7 @@ class Handler(BaseHTTPRequestHandler):
                 editor_context = "User-attached editor context (quoted source):\n" + json.dumps(attachment, ensure_ascii=False)
             memories = [] if config["identity"] else self.server.library.memories(mycelium_id, _split_inline_images(question)[0], limit=4)
             if "rollover" in data or "resumeFrom" in data:
-                config.update(rollover=data.get("rollover", False), resume_from=data.get("resumeFrom"))
+                config = {**config, "rollover": data.get("rollover", False), "resume_from": data.get("resumeFrom")}
             self.json(201, self.server.agents.start(runtime_id, mycelium_id, workspace_id, workspace_path, conversation_id,
                                          question, memories, editor_context=editor_context, **config))
             return

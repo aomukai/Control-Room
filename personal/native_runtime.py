@@ -282,6 +282,7 @@ class _Session:
     recall_enabled: bool = False
     recall_permission: object | None = field(default=None, repr=False)
     observed: dict = field(default_factory=dict)
+    plan_metadata: dict = field(default_factory=dict, repr=False)
     plan_token: str | None = field(default=None, repr=False)
     plan_proxy: object | None = field(default=None, repr=False)
     turn_id: str | None = None
@@ -542,7 +543,7 @@ class Runtime:
             settings += ({"memoryDestination": recall_destination, "memoryCard": recall_card},)
         return sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
 
-    def memory_destination(self, provider):
+    def memory_destination(self, provider) -> tuple[str, str] | None:
         if provider == "chatgpt-plan":
             return "openai", "OpenAI"
         if provider == "configured":
@@ -775,6 +776,8 @@ class Runtime:
                                identity_name=identity["name"] if identity else None,
                                recall_enabled=recall_enabled, recall_permission=permission,
                                plan_token=token, editor_context=editor_context)
+            if account and self._plan is not None and self._runtime_id.startswith("omp-card-"):
+                session.plan_metadata = self._plan.cached_model(model, account)
             if self._conversations is not None:
                 provenance = {
                     "runtime": self._runtime_id, "runtimeName": self._runtime_name,

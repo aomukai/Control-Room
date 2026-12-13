@@ -154,7 +154,9 @@ class CorePresets:
         endpoint, model, cli = row["endpoint"], row["model"], row["cli"]
         # Compatibility projection for the chat/IDE surfaces that still route by
         # a (runtimeId, provider) pair. Derived, never stored.
-        if endpoint:
+        if endpoint == DIRECT_PLAN and cli == "oh-my-pi" and model:
+            endpoint, runtime_id, provider = None, "chatgpt-plan-omp", DIRECT_PLAN
+        elif endpoint:
             runtime_id, provider = endpoint, "openai-compatible"
         elif cli == "codex" and model:
             runtime_id, provider = "chatgpt-plan", "chatgpt-plan"
@@ -214,7 +216,12 @@ class CorePresets:
         cli = self._optional(settings.get("cli"), "CLI")
         if model is not None and MODEL.fullmatch(model) is None:
             raise InputError("Enter a valid model ID, for example deepseek/deepseek-v4.1-flash.")
-        if endpoint is not None and not self._known_endpoint(endpoint):
+        if old and old.get("runtimeId") == "chatgpt-plan-omp" and "endpoint" not in row and cli == "oh-my-pi":
+            endpoint = DIRECT_PLAN
+        if endpoint == DIRECT_PLAN:
+            if cli != "oh-my-pi" or not model:
+                raise InputError("Choose a subscription model and Oh My Pi.")
+        elif endpoint is not None and not self._known_endpoint(endpoint):
             raise InputError("Choose a saved OpenAI-compatible endpoint.")
         if cli is not None and not self._known_cli(cli):
             raise InputError("Choose an available CLI runtime.")
