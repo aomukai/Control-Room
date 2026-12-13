@@ -25,6 +25,29 @@ class ExtraMountsConfigTest(unittest.TestCase):
         path.write_text(json.dumps(document))
         return path
 
+    def test_conversation_scratch_survives_fresh_sandboxes(self):
+        import subprocess
+        from unittest.mock import patch
+        repo = self.root / 'repo'
+        repo.mkdir()
+        def run(profile, mode, script, workspace: str | None = str(repo)):
+            path = self.root / profile
+            path.mkdir(exist_ok=True)
+            with patch('agent_sandbox.resolve_mounts', return_value=([], {})):
+                cmd = sandbox_command(path, workspace, '/bin/sh', '/agent', confined=mode)
+            subprocess.run(cmd + ['-ec', script], check=True, timeout=10)
+        for mode in (True, False):
+            chat = str(mode)
+            run(chat, mode, 'printf verified > /tmp/check.log')
+            run(chat, mode, 'test "$(cat /tmp/check.log)" = verified')
+            run(chat+'-other', mode, 'test ! -e /tmp/check.log')
+            run(chat, mode, 'test ! -e /tmp/check.log', None)
+        self.assertFalse(list(repo.iterdir()))
+        (self.root / 'unsafe').mkdir()
+        (self.root / 'unsafe/ide-tmp').symlink_to(repo)
+        with self.assertRaisesRegex(RuntimeError, 'Unsafe'):
+            run('unsafe', True, 'exit 1')
+
     def test_missing_file_grants_nothing(self):
         self.assertEqual(load_extra_mounts(self.root / "absent.json"), ([], {}))
 

@@ -182,9 +182,19 @@ def sandbox_command(profile, workspace, command, target, *, settings=(),
         from yolo import sandbox_enabled
         confined = sandbox_enabled(data_root)
     mounts, environment = resolve_mounts(workspace_id, data_root=data_root)
+    # Profile identity follows the visible conversation across fresh runtime
+    # threads. Resolve the link *inside* the sandbox, never bind a nested
+    # agent-writable path from the host. Non-workspace jobs stay ephemeral.
+    temp = ["--tmpfs", "/tmp"]
+    if workspace:
+        scratch = Path(profile) / "ide-tmp"
+        scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if scratch.is_symlink():
+            raise RuntimeError("Unsafe IDE scratch directory.")
+        temp = ["--symlink", "/profile/ide-tmp", "/tmp"]
     if confined:
         args = [bwrap, "--unshare-all", "--share-net", "--die-with-parent",
-                "--new-session", "--cap-drop", "ALL", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
+                "--new-session", "--cap-drop", "ALL", "--proc", "/proc", "--dev", "/dev", *temp]
         for directory in ("/usr/bin", "/usr/lib", "/usr/lib64", "/usr/share", "/etc/ssl",
                           "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"):
             args.extend(("--ro-bind-try", directory, directory))
@@ -197,7 +207,7 @@ def sandbox_command(profile, workspace, command, target, *, settings=(),
         # and data file is reachable at its real path. The read-only system
         # trees are the same set the confined profile binds.
         args = [bwrap, "--unshare-user", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
-                "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
+                "--proc", "/proc", "--dev", "/dev", *temp]
         for directory in ("/usr/bin", "/usr/lib", "/usr/lib64", "/usr/share",
                           "/etc/ssl", "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"):
             args.extend(("--ro-bind-try", directory, directory))
