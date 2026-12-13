@@ -32,16 +32,102 @@ class DreamTests(unittest.TestCase):
             for i in range(2):
                 db.execute("insert into turns(id,chat,created,question,core,state,capture,evidence) values (?,'c','now','hi','test','complete',0,?)",(str(i),json.dumps(self.ids)))
 
+    def raw(self, text, turn='0', *, imported=False, snapshot=True):
+        conv = self.server.conversations
+        conv.close()  # drive capture deterministically, without the outbox worker
+        with conv.db(self.scope) as db:
+            db.execute('UPDATE turns SET answer=?,capture=1 WHERE id=?',(text,turn))
+            if imported:
+                db.execute("INSERT INTO chat_kinds VALUES ('c','chatgpt-import')")
+            if snapshot:
+                conv.record_provenance(db,self.scope,'c',turn,'test',None,presetId='a'*32)
+            conv.queue(db,'c',turn,'hi',text)
+            raw=db.execute('SELECT snapshot FROM turn_provenance WHERE turn=?',(turn,)).fetchone()
+            ids=[]
+            for op,body in db.execute('SELECT id,body FROM outbox WHERE turn=? ORDER BY rowid',(turn,)).fetchall():
+                source=('chatgpt-import/' if imported else 'conversation/')+op
+                key=self.lib.capture(self.scope,body,operation_id=op,source=source,
+                                     provenance=json.loads(raw[0]) if raw else None)['id']
+                ids.append(key)
+                db.execute("UPDATE outbox SET state='sealed',receipt=? WHERE id=?",(key,op))
+            return ids
+
+    def report(self):
+        self.work.run(self.settings,lambda:False)
+        return json.loads(self.plan.read_text())
+
     def test_parts_and_missing_tail(self):
-        from dream_work import original_parts
+        ids=self.raw('星'*1500)
+        report=self.report()
+        self.assertEqual(report['messageParts'],[ids[1:]])
+        self.assertEqual(report['messageIssues'],[])
+        self.assertNotIn('星',json.dumps(report,ensure_ascii=False))
         with self.server.conversations.db(self.scope) as db:
-            text='星'*1500
-            db.execute("update turns set answer=? where id='0'",(text,))
-            self.server.conversations.queue(db,'c','0','hi',text)
-            db.execute("update outbox set state='sealed',receipt=id")
-            self.assertTrue(all(ok for _,ok in original_parts(db)))
-            db.execute("delete from outbox where part=2")
-            self.assertFalse(all(ok for _,ok in original_parts(db)))
+            db.execute('DELETE FROM outbox WHERE part=2')
+        report=self.report()
+        self.assertFalse(report['messageParts'])
+        self.assertEqual(set(report['unverified']),set(ids[1:]))
+        self.assertEqual(report['messageIssues'][0]['reason'],'missing_or_extra_part')
+        self.assertTrue(set(ids[1:]).isdisjoint(report['structural']))
+
+    def test_independent_repeats_and_unknown_history(self):
+        a=self.raw('hi',snapshot=False)
+        b=self.raw('hi','1')
+        result=self.report()
+        self.assertEqual(result['exactRepeats'],[[a[0],b[0]],[a[1],b[1]]])
+        self.assertEqual([x['provenance'] for x in result['verifiedMessages']],
+                         ['unknown','unknown','matched','matched'])
+        with self.lib.open(self.scope) as store:
+            with store.db:
+                store.db.execute('DELETE FROM memory_provenance WHERE id=?',(b[1],))
+        result=self.report()
+        self.assertEqual(result['messageIssues'][0]['reason'],'snapshot')
+        self.assertEqual(result['exactRepeats'],[[a[0],b[0]]])
+
+    def test_sealed_receipt_with_no_cluster(self):
+        self.server.conversations.close()
+        from dream_audit import _key
+        with self.server.conversations.db(self.scope) as db:
+            self.server.conversations.queue(db,'c','0','hi')
+            key=_key('c/0/user/1')
+            db.execute("UPDATE outbox SET state='sealed',receipt=?",(key,))
+        issue=self.report()['messageIssues'][0]
+        self.assertEqual(issue['missingClusters'],[key])
+        self.assertEqual(issue['reason'],'missing_cluster')
+
+    def test_import_source_and_missing_receipts(self):
+        keys=self.raw('hello'*40, imported=True)
+        self.assertFalse(self.report()['messageIssues'])
+        with self.lib.open(self.scope) as store:
+            with store.db:
+                store.db.execute("UPDATE memories SET source='wrong' WHERE id=?",(keys[1]+'-0001',))
+        self.assertEqual(self.report()['messageIssues'][0]['reason'],'source')
+        with self.server.conversations.db(self.scope) as db:
+            db.execute('DELETE FROM outbox')
+        self.assertEqual(set(self.report()['unverified']),set(keys))
+
+    @patch('dream_work.propose')
+    def test_bad_receipt_not_sent_or_paired(self, proposal):
+        ids=self.raw('sensitive example')
+        with self.server.conversations.db(self.scope) as db:
+            db.execute("UPDATE outbox SET receipt=? WHERE role='assistant'", (self.ids[0],))
+        self.settings.update(structural=False,semantic=True)
+        with patch.object(self.work,'resolve',return_value=('local','','test')):
+            proposal.return_value=({'groups':[]},{})
+            report=self.report()
+        self.assertNotIn('sensitive example',proposal.call_args.args[-1])
+        self.assertEqual(report['pairs'],[])
+        self.assertEqual(report['messageIssues'][0]['reason'],'receipt')
+
+    def test_decode_failure_and_yield(self):
+        self.raw('private')
+        with patch.object(self.lib.store_type,'recall',side_effect=ValueError('failure')):
+            result=self.report()
+        self.assertEqual([x['reason'] for x in result['messageIssues']],['unreadable']*2)
+        from dream_audit import YieldAudit
+        with patch('dream_work.audit',side_effect=YieldAudit):
+            self.assertIn('Yielded',self.work.run(self.settings,lambda:False))
+        self.assertEqual(result,json.loads(self.plan.read_text()))
 
     def test_shadow(self):
         with self.lib.open(self.scope) as store:

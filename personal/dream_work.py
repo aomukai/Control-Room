@@ -1,7 +1,6 @@
 """Produce advisory sidecars. No rewriting or reinforcement of primary memories."""
-from collections import Counter, defaultdict
-from hashlib import sha256
-from conversations import capture_parts
+from collections import Counter
+from dream_audit import audit, YieldAudit
 from itertools import combinations
 import json
 import os
@@ -11,22 +10,6 @@ import tempfile
 from datetime import datetime, timezone
 from dream_models import propose
 from memories import InputError
-
-
-def original_parts(db):
-    """Only raw message parts are consecutive; derived claims are independent."""
-    messages = defaultdict(list)
-    rows = db.execute("""SELECT turn,role,part,receipt,state,body FROM outbox
-                         WHERE role IN ('assistant','user') ORDER BY turn,role,part""")
-    for turn,role,part,receipt,state,body in rows:
-        messages[turn,role].append((part,receipt,state,body))
-    for (turn,role), rows in messages.items():
-        value = db.execute('SELECT question,answer FROM turns WHERE id=?',(turn,)).fetchone()
-        text = value[role=='assistant'] if value else None
-        expected = [role.capitalize()+': '+part for part in capture_parts(text or '')]
-        ok = (len(expected)==len(rows) and all(n==index and state=='sealed' and key and body==expected[index-1]
-              for index,(n,key,state,body) in enumerate(rows,1)))
-        yield [(key, body) for _,key,_,body in rows], bool(ok)
 
 
 class DreamWork:
@@ -81,17 +64,25 @@ class DreamWork:
         with s.conversations.db(scope) as db:
             traces = [json.loads(row[0]) for row in db.execute(
                 "SELECT evidence FROM turns WHERE state='complete' ORDER BY rowid DESC LIMIT 128")]
-            originals = list(original_parts(db)) if settings['structural'] or settings['semantic'] else []
         report = {'scope': scope, 'created': datetime.now(timezone.utc).isoformat(), 'shadow': True}
         stats = []
         samples = {}
         with s.library.open(scope) as store:
             db = store.db
-            skipped = {key for rows,ok in originals if not ok or len(rows)>1 for key,_ in rows}
+            if not any(settings[k] for k in ('structural','semantic','associative')):
+                return 'No strategy enabled.'
+            try:
+                with s.conversations.db(scope) as history:
+                    checked = audit(history, s.library, store, scope, lambda: interrupted(False))
+            except YieldAudit:
+                return 'Yielded during message verification.'
+            skipped = set(checked['unverified'])
+            report['messageIssues'] = checked['messageIssues']
+            stats.append(f"{len(checked['verifiedMessages'])} verified messages, {len(checked['messageIssues'])} issues")
             if settings['structural']:
+                report.update(checked)
                 bundles = {}
-                gaps = set()
-                joins = []
+                gaps = set(skipped)
                 for cluster, count in db.execute('SELECT cluster,count(*) FROM memories GROUP BY cluster HAVING count(*)>1'):
                     if interrupted(False):
                         return 'Yielded during structural scan.'
@@ -100,22 +91,10 @@ class DreamWork:
                         bundles[cluster] = ids
                     else:
                         gaps.add(cluster)
-                for rows,ok in originals:
-                    if interrupted(False):
-                        return 'Yielded during fragment validation.'
-                    for key,body in rows:
-                        hashes = [r[0] for r in db.execute('SELECT payload_hash FROM memories WHERE cluster=? ORDER BY id',(key,))]
-                        if not ok or hashes != [sha256(c.encode()).hexdigest() for c in s.library.chunks(body)]:
-                            gaps.update(k for k,_ in rows if k)
-                            break
-                    else:
-                        if len(rows)>1 and not any(k in gaps for k,_ in rows):
-                            joins.append([k for k,_ in rows])
                 skipped.update(gaps)
                 report['structural'] = {k:v for k,v in bundles.items() if k not in gaps}
-                report['messageParts'] = joins
                 report['unverified'] = sorted(gaps)
-                stats.append(f'{len(joins)} message joins, {len(gaps)} unverified entries')
+                stats.append(f"{len(checked['messageParts'])} joins, {len(checked['exactRepeats'])} exact repeat groups")
                 stats.append(f"{len(report['structural'])} multi-cell entries")
             if settings['associative']:
                 counts = Counter()
@@ -126,10 +105,11 @@ class DreamWork:
                         continue
                     members = {row[0] for row in db.execute('SELECT id FROM memories WHERE id=cluster AND id IN ('+
                                ','.join('?' for _ in trace)+')',trace)}
-                    counts.update(combinations(sorted(members),2))
+                    counts.update(combinations(sorted(members - skipped),2))
                 report['pairs'] = [[a,b,n] for (a,b),n in counts.most_common(512) if n >= 2]
                 stats.append(f"{len(report['pairs'])} repeated same-turn pairs (not proven relevance)")
             if settings['semantic']:
+                skipped.update(k for group in checked['messageParts'] for k in group)
                 # No arbitrary truncation: skip long entries and multipart source fragments.
                 for row in db.execute('SELECT id FROM memories WHERE id=cluster ORDER BY added_time DESC,id LIMIT 128'):
                     if row[0] in skipped:

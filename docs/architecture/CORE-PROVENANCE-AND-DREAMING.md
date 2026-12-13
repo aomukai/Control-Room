@@ -1,0 +1,37 @@
+# Core provenance and dreaming
+
+Design agreement, 13 December 2026. **Proposal, not a description of shipped features.** Extends [Continuity](CONTINUITY.md). One named mind, one active store, interchangeable cores. The objective is easier, more faithful recall, not reclaiming disk space.
+
+## Invariant: remember not the truth, but truthfully
+
+Distinguish an experience (who asserted or observed what, when and under which conditions), an understanding (the revisable conclusion and its supporting and conflicting evidence), and an access path (how it is found). Optimise the latter two without rewriting the first. A later correction must not erase the ability to ask what I believed before, what changed my mind, when, how and why. Internal model knowledge is not proof of training-data provenance.
+
+## The unit of attribution
+
+- A new card is WIP and cannot run. Save seals a unique ID and its configuration. Clone copies settings to a new WIP with a parent ID. Do not inherit grants, threads, usage statistics or inferred capabilities. Archive removes a sealed card from active selection, not historical lookup. Enforce on the server as well as in the UI.
+- Preserve existing IDs, bindings and historical snapshots on migration. Seal the configuration observed at migration; never retroactively assume earlier versions were identical. Mark missing historical evidence unknown. Keep manual runtimes explicitly distinguishable.
+- Seal model identifier, provider identity, environment selection, behavioural settings and capability configuration. Keep credentials, current grants and workspace permissions separate. Revalidate destinations on connection changes. Capture actual reported model/revision, runtime version, quantisation or artifact fingerprint when available. An alias is not proof of identical weights. Distinguish configured from observed.
+- Make the active configuration discoverable without assigning a personality or prescribing strengths. Attribute Workbench, IDE, continuation, bridge and dream work to the actual execution context. Keep IDs in metadata rather than repetitive learned prose. Preserve both the source of an experience and the later reviewer of it.
+
+## Implemented: raw-message audit (shadow only)
+
+Dreaming reads sealed user and assistant captures back through Mycelium, checking decoded bytes, cell order, source, receipt and available provenance against the transcript. The structural plan lists `verifiedMessages`, `messageParts`, `messageIssues`, `unverified` and `exactRepeats`. Missing historical snapshots remain unknown. Repeat groups identify identical same-role texts by first receipt; they are not evidence of redundant experiences. Suspect raw parts are excluded from proposals, never restored or deleted. The audit does not establish whether missing records were forgotten deliberately. It runs during Dreaming, not on chat turns.
+
+## Dream stages
+
+The current scheduler produces advisory plans only. Subsequent stages require independent validation before applying changes.
+
+1. Reassemble ordered fragments and numbered raw messages deterministically. Check completeness, hashes and attribution. Flag holes; never invent missing text. Independently derived claims are not adjacent fragments.
+2. Separate accidental copies from independent corroboration, exceptions and historical revisions. Provide one economical default recall with drill-down to distinct experiences.
+3. Compare physical packing, variable-size retraining and overlapping semantic associations. Verify exact constituent recovery, addressability, attribution, reversibility and selective forgetting. Do not discard fragments on the strength of a summary. Keep reversible lineage and fall back to the originals on any failure.
+4. Distinguish requested, automatically activated, actually used and independently confirmed. Delivered receipts alone cannot establish usefulness. Never reinforce a group merely because the group caused its own retrieval.
+5. Count missed opportunities on paths matching the memory's historical function, not elapsed time, total queries or current selection. Test a proposed successor against historical edge cases. Distinguish dormancy, suppression, specialisation and genuine supersession. Quarantine before archival; keep a searchable restoration reference. Trigger rare retrospective review on renewed demand or successor failure.
+6. An independent advocate argues for preservation, producing concrete questions that would become harder to answer. Disagreements and unknowns retain evidence. No automatic deletion. Destructive decisions require a separate explicit review; ordinary dreams cannot authorise them.
+
+## Evaluation
+
+Compare against the unchanged store using equal byte, token and time budgets as well as equal lookup counts. Measure relevant coverage, irrelevant activation, displacement, evidence diversity, revision fidelity, false retirement, restoration latency and parameter cost. Synthetic results are hypotheses for further tests, not production thresholds.
+
+For core awareness compare blinded provenance, visible provenance, visible provenance plus verified outcomes, and explicit coaching. Match task difficulty, tools, harness and budgets. Track whether the mind independently adopts safeguards, suggests appropriate switches and revises mistaken assessments. Include negative controls: runtime failures, incomplete permissions, fewer opportunities and silent provider updates. Switching remains the user's decision. A core that was never tried did not fail.
+
+Acceptance example: after a handoff failure, recover the initial attribution to the model, both checkpoint attempts, the asynchronous runtime wakeups and the parser limit, then explain the correction without turning that one incident into a permanent model rating.
