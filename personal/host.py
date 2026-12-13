@@ -223,6 +223,27 @@ class Handler(BaseHTTPRequestHandler):
         else:
             raise KeyError(target.path)
 
+    def dreaming(self, path):
+        scheduler = getattr(self.server, "dream_scheduler")
+        work = getattr(self.server, "dream_work")
+        if self.command == "POST":
+            try:
+                if path == "/api/dreaming/run":
+                    self.body()
+                    scheduler.request_run()
+                else:
+                    settings = self.body(tuple(scheduler.settings()))
+                    if settings.get('semantic') is True:
+                        work.resolve(settings.get('cardId'))
+                    scheduler.configure(settings)
+            except (ValueError, KeyError) as error:
+                if isinstance(error, InputError):
+                    raise
+                raise InputError("Check the dreaming schedule and selected card.") from None
+        elif path != "/api/dreaming" or self.command != "GET":
+            raise KeyError(path)
+        self.json(200, dict(settings=scheduler.settings(), status=scheduler.status(), cards=work.cards()))
+
     def configuration(self, path):
         library = self.server.library
         if path == "/api/personal-ai":
@@ -550,6 +571,12 @@ class Handler(BaseHTTPRequestHandler):
             self.json(401, {"error": OPERATOR_ERROR})
             return
         if target.path.startswith("/api/"):
+            if target.path in ("/api/dreaming", "/api/dreaming/run"):
+                self.dreaming(target.path)
+                return
+            scheduler = getattr(self.server, 'dream_scheduler', None)
+            if scheduler and self.command in ('POST','DELETE') and not target.path.endswith(('/history','/rollover')):
+                scheduler.touch()
             scoped = SCOPE_ROUTE.match(target.path)
             if scoped:
                 active = self.server.library.personal_ai()
@@ -788,6 +815,12 @@ def main():
         server.workspaces = workspaces
         server.conversation_route = conversation_route
         server.expected_host = server.pairing.host
+        from dream_scheduler import DreamScheduler
+        from dream_work import DreamWork
+        work = DreamWork(server)
+        scheduler = DreamScheduler(library.root, work.run, work.busy)
+        setattr(server, "dream_work", work)
+        setattr(server, "dream_scheduler", scheduler)
         mind = library.personal_ai()
         label = mind["name"] if mind else "Your personal AI"
         if args.service:
@@ -800,6 +833,7 @@ def main():
             pass
         finally:
             try:
+                scheduler.close()
                 server.agents.close()
             finally:
                 server.conversations.close()

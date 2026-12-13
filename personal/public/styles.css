@@ -279,8 +279,8 @@ dialog.sent-image-preview { max-width: 96vw; width: fit-content; padding: .5rem;
 
 .settings-checkbox { display: flex; align-items: start; gap: .5rem; margin-top: .6rem; }
 .settings-checkbox input { width: auto; margin-top: .16rem; }
-#memory-processing-settings { max-width: 36rem; }
-#memory-processing-fields { display: grid; gap: .26rem; min-width: 0; border: 0; }
+#dreaming-settings, #memory-processing-settings { max-width: 36rem; }
+#dreaming-fields, #memory-processing-fields { display: grid; gap: .26rem; min-width: 0; border: 0; }
 #memory-processing-fields .status { margin-top: .2rem; }
 #memory-processing-dialog { width: min(33rem, calc(100% - 2rem)); padding: 1.25rem; color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: .6rem; }
 #memory-processing-dialog::backdrop { background: rgba(0, 0, 0, .65); }

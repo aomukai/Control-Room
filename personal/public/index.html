@@ -24,6 +24,7 @@
     <script src="/presets.js" defer></script>
     <script src="/simple-chat.js" defer></script>
     <script src="/memory-settings.js" defer></script>
+    <script src="/dreaming.js" defer></script>
     <script src="/openai-providers.js" defer></script>
     <script src="/appearance.js" defer></script>
   </head>
@@ -362,6 +363,38 @@
                   </form>
                   <p class="status" id="memory-processing-status" role="status"></p>
                   <p class="error" id="memory-processing-error" role="alert"></p>
+                </section>
+                <section class="scope-panel" id="dreaming-settings" aria-labelledby="dreaming-heading">
+                  <h2 id="dreaming-heading">Dreaming</h2>
+                  <p class="status">Experimental. Dreaming creates shadow plans only. It never changes original memories. These settings apply across the workbench.</p>
+                  <form id="dreaming-form" class="sidebar-form">
+                    <fieldset id="dreaming-fields" disabled>
+                      <label class="settings-checkbox"><input type="checkbox" id="dreaming-enabled">Enable Dreaming</label>
+                      <label for="dreaming-mode">Schedule</label>
+                      <select id="dreaming-mode">
+                        <option value="daily">Daily</option>
+                        <option value="idle">When idle</option>
+                        <option value="daily-idle">Daily when idle</option>
+                        <option value="manual">Manual only</option>
+                      </select>
+                      <label>Daily time (JST)<input id="dreaming-time" type="time" required></label>
+                      <label>Idle minutes before starting<input id="dreaming-idleMinutes" type="number" min="1" required></label>
+                      <label>Maximum minutes per run<input id="dreaming-maxMinutes" type="number" min="1" required></label>
+                      <label class="settings-checkbox"><input type="checkbox" id="dreaming-structural">Structural planning</label>
+                      <label class="settings-checkbox"><input type="checkbox" id="dreaming-associative">Associative planning</label>
+                      <label for="dreaming-cardId">Eligible core for semantic planning</label>
+                      <select id="dreaming-cardId"></select>
+                      <p class="status" id="dreaming-disclosure">Select a core that already has memory access. Semantic planning may send memory data to its external provider and incur charges. Selecting a core does not grant permission.</p>
+                      <label class="settings-checkbox"><input type="checkbox" id="dreaming-semantic" aria-describedby="dreaming-disclosure" disabled>Semantic planning</label>
+                    </fieldset>
+                    <div class="actions">
+                      <button id="dreaming-save" type="submit" disabled>Save Dreaming settings</button>
+                      <button id="dreaming-run" type="button" disabled>Run now</button>
+                      <button id="dreaming-reload" type="button">Reload</button>
+                    </div>
+                  </form>
+                  <p class="status" id="dreaming-status" role="status"></p>
+                  <p class="error" id="dreaming-error" role="alert"></p>
                 </section>
                 <section class="scope-panel" id="openai-providers-settings" aria-labelledby="openai-providers-heading">
                   <h2 id="openai-providers-heading">OpenAI-compatible providers</h2>
