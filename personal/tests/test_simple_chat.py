@@ -347,6 +347,28 @@ class SimpleChatTest(unittest.TestCase):
         self.assertEqual([e["status"] for e in saved["webActivity"]], ["ok", "ok", "ok", "failed", "empty"])
         self.assertNotIn("page content", json.dumps(saved))
 
+    def test_tool_limit_requests_final_answer_without_tools(self):
+        from unittest.mock import patch
+        call = {"id": "x", "function": {"name": "web_search", "arguments": '{}'}}
+        with patch("simple_chat.chat_completion_message", side_effect=[{"tool_calls": [call]}]*5 +
+                   [{"content": "done"}]) as provider:
+            result = self.service.turn(SCOPE, {"presetId": CARD, "question": "test"})
+        self.assertEqual(result["reply"], "done")
+        self.assertIsNone(provider.call_args.kwargs["tools"])
+        self.assertIn("Tool use has ended", provider.call_args.args[3][0]["content"])
+
+    def test_text_tool_request_never_executed_or_saved(self):
+        from unittest.mock import patch
+        self.card["internet"] = True
+        leak = {"content": "  <tool_call>\n<function=web_search>\n<parameter=query>test</parameter></function></tool_call>"}
+        with patch("simple_chat.chat_completion_message", side_effect=[leak, leak, leak, {"content":"done"}]), \
+                patch("web_search.search_with_status") as search:
+            with self.assertRaisesRegex(InputError, "final answer"):
+                self.service.turn(SCOPE, {"presetId": CARD, "question": "test"})
+            result = self.service.turn(SCOPE, {"presetId": CARD, "question": "test"})
+        search.assert_not_called()
+        self.assertEqual([t["text"] for t in result["turns"]], ["test", "done"])
+
     def test_disabled_card_cannot_call_unadvertised_web_tool(self):
         from unittest.mock import patch
         call = {"id": "x", "function": {"name": "web_search", "arguments": '{"query":"test"}'}}

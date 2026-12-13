@@ -945,6 +945,9 @@ class SimpleChat:
                     calls = message.get("tool_calls") or []
                     if not calls:
                         answer = message.get("content") or ""
+                        if answer.lstrip().startswith("<tool_call>"):
+                            # Never interpret provider text as permission to run a tool.
+                            answer = ""
                         break
                     work.append({"role": "assistant", "content": message.get("content") or "", "tool_calls": calls})
                     for call in calls:
@@ -958,8 +961,16 @@ class SimpleChat:
                                   self._run_tool_call(scope, name, arguments, recent_memory)
                                   if endpoint_recall and can_recall() else "Memory access is disabled.")
                         work.append({"role": "tool", "tool_call_id": call.get("id"), "content": output})
-                else:
-                    answer = chat_completion(base_url, model, api_key, work)
+                if not answer.strip():
+                    # Without tool definitions some templates still continue the
+                    # previous tool sequence. Explicitly close it, once only.
+                    final = self._merge_system([*work, {"role": "system", "content": (
+                        "Tool use has ended. Give your final answer to the original question now, "
+                        "using only available evidence. Explain any gaps. Do not emit tool calls or XML.")}])
+                    response = chat_completion_message(base_url, model, api_key, final, tools=None)
+                    answer = response.get("content") or ""
+                    if response.get("tool_calls") or not answer.strip() or answer.lstrip().startswith("<tool_call>"):
+                        raise InputError("The model did not provide a final answer after tool use. Please retry.")
             if api_key and api_key in answer:
                 raise RuntimeError("The completion provider returned credential material.")
             db.execute("BEGIN IMMEDIATE")
