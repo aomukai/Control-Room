@@ -586,7 +586,7 @@ async function loadNativeHistory(view) {
 
 function savedTurn(turn) {
   return {
-    checkpointId: turn.state === "complete" && turn.answer?.includes("[MYCELIUM_CHECKPOINT]") ? turn.id : null,
+    checkpointId: turn.state === "complete" && turn.answer?.includes("[MYCELIUM_CHECKPOINT]") && !turn.answer.includes("\nWaiting for your reply:\n") ? turn.id : null,
     question: turn.question, answer: turn.state === "running" ? "" : turn.answer || "",
     steers: turn.steers || [],
     evidence: turn.evidence, error: turn.error, provenance: turn.provenance, core: turn.core,
@@ -621,7 +621,7 @@ function turnRunning(state) {
 
 function dispatchQueuedTurn(view, state) {
   if (view !== nativeView || currentConversation() !== state) return;
-  if (!state.queued?.length || turnRunning(state)) return;
+  if (state.awaitingUser || !state.queued?.length || turnRunning(state)) return;
   const next = state.queued.shift();
   refreshNativeControls(state);
   startNativeTurn(view, state, next.question, { ...next, queued: true }).then((sent) => {
@@ -800,7 +800,7 @@ function refreshNativeControls(state) {
   const queued = state.queued?.length || 0;
   renderQueuedFollowUps(state, nativeView.workspaceId);
   show("native-capture", followUp ? "Files go with the next message, not into the running turn." : queued
-    ? `${queued} message${queued > 1 ? "s" : ""} queued — will send when this turn finishes.`
+    ? state.awaitingUser ? "Queue paused until you reply." : `${queued} message${queued > 1 ? "s" : ""} queued — will send when this turn finishes.`
     : running ? "Steer at the next step · Queue for the next turn"
     : state.capture || "Exchanges are saved to memory.");
   renderActivityStrip(state);
@@ -966,6 +966,25 @@ function addNativeTurn(turn) {
     }
     const segment = document.createElement("div");
     segment.className = "memory-text markdown-body answer-segment";
+    const marker = "[MYCELIUM_CHECKPOINT]\nObjective:";
+    const at = piece.text.lastIndexOf(marker);
+    if (at >= 0) {
+      const payload = piece.text.slice(at);
+      const split = payload.lastIndexOf("\nWaiting for your reply:\n");
+      const details = document.createElement("details");
+      const title = document.createElement("summary");
+      title.textContent = "Checkpoint details";
+      const pre = document.createElement("pre");
+      pre.style.whiteSpace = "pre-wrap";
+      pre.textContent = split < 0 ? payload : payload.slice(0, split);
+      details.append(title, pre);
+      const prior = document.createElement("div");
+      prior.className = "memory-text markdown-body";
+      if (window.Markdown) window.Markdown.renderInto(prior, piece.text.slice(0, at));
+      else prior.textContent = piece.text.slice(0, at);
+      answer.append(prior, details);
+      piece.text = split < 0 ? "" : "**Waiting for your reply:**\n\n" + payload.slice(split + "\nWaiting for your reply:\n".length);
+    }
     if (window.Markdown) window.Markdown.renderInto(segment, piece.text);
     else segment.textContent = piece.text;
     answer.append(segment);
@@ -1089,6 +1108,11 @@ function removeApproval(id) {
 function applyNativeEvent(view, state, event) {
   switch (event.type) {
     case "rollover": {
+      if (event.stage === "awaiting_user" && event.turnId === state.sessionId) {
+        state.awaitingUser = true;
+        cancelRollover(view);
+        break;
+      }
       const job = view.rolloverJob;
       if (!job || job.turnId !== state.sessionId || view !== nativeView) break;
       if (job.checkpoint || job.waiting || (event.stage !== "checkpoint" && event.turnId && event.turnId !== job.turnId)) break;
@@ -1458,6 +1482,7 @@ async function startNativeTurn(view, previous, question, { editorContext, fresh 
     state.conversationId = conversationId;
     state.sessionId = sessionId;
     storeNativeState(view.key, state);
+    state.awaitingUser = false;
     state.status = "queued";
     state.cursor = 0;
     state.replayAnswer = true;

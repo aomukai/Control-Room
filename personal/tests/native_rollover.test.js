@@ -126,6 +126,14 @@ test('cancel ignores late ripcord failures and checkpoint; queued work wins', as
   assert.equal(f.checks.length, 0);
 });
 
+test('waiting for a decision holds the queue and never starts the timer', async () => {
+  const f = await fixture(); f.ctx.ready = true;
+  f.state.queued.push({question:'later'});
+  f.event('awaiting_user'); await f.finish(); await f.tick(10);
+  assert.equal(f.starts.length, 1); assert.equal(f.checks.length, 0);
+  assert.equal(f.state.queued.length, 1); assert.equal(f.state.draft, 'unsent');
+});
+
 test('live checkpoint waits for readiness then five seconds; preserves chat and draft', async () => {
   const f = await fixture();
   assert.equal(f.starts[0].rollover, true);

@@ -30,7 +30,10 @@ class IdeContinuation(TestCase):
             file.symlink_to(other)
             self.assertIsNone(sample.sample())
 
-    def test_sealed_handoff(self):
+    def test_wait_for_reply(self):
+        self.test_sealed_handoff(wait=True)
+
+    def test_sealed_handoff(self, wait=False):
         with TemporaryDirectory() as tmp, TemporaryDirectory() as work:
             lib = Library(Path(tmp), SOURCE)
             scope = lib.start_personal_ai('TestMind')['id']
@@ -70,7 +73,8 @@ class IdeContinuation(TestCase):
                 runtime._start_recall(first)
                 try:
                     result = subprocess.run([sys.executable, 'ripcord.py', '--objective', 'test',
-                                             '--verified', payload['verified'], '--next-action', 'run fixture'],
+                                             '--verified', payload['verified'], '--next-action', 'run fixture',
+                                             *(['--ask-user', 'Which option?'] if wait else [])],
                                             env={**os.environ, 'CONTROL_ROOM_RECALL_URL': first.recall_url},
                                             cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True)
                     self.assertEqual(result.returncode, 0, result.stderr)
@@ -86,7 +90,22 @@ class IdeContinuation(TestCase):
                 first.set_status('completed')
                 with self.assertRaises(ValueError):
                     runtime.rollover_ready(scope, first.id, 'wrong')
-                end = monotonic()+8
+                end = monotonic()+12
+                if wait:
+                    self.assertTrue(any(ev.get('stage')=='awaiting_user' for ev in first.events))
+                    self.assertFalse(any(ev.get('stage')=='checkpoint' for ev in first.events))
+                    with self.assertRaisesRegex(ValueError,'waiting'):
+                        start('Resume from your verified checkpoint.', first.conversation, first.id)
+                    with self.assertRaisesRegex(ValueError,'waiting'):
+                        runtime.rollover_ready(scope,first.id,'ws')
+                    while not runtime._sealed_checkpoint(first,'ws',read=False):
+                        self.assertLess(monotonic(),end)
+                        sleep(.05)
+                    second = start('Option B', first.conversation)
+                    self.assertIsNone(second.thread_id)
+                    self.assertIn('Which option?',second.editor_context)
+                    self.assertIn('Next: run fixture',second.editor_context)
+                    return
                 while not runtime.rollover_ready(scope,first.id,'ws')['ready']:
                     self.assertLess(monotonic(),end)
                     sleep(.05)

@@ -9,6 +9,8 @@ Use only for unfinished work. First wait for active commands, builds and writes 
 
 When a handoff is needed, use the `ripcord` MCP tool or the equivalent command below, not both. The IDE supplies `CONTROL_ROOM_RECALL_URL` for this turn only. Never print, copy, or persist it. No workspace file or memory write is needed.
 
+Before stopping, decide whose turn is next. If any decision is owed by the user, even if already mentioned or independent tasks remain, put the complete, directly answerable questions in `ask_user` (`--ask-user '…'`). This displays them and pauses until the user replies. Never just list them in blockers. If no input is needed, specify `continuation: "resume"` (`--continuation resume`). A completed task needs a normal final reply, not a checkpoint.
+
 Give the user's objective, what you actually verified (say if nothing was verified), and one concrete next action. Include outstanding work and blockers when present. Use plain strings, at most 32768 UTF-8 bytes combined. Omit secrets. Example:
 
 ```sh
@@ -16,7 +18,7 @@ python3 /runtime/ripcord.py --objective 'Fix CSV export' \
   --verified 'Reproduced missing headers with the empty-table fixture' \
   --outstanding 'Patch the exporter and rerun the suite' \
   --next-action 'Add an empty-table regression test' \
-  --blockers 'No access to staging'
+  --blockers 'No access to staging' --ask-user 'Should I stop at local verification or wait for staging access?'
 ```
 
 Only report a successful handoff after confirmation. If rejected or unavailable, tell the user; do not try another destination.

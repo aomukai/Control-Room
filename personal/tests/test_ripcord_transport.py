@@ -56,7 +56,8 @@ class RipcordTransportTest(unittest.TestCase):
         full = dict(FIELDS, outstanding='é' * 16382)
         for bad in [[], {}, dict(FIELDS, objective=' '), dict(FIELDS, verified=None),
                     dict(FIELDS, next_action=1), dict(FIELDS, blockers=[]), dict(FIELDS, path='x'),
-                    dict(full, blockers='x')]:
+                    dict(full, blockers='x'), dict(FIELDS, continuation='wait'), dict(FIELDS, ask_user='  '),
+                    dict(FIELDS, continuation='resume', ask_user='Question?')]:
             self.assertTrue(rpc(self.url, bad)['isError'])
         self.submit.assert_not_called()
         self.assertEqual(rpc(self.url, full)['content'][0]['text'], 'Accepted')

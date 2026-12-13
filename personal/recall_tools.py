@@ -75,20 +75,30 @@ RIPCORD_TOOL = {
     "description": "Submit a concise IDE handoff for this turn (32768 UTF-8 bytes total).",
     "inputSchema": {
         "type": "object", "additionalProperties": False, "required": RIPCORD_REQUIRED,
-        "properties": {key: {"type": "string", "minLength": int(key in RIPCORD_REQUIRED)}
-                       for key in RIPCORD_FIELDS},
+        "properties": {**{key: {"type": "string", "minLength": int(key in RIPCORD_REQUIRED)}
+                           for key in RIPCORD_FIELDS},
+                       "ask_user": {"type": "string", "minLength": 1, "description":
+                                    "Actual questions to display before pausing for the user's reply."},
+                       "continuation": {"type": "string", "enum": ["resume", "wait"]}},
     },
 }
 
 
 def _handoff(arguments):
-    if not isinstance(arguments, dict) or set(arguments).difference(RIPCORD_FIELDS):
+    if not isinstance(arguments, dict) or set(arguments).difference(RIPCORD_FIELDS, {"ask_user", "continuation"}):
         raise ValueError("Invalid handoff fields.")
     fields = {key: arguments.get(key, "") for key in RIPCORD_FIELDS}
+    for key in ("ask_user", "continuation"):
+        if key in arguments:
+            fields[key] = arguments[key]
     if (not all(isinstance(value, str) for value in fields.values())
             or any(not fields[key].strip() for key in RIPCORD_REQUIRED)
             or sum(len(value.encode("utf-8")) for value in fields.values()) > RIPCORD_LIMIT):
         raise ValueError("Invalid or oversized handoff.")
+    mode = fields.get("continuation")
+    if (mode not in (None, "wait", "resume") or ("ask_user" in fields and not fields["ask_user"].strip())
+            or (mode == "wait" and not fields.get("ask_user")) or (mode == "resume" and "ask_user" in fields)):
+        raise ValueError("To wait, supply the actual questions in ask_user. Do not combine with resume.")
     return {key: value.strip() for key, value in fields.items()}
 
 
