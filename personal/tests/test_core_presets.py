@@ -92,7 +92,8 @@ class MigrationTest(unittest.TestCase):
         self.assertEqual(len(second), 3)
         with sqlite3.connect(self.path) as db:
             columns = {row[1] for row in db.execute("PRAGMA table_info(presets)")}
-        self.assertEqual(columns, {"id", "name", "name_key", "endpoint", "model", "cli", "internet"})
+        self.assertTrue({'sealed_at', 'migrated', 'parent_id', 'archived'} <= columns)
+        self.assertTrue(all(card['sealOrigin'] == 'migration' and card['sealedAt'] for card in second))
 
     def test_migration_defaults_internet_on_for_existing_rows(self):
         # Legacy rows carry no internet flag; the migration adds the column with
@@ -126,19 +127,17 @@ class NewSchemaTest(unittest.TestCase):
         self.presets.list()
         with sqlite3.connect(self.root / "core-presets.sqlite3") as db:
             columns = {row[1] for row in db.execute("PRAGMA table_info(presets)")}
-        self.assertEqual(columns, {"id", "name", "name_key", "endpoint", "model", "cli", "internet"})
+        self.assertTrue({'endpoint', 'model', 'cli', 'internet', 'sealed_at'} <= columns)
 
     def test_internet_defaults_on_and_round_trips(self):
         card = self.presets.create({"name": "Online"})
         self.assertIs(card["internet"], True)
         offline = self.presets.create({"name": "Local", "internet": False})
         self.assertIs(offline["internet"], False)
-        # A plain update of another field leaves the internet flag intact.
-        online = self.presets.update(card["id"], {"name": "Online", "model": "deepseek-v4-pro"})
-        self.assertIs(online["internet"], True)
-        # And it can be toggled off then read back.
-        toggled = self.presets.update(offline["id"], {"name": "Local", "internet": True})
-        self.assertIs(toggled["internet"], True)
+        clone = self.presets.create({'name': 'Copy', 'parentId': offline['id']})
+        self.assertFalse(clone['internet'])
+        self.assertEqual(clone['parentId'], offline['id'])
+        self.assertNotEqual(clone['id'], offline['id'])
 
     def test_name_is_the_only_required_field(self):
         card = self.presets.create({"name": "Bare"})
@@ -150,11 +149,18 @@ class NewSchemaTest(unittest.TestCase):
         with self.assertRaises(InputError):
             self.presets.create({"name": "X", "runtimeId": "old"})
 
-    def test_update_keeps_unset_axes(self):
-        card = self.presets.create({"name": "Later"})
-        updated = self.presets.update(card["id"], {"name": "Later", "model": "deepseek-v4-pro"})
-        self.assertEqual(updated["model"], "deepseek-v4-pro")
-        self.assertIsNone(updated["endpoint"])
+    def test_archive_retains_history_only(self):
+        card = self.presets.create({'name': 'Later'})
+        key = card['id']
+        self.presets.assign('conversation', key)
+        self.presets.archive(key)
+        self.assertEqual(self.presets.lookup(key), {**card, 'archived': True})
+        self.assertEqual(self.presets.list(), [])
+        self.assertIsNone(self.presets.assignments()['conversation'])
+        with self.assertRaises(InputError):
+            self.presets.get(key)
+        with self.assertRaises(KeyError):
+            self.presets.assign('conversation', key)
 
 
 class ConcurrentMigrationTest(unittest.TestCase):

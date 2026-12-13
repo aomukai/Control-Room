@@ -285,14 +285,14 @@ class Handler(BaseHTTPRequestHandler):
             key = preset[1]
             if self.command == "GET" and key is None:
                 self.json(200, {"presets": presets.list()})
+            elif self.command == "GET":
+                self.json(200, presets.lookup(key))
             elif self.command == "POST" and key is None:
-                self.json(201, presets.create(self.body(("name",), ("endpoint", "model", "cli", "internet"))))
+                self.json(201, presets.create(self.body(("name",), ("endpoint", "model", "cli", "internet", "parentId"))))
             elif self.command == "PUT" and key is not None:
-                self.json(200, presets.update(key, self.body(("name",), ("endpoint", "model", "cli", "internet"))))
+                raise InputError("Saved cores are sealed. Clone this card to make changes.")
             elif self.command == "DELETE" and key is not None:
-                deleted = presets.delete(key)
-                library.memory_access.forget(key)
-                self.json(200, deleted)
+                self.json(200, presets.archive(key))
             else:
                 raise KeyError(path)
             return True

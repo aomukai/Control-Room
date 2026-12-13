@@ -100,6 +100,28 @@ class WorkspaceCards(TestCase):
         self.plan.credentials_for_model.assert_called_once_with('plan-test')
         self.assertEqual((session.provider, session.model), ('chatgpt-plan', 'plan-test'))
 
+    def test_subscription_omp_clone_and_archive_api(self):
+        def api(method, key='', **body):
+            self.handler.command = method
+            self.handler.body = Mock(return_value=body)
+            self.handler.json = Mock()
+            self.handler.configuration('/api/core-presets' + ('/' + key if key else ''))
+            return self.handler.json.call_args.args[1]
+
+        parent = api('POST', name='Subscription', endpoint='chatgpt-plan', cli='oh-my-pi', model='plan-test')
+        with self.assertRaises(ValueError):
+            api('PUT', parent['id'], name='Changed')
+        child = api('POST', parentId=parent['id'], name='Copy')
+        self.assertEqual(child['runtimeId'], 'chatgpt-plan-omp')
+        self.assertEqual(child['parentId'], parent['id'])
+        api('DELETE', parent['id'])
+        self.assertEqual(api('GET', parent['id']), {**parent, 'archived': True})
+        self.assertEqual(api('GET')['presets'], [child])
+        with self.assertRaises(ValueError):
+            self.route(parent)
+        _, config = self.route(child)
+        self.assertEqual((config['provider'], config['model']), ('chatgpt-plan', 'plan-test'))
+
     def test_plan_uses_exact_model_and_subscription(self):
         card = self.cards.create({'name': 'Plan', 'cli': 'codex', 'model': 'plan-test'})
         self.assertEqual(card['runtimeId'], 'chatgpt-plan')

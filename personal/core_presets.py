@@ -3,7 +3,7 @@
 A core card (preset) is now the clean three-axis model: an optional
 OpenAI-compatible ``endpoint``, an optional ``model`` and an optional ``cli``
 (an IDE/agent runtime id). Only ``name`` is required; every other axis may be
-left blank and filled in later.
+left blank. Saved configurations are sealed; changes require a new card.
 """
 
 from contextlib import closing, contextmanager
@@ -76,25 +76,29 @@ class CorePresets:
                     task TEXT PRIMARY KEY, preset TEXT NOT NULL REFERENCES presets(id) ON DELETE CASCADE
                 );
             """)
-            self._ensure_internet_column(db)
+            self._seal_schema(db)
             with db:
                 yield db
 
     @staticmethod
-    def _ensure_internet_column(db):
-        """Add the ``internet`` column to a table created before it existed.
+    def _seal_schema(db):
+        def columns():
+            return {row['name'] for row in db.execute('PRAGMA table_info(presets)')}
 
-        Idempotent: a fresh table already carries the column, and a concurrent
-        connection that wins the ALTER causes a harmless ``OperationalError`` on
-        the loser, which we swallow. Existing rows default to 1 (internet on).
-        """
-        if "internet" in {row[0] for row in db.execute("PRAGMA table_info(presets)")}:
+        if 'sealed_at' in columns():
             return
-        try:
-            db.execute("ALTER TABLE presets ADD COLUMN internet INTEGER NOT NULL DEFAULT 1")
-            db.commit()
-        except sqlite3.OperationalError:  # another connection added it first
-            pass
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            existing = columns()
+            if 'sealed_at' in existing:
+                return
+            if 'internet' not in existing:
+                db.execute('ALTER TABLE presets ADD COLUMN internet INTEGER NOT NULL DEFAULT 1')
+            db.execute('ALTER TABLE presets ADD COLUMN parent_id TEXT REFERENCES presets(id)')
+            db.execute('ALTER TABLE presets ADD COLUMN archived INTEGER NOT NULL DEFAULT 0')
+            db.execute('ALTER TABLE presets ADD COLUMN migrated INTEGER NOT NULL DEFAULT 0')
+            db.execute('ALTER TABLE presets ADD COLUMN sealed_at TEXT')
+            db.execute('UPDATE presets SET migrated=1, sealed_at=CURRENT_TIMESTAMP')
 
     @staticmethod
     def _mapped(row):
@@ -168,6 +172,8 @@ class CorePresets:
             "id": row["id"], "name": row["name"],
             "endpoint": endpoint, "model": model, "cli": cli,
             "internet": bool(row["internet"]),
+            "parentId": row["parent_id"], "archived": bool(row["archived"]),
+            "sealedAt": row["sealed_at"], "sealOrigin": "migration" if row["migrated"] else "save",
             "runtimeId": runtime_id, "provider": provider, "effort": None,
         }
 
@@ -234,55 +240,46 @@ class CorePresets:
 
     def list(self):
         with self._db() as db:
-            rows = db.execute("SELECT * FROM presets ORDER BY name_key, id")
+            rows = db.execute("SELECT * FROM presets WHERE archived=0 ORDER BY name_key, id")
             return [self._preset(row) for row in rows]
 
     def get(self, preset_id):
+        preset = self.lookup(preset_id)
+        if preset['archived']:
+            raise InputError('This core is archived. Select an active card.')
+        return preset
+
+    def lookup(self, preset_id):
         with self._db() as db:
             return self._preset(db.execute("SELECT * FROM presets WHERE id=?", (self._key(preset_id),)).fetchone())
 
     def create(self, row):
-        settings = self._validate(row)
+        parent = None
+        if isinstance(row, dict) and 'parentId' in row:
+            row = row.copy()
+            parent = self.lookup(row.pop('parentId'))
+        settings = self._validate(row, parent)
         preset_id = uuid4().hex
         try:
             with self._db() as db:
                 db.execute("BEGIN IMMEDIATE")
-                if db.execute("SELECT COUNT(*) FROM presets").fetchone()[0] >= MAX_PRESETS:
+                if db.execute("SELECT COUNT(*) FROM presets WHERE archived=0").fetchone()[0] >= MAX_PRESETS:
                     raise InputError("Control Room already has the maximum number of core presets.")
-                db.execute("INSERT INTO presets VALUES (?,?,?,?,?,?,?)", (preset_id, *settings))
+                db.execute("""INSERT INTO presets
+                    (id,name,name_key,endpoint,model,cli,internet,parent_id,sealed_at)
+                    VALUES (?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)""",
+                    (preset_id, *settings, parent and parent['id']))
                 return self._preset(db.execute("SELECT * FROM presets WHERE id=?", (preset_id,)).fetchone())
         except sqlite3.IntegrityError:
             raise InputError("A core preset with that name already exists.") from None
 
-    def update(self, preset_id, row):
-        preset_id = self._key(preset_id)
-        prior = self.get(preset_id)
-        settings = self._validate(row, prior)
-        try:
-            with self._db() as db:
-                db.execute("BEGIN IMMEDIATE")
-                current = self._preset(db.execute("SELECT * FROM presets WHERE id=?", (preset_id,)).fetchone())
-                if prior != current:
-                    raise InputError("The preset changed. Reload it before editing.")
-                if settings[4] is None and db.execute(
-                    "SELECT 1 FROM assignments WHERE task='coding' AND preset=?", (preset_id,),
-                ).fetchone():
-                    raise InputError("The coding assignment requires a card with a CLI runtime.")
-                db.execute(
-                    "UPDATE presets SET name=?,name_key=?,endpoint=?,model=?,cli=?,internet=? WHERE id=?",
-                    (*settings, preset_id),
-                )
-                return self._preset(db.execute("SELECT * FROM presets WHERE id=?", (preset_id,)).fetchone())
-        except sqlite3.IntegrityError:
-            raise InputError("A core preset with that name already exists.") from None
-
-    def delete(self, preset_id):
+    def archive(self, preset_id):
         preset_id = self._key(preset_id)
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
-            preset = self._preset(db.execute("SELECT * FROM presets WHERE id=?", (preset_id,)).fetchone())
-            db.execute("DELETE FROM presets WHERE id=?", (preset_id,))
-            return preset
+            db.execute("UPDATE presets SET archived=1 WHERE id=?", (preset_id,))
+            db.execute("DELETE FROM assignments WHERE preset=?", (preset_id,))
+            return self._preset(db.execute("SELECT * FROM presets WHERE id=?", (preset_id,)).fetchone())
 
     @staticmethod
     def _assignments(db):
@@ -301,7 +298,7 @@ class CorePresets:
                 db.execute("DELETE FROM assignments WHERE task=?", (task,))
             else:
                 preset = self._preset(db.execute(
-                    "SELECT * FROM presets WHERE id=?", (self._key(preset_id),),
+                    "SELECT * FROM presets WHERE id=? AND archived=0", (self._key(preset_id),),
                 ).fetchone())
                 if task == "coding" and preset["cli"] is None:
                     raise InputError("The coding assignment requires a card with a CLI runtime.")

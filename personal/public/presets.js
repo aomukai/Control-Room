@@ -156,7 +156,9 @@
 
   const save = element("core-preset-save");
   const reset = element("core-memory-reset");
-  const remove = button("Delete core", "modal-btn modal-btn-secondary", deleteCore);
+  let parentId = null;
+  const remove = button("Archive core", "modal-btn modal-btn-secondary", archiveCore);
+  const clone = button("Clone", "modal-btn modal-btn-secondary", () => editFields(edit.value, true));
   save.classList.add("modal-btn", "modal-btn-primary");
   reset.classList.add("modal-btn", "modal-btn-secondary");
 
@@ -180,7 +182,7 @@
   const baseUrlRow = modalRow("Base URL", baseUrlField);
 
   modalBody.append(
-    modalRow("Core to edit", edit),
+    modalRow("Core card", edit),
     modalRow("Card name", nameField),
     endpointRow,
     baseUrlRow,
@@ -190,7 +192,7 @@
     memoryRow,
     errorNote, reset,
   );
-  modalButtons.append(remove, button("Cancel", "modal-btn modal-btn-secondary", () => dialog.close()), save);
+  modalButtons.append(clone, remove, button("Cancel", "modal-btn modal-btn-secondary", () => dialog.close()), save);
   form.replaceChildren(modalBody, modalButtons);
   modal.append(heading, form);
   dialog.append(modal);
@@ -838,8 +840,8 @@
     deleteEndpoint.hidden = !endpoint;
     planLogin.hidden = !isPlan();
     planLogin.textContent = planStatus?.planUsage ? "Reconnect ChatGPT" : "Sign in with ChatGPT";
-    cliSelect.disabled = false;
-    browseCli.disabled = isPlan();
+    cliSelect.disabled = Boolean(edit.value);
+    browseCli.disabled = Boolean(edit.value) || isPlan();
     if (isPlan()) {
       baseUrlRow.hidden = keyRow.hidden = true;
       fetchModels.hidden = false;
@@ -905,7 +907,7 @@
     modelList.hidden = true;
     modelList.replaceChildren();
     modelStatus.textContent = "";
-    fetchModels.disabled = false;
+    fetchModels.disabled = Boolean(edit.value);
   }
 
   async function doFetchModels() {
@@ -1048,14 +1050,16 @@
     }
   }
 
-  function editFields(id) {
+  function editFields(id, cloning = false) {
     const preset = presets.find((item) => item.id === id);
-    edit.value = preset?.id || "";
-    heading.textContent = preset ? `Core card: ${preset.name}` : "New core card";
-    reset.hidden = !preset;
-    remove.hidden = !preset;
+    const sealed = Boolean(preset && !cloning);
+    parentId = cloning ? preset.id : null;
+    edit.value = sealed ? preset.id : "";
+    heading.textContent = sealed ? `Sealed core: ${preset.name}`
+      : cloning ? `WIP · clone of ${preset.name}` : "New core · WIP";
+    reset.hidden = remove.hidden = clone.hidden = !sealed;
     errorNote.textContent = "";
-    nameField.value = preset?.name || "";
+    nameField.value = cloning ? `${preset.name} copy` : preset?.name || "";
     apiKeyField.value = "";
     modelField.value = preset?.model || "";
     internetField.checked = preset ? preset.internet !== false : true;
@@ -1063,15 +1067,16 @@
     const planCard = preset?.provider === "chatgpt-plan";
     draftProvider = planCard ? "chatgpt-plan" : "";
     renderEndpointChoices();
-    for (const field of [baseUrlField, modelField, fetchModels, apiKeyField,
-      endpointSelect, deleteEndpoint, cliSelect, browseCli, internetField]) field.disabled = false;
-    save.disabled = false;
+    resetCatalog();
+    for (const field of [nameField, baseUrlField, modelField, fetchModels, apiKeyField,
+      endpointSelect, deleteEndpoint, cliSelect, browseCli, internetField]) field.disabled = sealed;
+    save.hidden = save.disabled = sealed;
+    save.textContent = "Save & seal";
     // The Memory control needs a saved card and an active mind.
     for (const choiceButton of Object.values(memoryButtons)) {
-      choiceButton.disabled = !preset || !consentUrl(preset?.id);
+      choiceButton.disabled = !sealed || !consentUrl(preset.id);
     }
-    if (preset) loadCardMemory(preset.id); else paintMemory("ask");
-    resetCatalog();
+    if (sealed) loadCardMemory(preset.id); else paintMemory("ask");
     if (planCard) {
       baseUrlField.value = "";
       renderCliChoices(preset.cli);
@@ -1085,14 +1090,13 @@
         baseUrlField.value = "";
         updateKeyHint();
       }
-      // Endpoint cards run in the IDE through a CLI harness; default to Oh My Pi.
-      renderCliChoices(preset.cli || ompHarnessId());
+      renderCliChoices(preset.cli);
     } else {
       // New card, or a CLI-only / chat-only card: nothing is prefilled, so a
       // name-only save stays valid and chat-only.
       baseUrlField.value = "";
       updateKeyHint();
-      renderCliChoices(preset?.cli || ompHarnessId());
+      renderCliChoices(preset ? preset.cli : ompHarnessId());
     }
   }
 
@@ -1103,9 +1107,9 @@
     if (id) endpointSelect.focus(); else nameField.focus();
   }
 
-  async function deleteCore() {
+  async function archiveCore() {
     const preset = presets.find(({ id }) => id === edit.value);
-    if (!preset || !window.confirm(`Delete the core “${preset.name}”?`)) return;
+    if (!preset || !window.confirm(`Archive “${preset.name}”? History stays available, but new runs are blocked.`)) return;
     try {
       await request(`/api/core-presets/${encodeURIComponent(preset.id)}`, { method: "DELETE" });
       window.releaseCardMemoryGrant(preset.id);
@@ -1257,12 +1261,11 @@
 
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (saving) return;
+    if (saving || edit.value || save.hidden) return;
     const name = nameField.value.trim();
     const baseUrl = baseUrlField.value.trim();
     const modelId = modelField.value.trim();
     const cliId = cliSelect.value || null;
-    const prior = presets.find(({ id }) => id === edit.value);
     errorNote.textContent = "";
     if (isPlan() && !modelId) {
       modelStatus.textContent = "Fetch and choose a ChatGPT subscription model first.";
@@ -1272,9 +1275,10 @@
       errorNote.textContent = "Enter a card name.";
       return;
     }
-    const activeSurfaces = prior ? ["chat-workbench", "files-view", "direct"]
-      .filter((destination) => preference(destination)?.id === prior.id) : [];
     saving = true;
+    const sourceId = parentId;
+    const subscription = isPlan();
+    const internet = internetField.checked;
     save.disabled = true;
     try {
       // Write the endpoint through to the OpenAI-compatible store only when a base
@@ -1299,30 +1303,18 @@
         document.dispatchEvent(new CustomEvent("openai-providers-reload"));
         endpointId = endpoint.id;
       }
-      const preset = await request(prior ? `/api/core-presets/${encodeURIComponent(prior.id)}` : "/api/core-presets", {
-        method: prior ? "PUT" : "POST",
-        body: { name, endpoint: isPlan() && cliId === "oh-my-pi" ? "chatgpt-plan" : endpointId || null, model: modelId || null, cli: cliId, internet: internetField.checked },
+      const preset = await request("/api/core-presets", {
+        method: "POST",
+        body: { name, ...(sourceId ? { parentId: sourceId } : {}),
+          endpoint: subscription && cliId === "oh-my-pi" ? "chatgpt-plan" : endpointId || null,
+          model: modelId || null, cli: cliId, internet },
       });
-      if (prior) {
-        if (["endpoint", "model", "cli"].some((key) => preset[key] !== prior[key])) {
-          window.releaseCardMemoryGrant(prior.id);
-          for (const destination of activeSurfaces) {
-            savePreference(destination, "");
-            if (destination !== "direct") window.retainManualNativeRoute?.(destination, prior);
-          }
-        }
-        presets = presets.map((existing) => existing.id === preset.id ? preset : existing);
-      } else {
-        presets.push(preset);
-      }
+      presets.push(preset);
       form.reset();
       dialog.close();
       renderCatalog();
       document.dispatchEvent(new CustomEvent("core-preset-ready"));
-      const routeChanged = prior && activeSurfaces.length
-        && ["endpoint", "model", "cli"].some((key) => preset[key] !== prior[key]);
-      show("core-preset-status", routeChanged
-        ? `Saved ${preset.name}. Select the card again to use its updated destination.` : `Saved ${preset.name}.`);
+      show("core-preset-status", `Sealed ${preset.name}.`);
     } catch (error) {
       errorNote.textContent = error.message;
     } finally {
