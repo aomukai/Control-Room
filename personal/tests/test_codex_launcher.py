@@ -1,0 +1,26 @@
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+from native_runtime import Runtime
+
+
+class Launcher(TestCase):
+    @patch('platform.machine', return_value='x86_64')
+    def test_npm_and_explicit_binary(self, _):
+        with TemporaryDirectory() as tmp:
+            pkg = Path(tmp)/'@openai/codex'
+            js = pkg/'bin/codex.js'
+            binary = pkg/'node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex'
+            for path in (js,binary):
+                path.parent.mkdir(parents=True)
+                path.touch(mode=0o700)
+            link = Path(tmp)/'codex'
+            link.symlink_to(js)
+            with patch.dict(os.environ, CONTROL_ROOM_CODEX_BIN=str(link)):
+                self.assertEqual(Runtime._command(None),str(binary))
+                binary.unlink()
+                self.assertEqual(Runtime._command(None),str(link))
+            with patch.dict(os.environ, CONTROL_ROOM_CODEX_BIN='/bin/true'):
+                self.assertEqual(Runtime._command(None),'/bin/true')

@@ -604,7 +604,22 @@ class Runtime:
                     for row in rows if row["id"] in ids]
 
     def _command(self):
-        return shutil.which(os.environ.get("CONTROL_ROOM_CODEX_BIN", "").strip() or "codex")
+        command = shutil.which(os.environ.get("CONTROL_ROOM_CODEX_BIN", "").strip() or "codex")
+        if not command:
+            return None
+        # Mounting npm's JS entry alone at /codex loses its package and modules.
+        entry = Path(command).resolve()
+        package = entry.parent.parent
+        if entry.name == "codex.js" and package.parts[-2:] == ("@openai", "codex"):
+            import platform
+            target = {"x86_64": "x64", "aarch64": "arm64"}.get(platform.machine())
+            if target:
+                vendor = package / "node_modules" / "@openai" / f"codex-linux-{target}" / "vendor"
+                root = vendor / f"{platform.machine()}-unknown-linux-musl"
+                for binary in (root / "bin/codex", root / "codex/codex"):
+                    if binary.is_file() and os.access(binary, os.X_OK):
+                        return str(binary)
+        return command
 
     def _configured_binding(self):
         endpoint, model, effort = self._provider_settings()
