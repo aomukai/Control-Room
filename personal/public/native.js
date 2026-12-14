@@ -304,7 +304,7 @@ element("native-rollover-cancel").addEventListener("click", () => {
   const state = currentConversation();
   if (state) refreshNativeControls(state);
 });
-document.addEventListener("visibilitychange", () => { if (document.hidden) cancelRollover(); });
+// Switching browser tabs keeps the same IDE owner. Leaving the page does not.
 window.addEventListener("pagehide", () => cancelRollover());
 window.addEventListener("storage", (event) => {
   if (nativeView && event.key === nativeView.rolloverKey) {
@@ -320,7 +320,7 @@ function rolloverStatus(text) {
 
 function liveRollover(view, state, job) {
   return job && view.rolloverJob === job && view === nativeView && currentConversation() === state
-    && mode === "files-view" && !document.hidden && view.available && view.rollover
+    && mode === "files-view" && view.available && view.rollover
     && workspaceView?.id === view.workspaceId && state.conversationId === job.conversationId
     && state.sessionId === job.turnId && !state.needsTranscript && !state.stopping
     && !state.sending && !state.queued.length && !state.error;
@@ -1469,7 +1469,7 @@ async function startNativeTurn(view, previous, question, { editorContext, fresh 
     cancelRollover(view);
     const rollover = Boolean(view.rollover && view.supportsRollover);
     const binding = bindingBody(view);
-    const job = rollover && !document.hidden && mode === "files-view"
+    const job = rollover && mode === "files-view"
       ? { controller: new AbortController(), grant: binding.memoryGrant } : null;
     view.rolloverJob = job;
     const { conversationId, sessionId } = await request(`${view.base}/start`, {

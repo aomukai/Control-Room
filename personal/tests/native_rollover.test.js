@@ -181,7 +181,28 @@ test('real queue wins in FIFO order without resume', async () => {
   assert.equal(f.checks.length, 0); assert.equal(f.state.draft, 'unsent');
 });
 
-for (const scenario of ['cancel','hidden','changed','replay','failed','denied','grant','offline','mismatch','mode']) {
+test('background tab keeps the verified handoff and arms the following turn', async () => {
+  const f = await fixture();
+  f.ctx.document.hidden = true;
+  f.ctx.document.visibilitychange?.();
+  await f.finish();
+  assert.equal(f.checks.length, 1);
+  assert.equal(f.starts.length, 1);
+  f.ctx.ready = true;
+  await f.tick(7);
+  assert.equal(f.starts[1].resumeFrom, 't1');
+  assert.equal(f.view.rolloverJob.turnId, 't2');
+  f.event('checkpoint', 't2');
+  f.state.status = 'completed';
+  f.ctx.finishRollover(f.view, f.state);
+  await flush();
+  f.ctx.document.hidden = false;
+  f.ctx.document.visibilitychange?.();
+  await f.tick(7);
+  assert.deepEqual(f.starts.map(s => s.resumeFrom), [undefined, 't1', 't2']);
+});
+
+for (const scenario of ['cancel','pagehide','changed','replay','failed','denied','grant','offline','mismatch','mode']) {
   test(`no auto-resume: ${scenario}`, async () => {
     const f = await fixture(); f.ctx.ready = true;
     if (scenario === 'replay') delete f.view.rolloverJob;
@@ -189,7 +210,7 @@ for (const scenario of ['cancel','hidden','changed','replay','failed','denied','
     if (scenario === 'mismatch') f.event('checkpoint', 'wrong');
     await f.finish(scenario === 'failed' ? 'failed' : 'completed');
     if (scenario === 'cancel') f.element('native-rollover-cancel').click();
-    if (scenario === 'hidden') { f.ctx.document.hidden = true; f.ctx.document.visibilitychange(); f.ctx.document.hidden = false; }
+    if (scenario === 'pagehide') f.ctx.window.pagehide();
     if (scenario === 'changed') f.ctx.nativeView = { ...f.view };
     if (scenario === 'mode') f.ctx.mode = 'workbench';
     if (scenario === 'denied') f.ctx.window.authorizeMemoryDestination = async () => ({ accepted: false });
