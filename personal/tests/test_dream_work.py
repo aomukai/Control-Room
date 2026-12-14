@@ -166,3 +166,12 @@ class DreamTests(unittest.TestCase):
         model.return_value=({'groups':[['m0','alien']]},{})
         with self.assertRaises(InputError):
             self.work.run(self.settings,lambda:False)
+
+    def test_native_message_inspection(self):
+        text = '星'*1500
+        ids = self.raw(text)
+        self.report()
+        for key in ids[1:]:
+            message = self.lib.inspect(self.scope, key)['message']
+            self.assertEqual(message['text'], text)
+            self.assertEqual([part['id'] for part in message['parts']], ids[1:])

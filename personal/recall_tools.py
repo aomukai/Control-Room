@@ -58,7 +58,13 @@ class RecallTools:
         if name == "inspect_memory" and set(arguments) == {"id"}:
             key = clean_text(arguments["id"], label="Memory ID", max_bytes=128)
             item = self.library.inspect(self.scope, key)
-            self.on_recall([item["id"]])
+            message = item.get('message')
+            if message and self.permitted is not None and not self.permitted():
+                raise ValueError('Memory access has been turned off.')
+            if message:
+                # The complete message already contains the requested fragment.
+                item = {k: v for k, v in item.items() if k != 'text'}
+            self.on_recall([part['id'] for part in message['parts']] if message else [item['id']])
             return {"memory": item}
         raise ValueError("Unknown memory tool or invalid arguments.")
 

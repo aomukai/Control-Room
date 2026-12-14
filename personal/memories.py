@@ -384,7 +384,8 @@ class Library:
         if ID.fullmatch(instance_id) is None:
             raise KeyError(instance_id)
         with closing(sqlite3.connect(checked_database(self.catalog))) as db:
-            if not db.execute("SELECT 1 FROM mycelia WHERE id = ?", (instance_id,)).fetchone():
+            if not db.execute("""SELECT 1 FROM mycelia m JOIN personal_ai p ON p.scope=m.id
+                                 WHERE p.singleton=1 AND m.id=?""", (instance_id,)).fetchone():
                 raise KeyError(instance_id)
 
     @contextmanager
@@ -556,8 +557,11 @@ class Library:
                     (entry_id,),
                 ).fetchall()
                 snapshot = self.provenance(store, [entry_id]).get(entry_id)
+                from dream_recall import verified_message
+                message = verified_message(self, store, instance_id, entry_id, first['source'])
                 return {
                     **self.entry(store, first),
+                    **({'message': message} if message else {}),
                     **({"provenance": snapshot} if snapshot is not None else {}),
                     "source": first["source"],
                     "eventTime": first["event_time"],

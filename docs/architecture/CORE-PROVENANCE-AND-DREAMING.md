@@ -13,13 +13,15 @@ Distinguish an experience (who asserted or observed what, when and under which c
 - Seal model identifier, provider identity, environment selection, behavioural settings and capability configuration. Keep credentials, current grants and workspace permissions separate. Revalidate destinations on connection changes. Capture actual reported model/revision, runtime version, quantisation or artifact fingerprint when available. An alias is not proof of identical weights. Distinguish configured from observed.
 - Make the active configuration discoverable without assigning a personality or prescribing strengths. Attribute Workbench, IDE, continuation, bridge and dream work to the actual execution context. Keep IDs in metadata rather than repetitive learned prose. Preserve both the source of an experience and the later reviewer of it.
 
-## Implemented: raw-message audit (shadow only)
+## Implemented: raw-message audit and logical inspection
 
 Dreaming reads sealed user and assistant captures back through Mycelium, checking decoded bytes, cell order, source, receipt and available provenance against the transcript. The structural plan lists `verifiedMessages`, `messageParts`, `messageIssues`, `unverified` and `exactRepeats`. Missing historical snapshots remain unknown. Repeat groups identify identical same-role texts by first receipt; they are not evidence of redundant experiences. Suspect raw parts are excluded from proposals, never restored or deleted. The audit does not establish whether missing records were forgotten deliberately. It runs during Dreaming, not on chat turns.
 
 ## Dream stages
 
-The current scheduler produces advisory plans only. Subsequent stages require independent validation before applying changes.
+The scheduler writes advisory plans. Explicit `inspect_memory` may use a structural plan (up to 1 MiB) to find 2–4 numbered parts of one captured user or assistant message. `personal/dream_recall.py` checks the active scope, current sealed receipts, original boundaries, ordered decoded cells and available attribution before returning `memory.message.text` once, with part IDs and receipts for each part. Without a verified join, ordinary fragment inspection remains the fallback. Inactive personal stores are rejected before opening. Search ranking is unchanged. This is not physical packing, replacement training or a measured speed or disk saving.
+
+Regression: from `personal/`, run `python -B -m unittest tests.test_dream_recall tests.test_dream_work` with the Mycelium interpreter. Test overlapping IDs in two legacy stores, separate allow/deny cards, damaged plans, bounded reads and native UTF-8 reconstruction.
 
 1. Reassemble ordered fragments and numbered raw messages deterministically. Check completeness, hashes and attribution. Flag holes; never invent missing text. Independently derived claims are not adjacent fragments.
 2. Separate accidental copies from independent corroboration, exceptions and historical revisions. Provide one economical default recall with drill-down to distinct experiences.

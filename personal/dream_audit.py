@@ -15,9 +15,10 @@ def _key(operation):
     return sha256(f'control-room-capture:{operation}'.encode()).hexdigest()[:32]
 
 
-def _verify(library, store, key, source, snapshot, body, stop):
-    cells = store.db.execute('SELECT id,source FROM memories WHERE cluster=? ORDER BY id', (key,)).fetchall()
+def _verify(library, store, key, source, snapshot, body, stop, decoded=None):
     chunks = list(library.chunks(body))
+    cells = store.db.execute('SELECT id,source FROM memories WHERE cluster=? ORDER BY id LIMIT ?',
+                             (key, len(chunks)+1)).fetchall()
     if not cells:
         return 'missing_cluster'
     if len(cells) != len(chunks):
@@ -33,8 +34,11 @@ def _verify(library, store, key, source, snapshot, body, stop):
             if origin != source:
                 return 'source'
             # Store.recall verifies both the weight and decoded payload hashes.
-            if store.recall(cell)['text'] != expected:
+            record = store.recall(cell)
+            if record['text'] != expected:
                 return 'content'
+            if decoded is not None:
+                decoded.append(record)
     except (ValueError, KeyError, RuntimeError, TypeError):
         return 'unreadable'
     return None
