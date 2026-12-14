@@ -3,7 +3,9 @@
 A core card (preset) is now the clean three-axis model: an optional
 OpenAI-compatible ``endpoint``, an optional ``model`` and an optional ``cli``
 (an IDE/agent runtime id). Only ``name`` is required; every other axis may be
-left blank. Saved configurations are sealed; changes require a new card.
+left blank. Configurations stay sealed in place — endpoint, model, CLI and internet
+access never change — but the name may be renamed, and an archived card stops
+reserving its name.
 """
 
 from contextlib import closing, contextmanager
@@ -21,13 +23,17 @@ ID = re.compile(r"[a-f0-9]{32}")
 MODEL = re.compile(r"[A-Za-z0-9._:/-]{1,128}")
 MAX_PRESETS = 128
 
+# Name uniqueness covers active cards only: an archived row keeps its historical
+# name but stops reserving it, so a new card may reuse an archived card's name.
+ACTIVE_NAME_INDEX = "presets_active_name_key"
+
 # The columns the pre-three-axis schema used. Their presence means the table
 # still needs the versioned migration below.
 _LEGACY_COLUMNS = {"runtime", "provider", "model", "effort"}
 
 _NEW_TABLE = """
     CREATE TABLE IF NOT EXISTS presets(
-        id TEXT PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL UNIQUE,
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL,
         endpoint TEXT, model TEXT, cli TEXT, internet INTEGER NOT NULL DEFAULT 1
     );
 """
@@ -50,6 +56,14 @@ def identity_anchor(identity):
         "Your memories are part of your history, but they are not necessarily correct or current. "
         "You can reconsider them in light of new evidence."
     )
+
+
+def _preset_name(value):
+    """Validate one card name; create and rename share it so both accept the same names."""
+    name = clean_text(value, label="Preset name", max_bytes=120)
+    if any(ord(char) < 32 or ord(char) == 127 for char in name):
+        raise InputError("The preset name cannot contain control characters.")
+    return name
 
 
 class CorePresets:
@@ -77,6 +91,7 @@ class CorePresets:
                 );
             """)
             self._seal_schema(db)
+            self._scope_names(db)
             with db:
                 yield db
 
@@ -99,6 +114,49 @@ class CorePresets:
             db.execute('ALTER TABLE presets ADD COLUMN migrated INTEGER NOT NULL DEFAULT 0')
             db.execute('ALTER TABLE presets ADD COLUMN sealed_at TEXT')
             db.execute('UPDATE presets SET migrated=1, sealed_at=CURRENT_TIMESTAMP')
+
+    @staticmethod
+    def _scope_names(db):
+        """Scope name uniqueness to active-card names only.
+
+        An archived row keeps its historical name but no longer reserves it, so a
+        new card may reuse an archived card's name while active cards still cannot
+        duplicate each other. Stores created before this change carry a column-level
+        UNIQUE on name_key; rebuilding the table drops it in favour of a partial
+        unique index over non-archived rows. Ids, sealed columns and assignments
+        survive untouched.
+        """
+        scoped = ("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", (ACTIVE_NAME_INDEX,))
+        if db.execute(*scoped).fetchone():
+            return
+        sql = db.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='presets'"
+        ).fetchone()[0] or ""
+        if "UNIQUE" in sql.upper():
+            # Legacy column-level uniqueness: rebuild under a write lock. Foreign keys
+            # go off so dropping the parent table cannot cascade-delete assignments.
+            db.execute("PRAGMA foreign_keys=OFF")
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute(*scoped).fetchone():
+                db.commit()  # A concurrent opener finished the rebuild first.
+            else:
+                db.execute("""CREATE TABLE presets_new(
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL,
+                    endpoint TEXT, model TEXT, cli TEXT, internet INTEGER NOT NULL DEFAULT 1,
+                    parent_id TEXT REFERENCES presets_new(id), archived INTEGER NOT NULL DEFAULT 0,
+                    migrated INTEGER NOT NULL DEFAULT 0, sealed_at TEXT
+                )""")
+                db.execute("""INSERT INTO presets_new
+                    SELECT id,name,name_key,endpoint,model,cli,internet,parent_id,
+                           archived,migrated,sealed_at FROM presets""")
+                db.execute("DROP TABLE presets")
+                db.execute("ALTER TABLE presets_new RENAME TO presets")
+                db.execute(f"CREATE UNIQUE INDEX {ACTIVE_NAME_INDEX}"
+                           f" ON presets(name_key) WHERE archived=0")
+                db.commit()
+            db.execute("PRAGMA foreign_keys=ON")
+        db.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS {ACTIVE_NAME_INDEX}"
+                   f" ON presets(name_key) WHERE archived=0")
 
     @staticmethod
     def _mapped(row):
@@ -131,7 +189,7 @@ class CorePresets:
             db.commit()
             return
         db.execute("""CREATE TABLE presets_new(
-            id TEXT PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL UNIQUE,
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL,
             endpoint TEXT, model TEXT, cli TEXT
         )""")
         for row in db.execute("SELECT * FROM presets").fetchall():
@@ -214,9 +272,7 @@ class CorePresets:
         if not isinstance(row, dict) or row.keys() - FIELDS:
             raise InputError("A preset needs a name; endpoint, model and CLI are optional.")
         settings = {**(old or {}), **row}
-        name = clean_text(settings.get("name"), label="Preset name", max_bytes=120)
-        if any(ord(char) < 32 or ord(char) == 127 for char in name):
-            raise InputError("The preset name cannot contain control characters.")
+        name = _preset_name(settings.get("name"))
         endpoint = self._optional(settings.get("endpoint"), "endpoint")
         model = self._optional(settings.get("model"), "model")
         cli = self._optional(settings.get("cli"), "CLI")
@@ -279,6 +335,21 @@ class CorePresets:
             db.execute("BEGIN IMMEDIATE")
             db.execute("UPDATE presets SET archived=1 WHERE id=?", (preset_id,))
             db.execute("DELETE FROM assignments WHERE preset=?", (preset_id,))
+            return self._preset(db.execute("SELECT * FROM presets WHERE id=?", (preset_id,)).fetchone())
+
+    def rename(self, preset_id, name):
+        """Rename a sealed card in place. Only the name changes; configuration stays sealed."""
+        preset_id = self._key(preset_id)
+        clean = _preset_name(name)
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM presets WHERE id=?", (preset_id,)).fetchone() is None:
+                raise KeyError("Unknown core preset.")
+            try:
+                db.execute("UPDATE presets SET name=?, name_key=? WHERE id=?",
+                           (clean, name_key(clean), preset_id))
+            except sqlite3.IntegrityError:
+                raise InputError("A core preset with that name already exists.") from None
             return self._preset(db.execute("SELECT * FROM presets WHERE id=?", (preset_id,)).fetchone())
 
     @staticmethod

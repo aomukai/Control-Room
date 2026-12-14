@@ -1050,6 +1050,17 @@
     }
   }
 
+  function syncSaveEnabled() {
+    // A new or cloned card saves freely; a sealed card only when its name changed.
+    if (!edit.value) {
+      save.disabled = false;
+      return;
+    }
+    const original = presets.find(({ id }) => id === edit.value);
+    const name = nameField.value.trim();
+    save.disabled = !original || !name || name === original.name;
+  }
+
   function editFields(id, cloning = false) {
     const preset = presets.find((item) => item.id === id);
     const sealed = Boolean(preset && !cloning);
@@ -1068,10 +1079,13 @@
     draftProvider = planCard ? "chatgpt-plan" : "";
     renderEndpointChoices();
     resetCatalog();
-    for (const field of [nameField, baseUrlField, modelField, fetchModels, apiKeyField,
+    for (const field of [baseUrlField, modelField, fetchModels, apiKeyField,
       endpointSelect, deleteEndpoint, cliSelect, browseCli, internetField]) field.disabled = sealed;
-    save.hidden = save.disabled = sealed;
-    save.textContent = "Save & seal";
+    // Sealed cards keep their configuration immutable, but the name stays editable.
+    nameField.disabled = false;
+    save.hidden = false;
+    save.textContent = sealed ? "Rename" : "Save & seal";
+    syncSaveEnabled();
     // The Memory control needs a saved card and an active mind.
     for (const choiceButton of Object.values(memoryButtons)) {
       choiceButton.disabled = !sealed || !consentUrl(preset.id);
@@ -1104,7 +1118,7 @@
     errorNote.textContent = "";
     editFields(id);
     if (!dialog.open) dialog.showModal();
-    if (id) endpointSelect.focus(); else nameField.focus();
+    (nameField.disabled ? endpointSelect : nameField).focus();
   }
 
   async function archiveCore() {
@@ -1202,6 +1216,7 @@
   });
   selector.addEventListener("change", () => choosePreset(selector.value));
   edit.addEventListener("change", () => editFields(edit.value));
+  nameField.addEventListener("input", syncSaveEnabled);
 
   baseUrlField.addEventListener("input", resetCatalog);
   apiKeyField.addEventListener("input", resetCatalog);
@@ -1259,14 +1274,42 @@
     });
   }
 
+  async function renameCard(name) {
+    const original = presets.find(({ id }) => id === edit.value);
+    if (!original || !name || name === original.name) return;
+    saving = true;
+    save.disabled = true;
+    try {
+      const preset = await request(`/api/core-presets/${encodeURIComponent(original.id)}`, {
+        method: "PUT", body: { name },
+      });
+      const at = presets.findIndex(({ id }) => id === original.id);
+      if (at >= 0) presets[at] = preset;
+      else presets.push(preset);
+      dialog.close();
+      renderCatalog();
+      document.dispatchEvent(new CustomEvent("core-preset-ready"));
+      show("core-preset-status", `Renamed to ${preset.name}.`);
+    } catch (error) {
+      errorNote.textContent = error.message;
+    } finally {
+      saving = false;
+      syncSaveEnabled();
+    }
+  }
+
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (saving || edit.value || save.hidden) return;
+    if (saving || save.hidden) return;
     const name = nameField.value.trim();
+    errorNote.textContent = "";
+    if (edit.value) {
+      await renameCard(name);
+      return;
+    }
     const baseUrl = baseUrlField.value.trim();
     const modelId = modelField.value.trim();
     const cliId = cliSelect.value || null;
-    errorNote.textContent = "";
     if (isPlan() && !modelId) {
       modelStatus.textContent = "Fetch and choose a ChatGPT subscription model first.";
       return;

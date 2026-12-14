@@ -68,6 +68,13 @@ class WorkspaceCards(TestCase):
         self.handler.server = SimpleNamespace(presets=self.cards, agents=self.agents, library=library,
                                               openai_providers=self.providers)
 
+    def api(self, method, key='', **body):
+        self.handler.command = method
+        self.handler.body = Mock(return_value=body)
+        self.handler.json = Mock()
+        self.handler.configuration('/api/core-presets' + ('/' + key if key else ''))
+        return self.handler.json.call_args.args[1]
+
     def card(self, name='One', cli='oh-my-pi'):
         return self.cards.create({'name': name, 'endpoint': self.endpoint['id'], 'model': 'vendor/exact', 'cli': cli})
 
@@ -100,27 +107,37 @@ class WorkspaceCards(TestCase):
         self.plan.credentials_for_model.assert_called_once_with('plan-test')
         self.assertEqual((session.provider, session.model), ('chatgpt-plan', 'plan-test'))
 
-    def test_subscription_omp_clone_and_archive_api(self):
-        def api(method, key='', **body):
-            self.handler.command = method
-            self.handler.body = Mock(return_value=body)
-            self.handler.json = Mock()
-            self.handler.configuration('/api/core-presets' + ('/' + key if key else ''))
-            return self.handler.json.call_args.args[1]
-
-        parent = api('POST', name='Subscription', endpoint='chatgpt-plan', cli='oh-my-pi', model='plan-test')
+    def test_subscription_omp_clone_archive_and_rename_api(self):
+        parent = self.api('POST', name='Subscription', endpoint='chatgpt-plan', cli='oh-my-pi', model='plan-test')
+        renamed = self.api('PUT', parent['id'], name='Changed')
+        self.assertEqual(renamed['name'], 'Changed')
+        self.assertEqual((renamed['endpoint'], renamed['model'], renamed['cli']),
+                         (parent['endpoint'], parent['model'], parent['cli']))
         with self.assertRaises(ValueError):
-            api('PUT', parent['id'], name='Changed')
-        child = api('POST', parentId=parent['id'], name='Copy')
+            self.api('PUT', parent['id'], model='other-model')
+        child = self.api('POST', parentId=parent['id'], name='Copy')
         self.assertEqual(child['runtimeId'], 'chatgpt-plan-omp')
         self.assertEqual(child['parentId'], parent['id'])
-        api('DELETE', parent['id'])
-        self.assertEqual(api('GET', parent['id']), {**parent, 'archived': True})
-        self.assertEqual(api('GET')['presets'], [child])
+        self.api('DELETE', parent['id'])
+        self.assertEqual(self.api('GET', parent['id']), {**renamed, 'archived': True})
+        self.assertEqual(self.api('GET')['presets'], [child])
         with self.assertRaises(ValueError):
             self.route(parent)
         _, config = self.route(child)
         self.assertEqual((config['provider'], config['model']), ('chatgpt-plan', 'plan-test'))
+
+    def test_card_names_scope_to_active_cards_and_rename_is_name_only(self):
+        card = self.card(name='Duplicated')
+        self.api('DELETE', card['id'])
+        clone = self.api('POST', name='Duplicated')
+        self.assertEqual((clone['name'], clone['archived']), ('Duplicated', False))
+        with self.assertRaises(ValueError):
+            self.api('POST', name='duplicated')
+        renamed = self.api('PUT', clone['id'], name='Renamed')
+        self.assertEqual(renamed['name'], 'Renamed')
+        with self.assertRaises(ValueError) as sealed:
+            self.api('PUT', clone['id'], internet=False)
+        self.assertIn('sealed', str(sealed.exception))
 
     def test_plan_uses_exact_model_and_subscription(self):
         card = self.cards.create({'name': 'Plan', 'cli': 'codex', 'model': 'plan-test'})

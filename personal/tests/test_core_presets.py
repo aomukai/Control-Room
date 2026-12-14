@@ -53,6 +53,35 @@ def _legacy_db(root):
     return path
 
 
+INSTALLED_SCHEMA = """
+    CREATE TABLE presets(
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL UNIQUE,
+        endpoint TEXT, model TEXT, cli TEXT, internet INTEGER NOT NULL DEFAULT 1,
+        parent_id TEXT REFERENCES presets(id), archived INTEGER NOT NULL DEFAULT 0,
+        migrated INTEGER NOT NULL DEFAULT 0, sealed_at TEXT
+    );
+    CREATE TABLE assignments(
+        task TEXT PRIMARY KEY, preset TEXT NOT NULL REFERENCES presets(id) ON DELETE CASCADE
+    );
+"""
+
+
+def _installed_db(root):
+    """A store as an existing install leaves it: sealed columns on top of the old
+    column-level UNIQUE on name_key."""
+    path = root / "core-presets.sqlite3"
+    with sqlite3.connect(path) as db, db:
+        db.executescript(INSTALLED_SCHEMA)
+        db.execute("INSERT INTO presets VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                   ("a" * 32, "Qwen・Local", "qwen・local", None, None, None, 1, None, 0, 0,
+                    "2026-12-01 00:00:00"))
+        db.execute("INSERT INTO presets VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                   ("b" * 32, "Old name", "old name", None, None, None, 1, "a" * 32, 1, 1,
+                    "2026-12-02 00:00:00"))
+        db.execute("INSERT INTO assignments VALUES ('conversation', ?)", ("a" * 32,))
+    return path
+
+
 class MigrationTest(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
@@ -115,6 +144,16 @@ class MigrationTest(unittest.TestCase):
         self.assertEqual(card["cli"], "codex")
         self.assertEqual(card["provider"], "chatgpt-plan")
 
+    def test_archived_name_is_reusable_after_legacy_migration(self):
+        presets = CorePresets(self.root, _Agents(), None, self.store)
+        presets.archive(REAL_CARDS[2][0])  # the "Qwen" card
+        replacement = presets.create({"name": "Qwen"})
+        self.assertEqual(replacement["name"], "Qwen")
+        self.assertFalse(replacement["archived"])
+        archived = presets.lookup(REAL_CARDS[2][0])
+        self.assertTrue(archived["archived"])
+        self.assertEqual(archived["cli"], "omp-model-e394c33d8801adc9f4e502c5")
+
 
 class NewSchemaTest(unittest.TestCase):
     def setUp(self):
@@ -161,6 +200,73 @@ class NewSchemaTest(unittest.TestCase):
             self.presets.get(key)
         with self.assertRaises(KeyError):
             self.presets.assign('conversation', key)
+
+    def test_archived_card_does_not_reserve_its_name(self):
+        original = self.presets.create({"name": "Qwen・Local"})
+        self.presets.archive(original["id"])
+        replacement = self.presets.create({"name": "Qwen・Local"})
+        self.assertNotEqual(replacement["id"], original["id"])
+        self.assertFalse(replacement["archived"])
+        self.assertEqual([card["name"] for card in self.presets.list()], ["Qwen・Local"])
+        archived = self.presets.lookup(original["id"])
+        self.assertTrue(archived["archived"])
+        self.assertEqual(archived["sealedAt"], original["sealedAt"])
+        with sqlite3.connect(self.root / "core-presets.sqlite3") as db:
+            sql = db.execute(
+                "SELECT sql FROM sqlite_master WHERE name='presets_active_name_key'").fetchone()[0]
+        self.assertIn("archived=0", sql)
+
+    def test_installed_store_migrates_to_scoped_uniqueness(self):
+        _installed_db(self.root)
+        presets = CorePresets(self.root, None, None)
+        cards = {card["id"]: card for card in presets.list()}
+        self.assertEqual(set(cards), {"a" * 32})
+        archived = presets.lookup("b" * 32)
+        self.assertTrue(archived["archived"])
+        self.assertEqual(archived["parentId"], "a" * 32)
+        self.assertEqual(archived["sealOrigin"], "migration")
+        self.assertEqual(presets.assignments()["conversation"], "a" * 32)
+        replacement = presets.create({"name": "Old name"})
+        self.assertEqual(replacement["name"], "Old name")
+        with sqlite3.connect(self.root / "core-presets.sqlite3") as db:
+            # The old column-level UNIQUE is gone: two archived rows may share a key.
+            db.execute("INSERT INTO presets VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                       ("c" * 32, "Old name", "old name", None, None, None, 1, None, 1, 0,
+                        "2026-12-03 00:00:00"))
+        self.assertEqual(presets.lookup("c" * 32)["name"], "Old name")
+
+    def test_active_duplicate_names_are_rejected(self):
+        self.presets.create({"name": "Qwen"})
+        with self.assertRaises(InputError) as caught:
+            self.presets.create({"name": "qwen"})
+        self.assertIn("already exists", str(caught.exception))
+
+    def test_rename_changes_only_the_name(self):
+        card = self.presets.create({"name": "Before", "cli": "oh-my-pi", "internet": False})
+        renamed = self.presets.rename(card["id"], "After")
+        self.assertEqual(renamed["name"], "After")
+        self.assertEqual((renamed["endpoint"], renamed["model"], renamed["cli"]),
+                         (None, None, "oh-my-pi"))
+        self.assertIs(renamed["internet"], False)
+        self.assertEqual(renamed["sealedAt"], card["sealedAt"])
+        self.assertEqual(self.presets.lookup(card["id"])["name"], "After")
+
+    def test_rename_collisions_and_unknown_cards(self):
+        self.presets.create({"name": "Taken"})
+        free = self.presets.create({"name": "Free"})
+        with self.assertRaises(InputError):
+            self.presets.rename(free["id"], "Taken")
+        self.assertEqual(self.presets.lookup(free["id"])["name"], "Free")
+        with self.assertRaises(KeyError):
+            self.presets.rename("f" * 32, "Any")
+
+    def test_rename_archived_card_keeps_history(self):
+        card = self.presets.create({"name": "Ghost"})
+        self.presets.archive(card["id"])
+        renamed = self.presets.rename(card["id"], "Ghost II")
+        self.assertEqual(renamed["name"], "Ghost II")
+        self.assertTrue(renamed["archived"])
+        self.assertEqual(renamed["sealedAt"], card["sealedAt"])
 
 
 class ConcurrentMigrationTest(unittest.TestCase):
