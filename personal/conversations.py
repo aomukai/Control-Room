@@ -170,13 +170,17 @@ class Conversations:
             db.execute("INSERT INTO chats VALUES (?,?,?)", (key, title, at))
         return {"id": key, "title": title, "created": at, "kind": "direct"}
 
-    def record_exchange(self, scope, chat, question, answer, *, title="Card chat"):
+    def record_exchange(self, scope, chat, question, answer, *, title="Card chat", provenance=None):
         """Record one completed card-chat exchange into the shared store and feed
         it to memory processing, mirroring what ``send`` does at turn completion:
-        a complete turn row, an outbox capture of the raw exchange, and an
-        ``enqueue`` into the writer/reviewer pipeline. Reused by the plain card
-        chat so its memory path is the IDE's, with no bespoke mechanics.
+        a complete turn row, a turn-provenance snapshot (when given), an outbox
+        capture of the raw exchange, and an ``enqueue`` into the writer/reviewer
+        pipeline. Reused by the plain card chat so its memory path is the IDE's,
+        with no bespoke mechanics.
 
+        ``provenance`` is the card-chat's execution provenance (identity, core,
+        provider, model, presetId, ...), attached exactly as native/plan turns
+        attach theirs so a memory can name the model that produced it.
         ``chat`` is a stable id derived from the card, so successive turns land
         in the one chat instead of creating a new one each time.
         """
@@ -184,6 +188,9 @@ class Conversations:
         title = clean_text(title, label="Conversation title", max_bytes=200)
         question = transcript_text(question, MAX_MESSAGE_BYTES)
         answer = transcript_text(answer, MAX_MESSAGE_BYTES)
+        details = dict(provenance or {})
+        identity = details.pop("identity", None)
+        origin = details.pop("origin", "chat")
         key, at = uuid4().hex, now()
         with self.db(scope) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -192,6 +199,9 @@ class Conversations:
             db.execute("INSERT INTO turns(id,chat,created,question,answer,core,state,capture) "
                        "VALUES(?,?,?,?,?,?,'complete',1)",
                        (key, chat, at, question or "", answer, "card-chat"))
+            if provenance is not None:
+                self.record_provenance(db, scope, chat, key, origin, identity, startedAt=at, **details)
+                self.complete_provenance(db, key)
             self.queue(db, chat, key, question, answer)
             if self.memory_processing is not None:
                 self.memory_processing.enqueue(db, key)
