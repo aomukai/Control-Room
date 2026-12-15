@@ -325,12 +325,9 @@ class _Session:
     rollover_depth: int = 0
     rollover_pending: dict = field(default_factory=dict)
     thinking: bool = False
-    # OMP delegation: tasks from a `task` tool call (keyed by toolCallId) and the
-    # subagent executions it reported (keyed by OMP execution id). Kept on the
-    # session until the turn finishes, then recorded on the parent turn and
-    # captured as their own mycelium experiences.
-    delegation_calls: dict = field(default_factory=dict)
-    delegation_executions: dict = field(default_factory=dict)
+    # OMP delegation: subagent transcript text read at turn finish (execution id
+    # -> (objective, transcript)), held for capture after the parent commits.
+    delegation_transcripts: dict = field(default_factory=dict)
 
     context_sample: tuple[int, int, float] | None = None
 

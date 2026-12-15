@@ -123,8 +123,8 @@ def _zvec_grep_mcp():
     return {"type": "http", "name": "zvec_grep", "url": f"http://{host}:{port}/mcp", "headers": []}
 
 
-def _task_call_items(raw):
-    """The task items (agent + objective) of a `task` tool call's rawInput."""
+def _task_items(raw):
+    """The task items (name, agent, objective) of a `task` tool call's rawInput."""
     if not isinstance(raw, dict):
         return []
     items = raw.get("tasks")
@@ -134,104 +134,59 @@ def _task_call_items(raw):
     for item in items:
         if not isinstance(item, dict):
             continue
+        name = item.get("name") if isinstance(item.get("name"), str) else item.get("id")
         agent = item.get("agent") if isinstance(item.get("agent"), str) else None
-        objective = item.get("task") if isinstance(item.get("task"), str) else ""
-        out.append({"agent": agent, "objective": objective[:4000]})
+        task = item.get("task")
+        out.append({"name": name if isinstance(name, str) else None, "agent": agent,
+                    "objective": (task if isinstance(task, str) else "")[:4000]})
     return out
 
 
-def _task_result_items(raw):
-    """The subagent results inside a task tool result (the ACP rawOutput)."""
-    if isinstance(raw, str):
-        try:
-            raw = json.loads(raw)
-        except ValueError:
-            return []
-    if not isinstance(raw, dict):
-        return []
-    details = raw.get("details") if isinstance(raw.get("details"), dict) else raw
-    results = details.get("results") if isinstance(details, dict) else None
-    if not isinstance(results, list):
-        return []
-    return [res for res in results if isinstance(res, dict)]
+_TASK_RESULT_ENVELOPE = re.compile(r'<task-result\b[^>]*\bstatus="([^"]*)"', re.IGNORECASE)
 
 
-def _note_task_call(session, tool_id, raw_input):
-    items = _task_call_items(raw_input)
-    if items:
-        session.delegation_calls[tool_id] = items
+def _settle(status_text):
+    """Normalise a task-result status attribute: 'failed (exit 1)' -> ('failed', 1)."""
+    if not isinstance(status_text, str):
+        return None, None
+    head = status_text.strip().lower()
+    code = re.search(r"exit\s+(-?\d+)", head)
+    if head.startswith("completed"):
+        return "completed", int(code.group(1)) if code else None
+    if head.startswith("aborted") or head.startswith("cancelled"):
+        return "aborted", int(code.group(1)) if code else None
+    if head.startswith("failed"):
+        return "failed", int(code.group(1)) if code else None
+    if head.startswith("running"):
+        return "running", None
+    return None, None
 
 
-def _note_task_result(session, tool_id, raw_output):
-    calls = session.delegation_calls.get(tool_id)
-    if not calls:
-        return
-    for res in _task_result_items(raw_output):
-        execution_id = res.get("id")
-        if not isinstance(execution_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", execution_id):
-            continue
-        if execution_id in session.delegation_executions:
-            continue
-        index = res.get("index")
-        agent = res.get("agent") if isinstance(res.get("agent"), str) else None
-        objective = res.get("task") if isinstance(res.get("task"), str) else ""
-        if not objective and isinstance(index, int) and 0 <= index < len(calls):
-            objective = calls[index]["objective"]
-            agent = agent or calls[index]["agent"]
-        exit_code = res.get("exitCode")
-        aborted = res.get("aborted") is True
-        error = res.get("error")
-        failed = error not in (None, "")
-        if aborted:
-            status = "aborted"
-        elif failed or (isinstance(exit_code, int) and exit_code != 0):
-            status = "failed"
-        else:
-            status = "completed"
-        session.delegation_executions[execution_id] = {
-            "toolCallId": tool_id,
-            "role": agent,
-            "objective": objective[:4000],
-            "modelRole": res.get("modelRole") if isinstance(res.get("modelRole"), str) else None,
-            "resolvedModel": res.get("resolvedModel") if isinstance(res.get("resolvedModel"), str) else None,
-            "resolvedModelIdentity": (res.get("resolvedModelIdentity")
-                                      if isinstance(res.get("resolvedModelIdentity"), str) else None),
-            "status": status,
-            "exitCode": exit_code if isinstance(exit_code, int) else None,
-            "error": str(error)[:500] if error not in (None, "") else None,
-            "durationMs": res.get("durationMs") if isinstance(res.get("durationMs"), (int, float)) else None,
-            "outputPath": res.get("outputPath") if isinstance(res.get("outputPath"), str) else None,
-            "isolated": res.get("isolated") is True,
-        }
+class _OmpDelegations:
+    """Read subagent executions from the OMP root session store.
 
-
-class _SubagentLog:
-    """Read a subagent execution's own transcript from the OMP session store.
-
-    Subagent transcripts persist beside the root session's JSONL as
-    <artifactsDir>/<executionId>.jsonl, where the artifacts directory shares the
-    root session file's stem. Returns (text, available); a missing transcript is
-    reported as missing evidence, never inferred.
+    OMP's `task` tool spawns named background agents in parallel (job id = task
+    name). The root session JSONL records the spawn (agent, model role,
+    objective) and later `wait` snapshots record each job's status, the model
+    the runtime actually resolved, timing and result envelope. Each subagent
+    keeps its own transcript beside the root session as <stem>/<job>.jsonl with
+    <job>.md as its final report. A missing piece is reported as missing; an
+    observed model only comes from what OMP reported.
     """
 
-    LIMIT = 20000
+    TRANSCRIPT_LIMIT = 20000
+    MAX_SESSION_BYTES = 64 * 1024 * 1024
 
     def __init__(self, root, runtime, chat, sid):
         self.root = root
         self.parts = ("acp-profiles", runtime, chat, ".omp", "agent", "sessions", "--workspace--")
         self.sid = sid
 
-    @staticmethod
-    def _safe(execution_id):
-        return (isinstance(execution_id, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", execution_id)
-                and ".." not in execution_id)
-
-    def transcript(self, execution_id):
-        if not self._safe(execution_id) or not re.fullmatch(r"[a-f0-9-]{36}", self.sid or "") or any(
+    def _sessions_dir(self):
+        if not re.fullmatch(r"[a-f0-9-]{36}", self.sid or "") or any(
                 p in ("", ".", "..") or "/" in p for p in self.parts):
-            return "", False
+            return None
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
-        dfd = None
         try:
             fd = os.open(self.root, flags)
             try:
@@ -239,63 +194,254 @@ class _SubagentLog:
                     nxt = os.open(part, flags, dir_fd=fd)
                     os.close(fd)
                     fd = nxt
-                names = [n for n in os.listdir(fd) if n.endswith("_" + self.sid + ".jsonl")]
-                if len(names) != 1:
-                    return "", False
-                dfd = os.open(names[0][:-len(".jsonl")], flags, dir_fd=fd)
-            finally:
+            except OSError:
                 os.close(fd)
-            file = os.open(execution_id + ".jsonl", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
-            try:
-                st = os.fstat(file)
-                if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > 8 * 1024 * 1024:
-                    return "", False
-                data = os.pread(file, st.st_size, 0)
-            finally:
-                os.close(file)
+                raise
+            return fd
         except OSError:
-            return "", False
-        finally:
-            if dfd is not None:
-                os.close(dfd)
-        return self._render(data), True
+            return None
 
-    def _render(self, data):
-        lines, used = [], 0
-        labels = {"assistant": "Assistant", "user": "User", "toolResult": "Tool result"}
-        for raw in data.decode("utf-8", "replace").splitlines():
+    @staticmethod
+    def _read_regular(fd, name, limit):
+        try:
+            file = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        except OSError:
+            return None
+        try:
+            st = os.fstat(file)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > limit:
+                return None
+            return os.pread(file, st.st_size, 0)
+        except OSError:
+            return None
+        finally:
+            os.close(file)
+
+    def records(self):
+        """Return [{record, question, answer}] for this turn's subagent runs."""
+        dirfd = self._sessions_dir()
+        if dirfd is None:
+            return []
+        artfd = None
+        try:
+            names = [n for n in os.listdir(dirfd) if n.endswith("_" + self.sid + ".jsonl")]
+            if len(names) != 1:
+                return []
+            data = self._read_regular(dirfd, names[0], self.MAX_SESSION_BYTES)
+            if data is None:
+                return []
+            stem = names[0][: -len(".jsonl")]
+            try:
+                artfd = os.open(stem, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=dirfd)
+            except OSError:
+                artfd = None
+            return self._parse(data, artfd)
+        except OSError:
+            return []
+        finally:
+            if artfd is not None:
+                os.close(artfd)
+            os.close(dirfd)
+
+    def _parse(self, data, artfd):
+        rows = []
+        for raw in data.split(b"\n"):
+            if not raw.strip():
+                continue
             try:
                 row = json.loads(raw)
             except ValueError:
                 continue
-            if not isinstance(row, dict) or row.get("type") != "message":
+            if isinstance(row, dict):
+                rows.append(row)
+        # Scope to the current turn: everything after the last user prompt.
+        start = 0
+        for index, row in enumerate(rows):
+            if (row.get("type") == "message" and isinstance(row.get("message"), dict)
+                    and row["message"].get("role") == "user"):
+                start = index + 1
+        calls, jobs, order = {}, {}, []
+        for row in rows[start:]:
+            if row.get("type") != "message":
                 continue
-            msg = row.get("message") or {}
+            msg = row.get("message")
+            if not isinstance(msg, dict):
+                continue
             content = msg.get("content")
-            pieces = []
-            if isinstance(content, list):
-                for item in content:
-                    if not isinstance(item, dict):
-                        continue
-                    if item.get("type") == "text" and isinstance(item.get("text"), str):
-                        pieces.append(item["text"])
-                    elif item.get("type") == "toolCall":
-                        pieces.append(f"[tool call] {item.get('name') or 'tool'}")
-            text = " ".join(pieces)
-            text = re.sub(r"\s+", " ", text).strip()
-            if not text:
+            if msg.get("role") == "assistant" and isinstance(content, list):
+                for part in content:
+                    if (isinstance(part, dict) and part.get("type") == "toolCall"
+                            and part.get("name") == "task"):
+                        tid = part.get("id")
+                        args = part.get("arguments")
+                        items = [item for item in self._args(args)]
+                        if isinstance(tid, str) and items:
+                            calls[tid] = items
+            elif msg.get("role") == "toolResult":
+                details = msg.get("details")
+                if not isinstance(details, dict):
+                    continue
+                tid = msg.get("toolCallId")
+                if tid in calls:
+                    self._spawned(calls[tid], msg.get("toolName"), tid, details, jobs, order)
+                self._waited(details, jobs)
+        out = []
+        for jid in order:
+            job = jobs[jid]
+            text, available, observed_session = self._transcript(artfd, jid, job)
+            question = job.get("objective") or ("Subagent task: " + jid)
+            out.append({"job": job, "question": question, "answer": text,
+                        "transcript": available, "observedSessionId": observed_session})
+        return out
+
+    @staticmethod
+    def _args(raw):
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                return []
+        return _task_items(raw)
+
+    @staticmethod
+    def _spawned(items, tool_name, tid, details, jobs, order):
+        progress = details.get("progress")
+        if isinstance(progress, list):
+            for entry in progress:
+                if not isinstance(entry, dict):
+                    continue
+                jid = entry.get("id")
+                if not isinstance(jid, str) or not jid:
+                    continue
+                index = entry.get("index")
+                item = items[index] if isinstance(index, int) and 0 <= index < len(items) else {}
+                if jid not in jobs:
+                    order.append(jid)
+                jobs[jid] = {
+                    "executionId": jid,
+                    "toolCallId": tid,
+                    "role": entry.get("agent") or item.get("agent"),
+                    "modelRole": entry.get("modelRole") if isinstance(entry.get("modelRole"), str) else None,
+                    "objective": item.get("objective") or (entry.get("task") if isinstance(entry.get("task"), str) else ""),
+                    "agentSource": entry.get("agentSource") if isinstance(entry.get("agentSource"), str) else None,
+                    "status": entry.get("status") if isinstance(entry.get("status"), str) else "running",
+                }
+        results = details.get("results")
+        if isinstance(results, list):
+            for entry in results:
+                if not isinstance(entry, dict):
+                    continue
+                jid = entry.get("id")
+                if not isinstance(jid, str) or not jid:
+                    continue
+                index = entry.get("index")
+                item = items[index] if isinstance(index, int) and 0 <= index < len(items) else {}
+                if jid not in jobs:
+                    order.append(jid)
+                job = jobs.setdefault(jid, {"executionId": jid, "toolCallId": tid})
+                job.setdefault("role", entry.get("agent") or item.get("agent"))
+                job.setdefault("objective", item.get("objective") or "")
+                job["status"], code = _settle(entry.get("status")) if isinstance(entry.get("status"), str) else (None, None)
+                if job["status"] is None:
+                    job["status"] = "failed" if entry.get("error") else "completed"
+                if entry.get("exitCode") is not None:
+                    job["exitCode"] = entry.get("exitCode")
+                elif code is not None:
+                    job["exitCode"] = code
+                for src, dst in (("model", "resolvedModel"), ("modelIdentity", "observedIdentity")):
+                    if isinstance(entry.get(src), str):
+                        job[dst] = entry[src]
+
+    @staticmethod
+    def _waited(details, jobs):
+        listing = details.get("jobs")
+        if not isinstance(listing, list):
+            return
+        for entry in listing:
+            if not isinstance(entry, dict) or entry.get("type") != "task":
                 continue
-            label = labels.get(str(msg.get("role") or ""), "Message")
-            if msg.get("role") == "toolResult":
-                text = text[:200] + (" …" if len(text) > 200 else "")
-            else:
-                text = text[:600] + (" …" if len(text) > 600 else "")
-            lines.append(f"{label}: {text}")
-            used += len(text) + len(label) + 3
-            if used > self.LIMIT:
-                lines.append("[Transcript excerpt truncated at the capture limit.]")
-                break
-        return "\n".join(lines)[: self.LIMIT]
+            jid = entry.get("id")
+            job = jobs.get(jid) if isinstance(jid, str) else None
+            if job is None:
+                continue
+            status = entry.get("status")
+            if isinstance(status, str) and status in ("completed", "failed", "running", "aborted", "cancelled"):
+                job["status"] = "aborted" if status == "cancelled" else status
+            for src, dst in (("resolvedModel", "resolvedModel"), ("resolvedModelIdentity", "observedIdentity"),
+                             ("resolvedThinkingLevel", "thinkingLevel"), ("durationMs", "durationMs"),
+                             ("settledAtMs", "settledAtMs"), ("requests", "requests")):
+                if isinstance(entry.get(src), (int, float, str)) and entry.get(src) is not None:
+                    job[dst] = entry[src]
+            envelope = entry.get("errorText") if isinstance(entry.get("errorText"), str) else entry.get("resultText")
+            if isinstance(envelope, str):
+                match = _TASK_RESULT_ENVELOPE.search(envelope)
+                if match:
+                    settled, code = _settle(match.group(1))
+                    if settled in ("completed", "failed", "aborted"):
+                        job["status"] = settled
+                    if code is not None:
+                        job["exitCode"] = code
+            if job.get("status") == "failed":
+                error = entry.get("errorText")
+                if isinstance(error, str) and error:
+                    job["error"] = error[:600]
+
+    def _transcript(self, artfd, jid, job):
+        if artfd is None:
+            return "", False, None
+        if not (isinstance(jid, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", jid)
+                and ".." not in jid):
+            return "", False, None
+        raw = self._read_regular(artfd, jid + ".jsonl", 16 * 1024 * 1024)
+        observed_session = None
+        if raw is not None:
+            rows, text = [], []
+            for line in raw.split(b"\n"):
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict):
+                    if row.get("type") == "session" and isinstance(row.get("id"), str) and observed_session is None:
+                        observed_session = row["id"]
+                    rows.append(row)
+            for row in rows:
+                if row.get("type") != "message":
+                    continue
+                msg = row.get("message")
+                if not isinstance(msg, dict):
+                    continue
+                content = msg.get("content")
+                pieces = []
+                if isinstance(content, list):
+                    for part in content:
+                        if not isinstance(part, dict):
+                            continue
+                        if part.get("type") == "text" and isinstance(part.get("text"), str):
+                            pieces.append(part["text"])
+                        elif part.get("type") == "toolCall":
+                            pieces.append(f"[tool call] {part.get('name') or 'tool'}")
+                joined = re.sub(r"\s+", " ", " ".join(pieces)).strip()
+                if not joined:
+                    continue
+                role = str(msg.get("role") or "")
+                label = {"assistant": "Assistant", "user": "User", "toolResult": "Tool result"}.get(role, role or "Message")
+                limit = 200 if role == "toolResult" else 600
+                if len(joined) > limit:
+                    joined = joined[:limit] + " …"
+                text.append(f"{label}: {joined}")
+            rendered = "\n".join(text)[: self.TRANSCRIPT_LIMIT]
+            if rendered:
+                return rendered, True, observed_session
+        report = self._read_regular(artfd, jid + ".md", 1024 * 1024)
+        if report is not None:
+            content = report.decode("utf-8", "replace").strip()
+            if content:
+                return ("Subagent transcript was not available; its final report:\n" + content)[
+                    : self.TRANSCRIPT_LIMIT], False, observed_session
+        return "", False, observed_session
 
 
 class _OmpUsage:
@@ -383,56 +529,74 @@ class ACPRuntime(Runtime):
                 "effort": None}
 
     def _delegation_records(self, session, state):
-        """Finalise subagent executions into delegation records for this turn.
+        """Finalise this turn's subagent executions into delegation records.
 
-        Each execution carries its own provenance: execution id, parent
-        execution (the OMP session), parent turn and conversation (this Control
-        Room turn), tool call id, role, core id, configured and observed model,
-        objective, status and the transcript verdict. The observed model is the
-        runtime's own report; when OMP reports none it stays unknown and is
-        never guessed from configuration.
+        Reads the OMP root session JSONL (the runtime's own record of `task`
+        spawns and `wait` snapshots) plus each subagent's own transcript. The
+        observed model is the runtime's report; when OMP reports none it stays
+        unknown and is never guessed from configuration. Transcript text is
+        stashed on the session for capture after the parent turn commits and
+        never enters the provenance snapshot.
         """
-        executions = list(session.delegation_executions.items())
-        if not executions:
+        runs = _OmpDelegations(self._data_root, self.config["id"], session.conversation,
+                               session.thread_id).records()
+        session.delegation_transcripts = {}
+        if not runs:
             return []
         from conversations import delegation_ids
         bindings = self.config.get("delegations") or {}
         defaults = {"scout": "smol", "sonic": "smol", "task": "task"}
-        log = _SubagentLog(self._data_root, self.config["id"], session.conversation, session.thread_id)
-        records = []
-        for execution_id, item in executions:
-            role = item.get("role")
-            model_role = item.get("modelRole")
+        records, transcripts = [], {}
+        for run in runs:
+            job = run["job"]
+            execution_id = job.get("executionId")
+            if not isinstance(execution_id, str) or not execution_id:
+                continue
+            role = job.get("role")
+            model_role = job.get("modelRole")
             role_key = model_role.lstrip("@").lower() if isinstance(model_role, str) and model_role else None
             if role_key not in bindings:
-                role_key = defaults.get(role or "") if defaults.get(role or "") in bindings else None
+                alias = defaults.get(role or "")
+                role_key = alias if alias in bindings else None
             bound = bindings.get(role_key) if role_key else None
-            text, available = log.transcript(execution_id)
-            item["transcriptText"] = text
+            core_id = bound.get("delegateId") if bound else self.config.get("cardId")
+            core_name = bound.get("delegateName") if bound else self.config.get("name")
+            configured = bound.get("model") if bound else self.config.get("model")
             chat, turn = delegation_ids(execution_id)
+            transcripts[execution_id] = (run["question"], run["answer"])
             records.append({
                 "executionId": execution_id,
                 "parentExecutionId": session.thread_id,
                 "parentTurnId": session.id,
                 "parentConversationId": session.conversation,
-                "toolCallId": item.get("toolCallId"),
+                "toolCallId": job.get("toolCallId"),
                 "role": role,
                 "modelRole": model_role,
-                "coreId": bound.get("delegateId") if bound else self.config.get("cardId"),
-                "coreName": bound.get("delegateName") if bound else self.config.get("name"),
-                "configuredModel": bound.get("model") if bound else self.config.get("model"),
-                "observedModel": item.get("resolvedModel"),
-                "observedIdentity": item.get("resolvedModelIdentity"),
-                "objective": item.get("objective"),
-                "status": item.get("status"),
-                "exitCode": item.get("exitCode"),
-                "error": item.get("error"),
-                "durationMs": item.get("durationMs"),
-                "isolated": item.get("isolated") or None,
-                "transcript": "captured" if available else "missing",
+                "coreId": core_id,
+                "coreName": core_name,
+                "configuredModel": configured,
+                "observedModel": job.get("resolvedModel"),
+                "observedIdentity": job.get("observedIdentity"),
+                "observedSessionId": run.get("observedSessionId"),
+                "objective": run["question"],
+                "status": job.get("status") or "unknown",
+                "exitCode": job.get("exitCode"),
+                "error": job.get("error"),
+                "durationMs": job.get("durationMs"),
+                "transcript": "captured" if run["transcript"] else "missing",
                 "receipt": {"conversationId": chat, "turnId": turn},
                 "origin": "delegation",
+                # Canonical attribution keys, mirroring chat provenance, so later
+                # recall can filter the experience by the core that produced it.
+                "core": core_name,
+                "runtime": "omp-delegation",
+                "runtimeName": "Oh My Pi delegation",
+                "modelProvider": core_name,
+                "model": configured,
+                "effort": job.get("thinkingLevel"),
+                "presetId": core_id,
             })
+        session.delegation_transcripts = transcripts
         return records
 
     def _capture_delegations(self, session, records):
@@ -440,18 +604,19 @@ class ACPRuntime(Runtime):
 
         Each execution becomes its own conversation turn (deterministic ids per
         execution id) with the delegation provenance, so the investigator's
-        experience is attributed to the delegate model, not the parent core.
+        experience is attributed to the delegate core, not the parent. Runs
+        after the parent turn has committed; the pipeline stays asynchronous.
         """
         if not records or self._conversations is None:
             return
+        transcripts = session.delegation_transcripts or {}
         for record in records:
-            item = session.delegation_executions.get(record["executionId"]) or {}
-            text = item.get("transcriptText") or ""
+            question, text = transcripts.get(record["executionId"], (None, ""))
             if not text:
                 text = ("The subagent transcript was not available to the host. "
                         "Only the delegation result was reported: "
                         f"status {record.get('status')}, exit code {record.get('exitCode')}.")
-            question = record.get("objective") or "Delegated subagent task"
+            question = question or record.get("objective") or "Delegated subagent task"
             try:
                 self._conversations.record_delegation(
                     session.mycelium, session.conversation, session.id, record,
@@ -870,10 +1035,6 @@ class ACPRuntime(Runtime):
                     session.emit("message", text=text[start:start + DISPLAY_MESSAGE_CHARS])
         elif kind in ("tool_call", "tool_call_update"):
             tool_id = str(update.get("toolCallId", ""))[:128]
-            if kind == "tool_call" and update.get("name") == "task":
-                _note_task_call(session, tool_id, update.get("rawInput"))
-            elif kind == "tool_call_update":
-                _note_task_result(session, tool_id, update.get("rawOutput"))
             state = str(update.get("status") or "in_progress")[:64]
             if tool_id in session.capture_tools or len(session.capture_tools) < MAX_EVENTS:
                 session.capture_tools[tool_id] = ("dynamicToolCall", state if state in {"pending","in_progress","completed","failed"} else "running")
