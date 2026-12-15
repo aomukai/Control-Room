@@ -31,6 +31,7 @@ MONACO_PREFIX = "/vendor/monaco/vs/"
 SCOPE_ROUTE = re.compile(r"/api/mycelia/([^/]+)(?:/|$)")
 PRESET_ROUTE = re.compile(r"/api/core-presets(?:/([a-f0-9]{32}))?")
 ASSIGNMENT_ROUTE = re.compile(r"/api/core-assignments(?:/(conversation|coding))?")
+DELEGATION_ROUTE = re.compile(r"/api/core-presets/([a-f0-9]{32})/delegations")
 MEMORY_ROUTE = re.compile(r"/api/mycelia/([a-f0-9]{32})/memories")
 PROCESSING_ROUTE = re.compile(r"/api/mycelia/([a-f0-9]{32})/memory-settings(?:/(preview|retry))?")
 OPENAI_ROUTE = re.compile(r"/api/openai-providers(?:/([a-f0-9]{32}))?")
@@ -279,6 +280,21 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as error:
                 raise InputError(str(error)) from error
             self.json(200, result)
+            return True
+        delegation = DELEGATION_ROUTE.fullmatch(path)
+        if delegation:
+            from core_presets import DELEGATION_ROLES
+            key = delegation[1]
+            if self.command == "GET":
+                self.json(200, {"delegations": presets.delegations(key), "roles": list(DELEGATION_ROLES)})
+            elif self.command == "PUT":
+                data = self.body(("bindings",))
+                if not isinstance(data["bindings"], dict):
+                    raise InputError("Provide delegation bindings by role.")
+                self.json(200, {"delegations": presets.set_delegations(key, data["bindings"]),
+                                "roles": list(DELEGATION_ROLES)})
+            else:
+                raise KeyError(path)
             return True
         preset = PRESET_ROUTE.fullmatch(path)
         if preset:
@@ -807,7 +823,8 @@ def main():
             server.runtime = Runtime(library.root, conversations=server.conversations, plan=server.plan)
             server.openai_providers = OpenAICompatible(library.root)
             server.agents = AgentRuntimes(library.root, server.conversations, server.runtime,
-                                          args.agent_runtimes, args.omp_model, server.openai_providers)
+                                          args.agent_runtimes, args.omp_model, server.openai_providers,
+                                          delegates=lambda card_id: server.presets.delegation_bindings(card_id))
             server.presets = CorePresets(library.root, server.agents, server.plan, server.openai_providers)
             server.conversations.presets = server.presets
             from simple_chat import SimpleChat

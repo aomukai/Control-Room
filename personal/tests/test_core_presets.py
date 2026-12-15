@@ -308,5 +308,59 @@ class ConcurrentMigrationTest(unittest.TestCase):
             self.assertEqual(rows["Qwen"]["cli"], "omp-model-e394c33d8801adc9f4e502c5")
 
 
+class DelegationBindingsTest(unittest.TestCase):
+    """Core cards carry configurable OMP delegation bindings to other sealed cards."""
+
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.store = OpenAICompatible(self.root)
+        self.provider = self.store.configure(
+            {"name": "Local", "baseUrl": "http://127.0.0.1:18090/v1",
+             "apiKey": "sk-local", "models": ["qwen4-35b", "lfm3-1.7b"]})["id"]
+        self.presets = CorePresets(self.root, None, None, self.store)
+        self.parent = self.presets.create(
+            {"name": "Parent", "endpoint": self.provider, "model": "qwen4-35b"})
+        self.child = self.presets.create(
+            {"name": "LFM3 1.7B・Local", "endpoint": self.provider, "model": "lfm3-1.7b"})
+
+    def test_scout_alias_binds_sealed_card_and_resolves_bindings(self):
+        rows = self.presets.set_delegations(self.parent["id"], {"scout": self.child["id"]})
+        self.assertEqual([row["role"] for row in rows], ["smol"])
+        self.assertEqual(rows[0]["delegate"]["id"], self.child["id"])
+        bindings = self.presets.delegation_bindings(self.parent["id"])
+        self.assertEqual(bindings, {"smol": {
+            "endpoint": self.provider, "model": "lfm3-1.7b",
+            "delegateId": self.child["id"], "delegateName": "LFM3 1.7B・Local"}})
+
+    def test_bad_role_self_binding_and_archived_delegate_rejected(self):
+        from memories import InputError
+        with self.assertRaises(InputError):
+            self.presets.set_delegations(self.parent["id"], {"banana": self.child["id"]})
+        with self.assertRaises(InputError):
+            self.presets.set_delegations(self.parent["id"], {"smol": self.parent["id"]})
+        self.presets.archive(self.child["id"])
+        with self.assertRaises(InputError):
+            self.presets.set_delegations(self.parent["id"], {"smol": self.child["id"]})
+
+    def test_archived_delegate_card_is_skipped_in_bindings(self):
+        self.presets.set_delegations(self.parent["id"], {"smol": self.child["id"]})
+        self.presets.archive(self.child["id"])
+        self.assertEqual(self.presets.delegation_bindings(self.parent["id"]), {})
+
+    def test_setting_none_removes_a_role_binding(self):
+        self.presets.set_delegations(self.parent["id"],
+                                     {"smol": self.child["id"], "task": self.child["id"]})
+        rows = self.presets.set_delegations(self.parent["id"], {"task": None})
+        self.assertEqual([row["role"] for row in rows], ["smol"])
+        self.assertEqual(set(self.presets.delegation_bindings(self.parent["id"])), {"smol"})
+
+    def test_archiving_the_parent_card_drops_its_bindings(self):
+        self.presets.set_delegations(self.parent["id"], {"smol": self.child["id"]})
+        self.presets.archive(self.parent["id"])
+        self.assertEqual(self.presets.delegation_bindings(self.parent["id"]), {})
+
+
 if __name__ == "__main__":
     unittest.main()
