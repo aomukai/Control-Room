@@ -172,3 +172,111 @@ class DelegationCaptureTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OmpDelegationParserTest(unittest.TestCase):
+    """Subagent executions are read from the OMP session store, per turn."""
+
+    SID = "11111111-2222-3333-4444-555555555555"
+
+    def setUp(self):
+        from acp_runtime import _OmpDelegations
+        self.parser = _OmpDelegations
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        parts = ("acp-profiles", "omp-card-test", "chat123", ".omp", "agent", "sessions", "--workspace--")
+        self.dir = self.root.joinpath(*parts)
+        self.dir.mkdir(parents=True)
+        self.stem = "2026-12-15T09-00-00-000Z_" + self.SID
+        self.art = self.dir / self.stem
+        self.art.mkdir()
+
+    def _jsonl(self, path, rows):
+        path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+
+    def _store(self):
+        task_args = {"context": "workspace", "tasks": [
+            {"name": "Alpha", "agent": "scout", "task": "find alpha"},
+            {"name": "Beta", "agent": "scout", "task": "find beta"},
+            {"name": "Gamma", "agent": "scout", "task": "find gamma"}]}
+        rows = [
+            # An earlier turn's task must not be attributed to this turn.
+            {"type": "message", "message": {"role": "user", "content": [{"type": "text", "text": "older"}]}},
+            {"type": "message", "message": {"role": "assistant", "content": [
+                {"type": "toolCall", "id": "call_old", "name": "task", "arguments": {
+                    "tasks": [{"name": "Old", "agent": "scout", "task": "old objective"}]}}]}},
+            {"type": "message", "message": {"role": "toolResult", "toolCallId": "call_old", "details": {
+                "progress": [{"index": 0, "id": "Old", "agent": "scout", "modelRole": "smol",
+                              "status": "completed"}]}}},
+            # This turn.
+            {"type": "message", "message": {"role": "user", "content": [{"type": "text", "text": "now"}]}},
+            {"type": "message", "message": {"role": "assistant", "content": [
+                {"type": "toolCall", "id": "call_1", "name": "task", "arguments": task_args}]}},
+            {"type": "message", "message": {"role": "toolResult", "toolCallId": "call_1", "details": {
+                "results": [], "async": {"jobId": "Alpha"},
+                "progress": [
+                    {"index": 0, "id": "Alpha", "agent": "scout", "modelRole": "smol", "status": "pending"},
+                    {"index": 1, "id": "Beta", "agent": "scout", "modelRole": "smol", "status": "pending"},
+                    {"index": 2, "id": "Gamma", "agent": "scout", "modelRole": "smol", "status": "pending"}]}}},
+            {"type": "message", "message": {"role": "toolResult", "toolCallId": "call_wait1", "details": {
+                "op": "wait", "jobs": [
+                    {"id": "Alpha", "type": "task", "status": "running", "durationMs": 100,
+                     "resolvedModel": "ep/lfm3-1.7b:medium", "resolvedModelIdentity": "ep/lfm3-1.7b",
+                     "resolvedThinkingLevel": "medium"},
+                    {"id": "Beta", "type": "task", "status": "completed", "durationMs": 200,
+                     "resolvedModel": "ep/lfm3-1.7b:medium", "resolvedModelIdentity": "ep/lfm3-1.7b"}]}}},
+            {"type": "message", "message": {"role": "toolResult", "toolCallId": "call_wait2", "details": {
+                "op": "wait", "jobs": [
+                    {"id": "Alpha", "type": "task", "status": "failed", "durationMs": 250,
+                     "resolvedModel": "ep/lfm3-1.7b:medium", "resolvedModelIdentity": "ep/lfm3-1.7b",
+                     "errorText": '<task-result id="Alpha" agent="scout" status="failed (exit 1)">oops</task-result>'}]}}},
+        ]
+        self._jsonl(self.dir / (self.stem + ".jsonl"), rows)
+        self._jsonl(self.art / "Alpha.jsonl", [
+            {"type": "session", "id": "aaaaaaaa-0000-0000-0000-000000000001"},
+            {"type": "message", "message": {"role": "user", "content": [{"type": "text", "text": "assignment"}]}},
+            {"type": "message", "message": {"role": "assistant", "content": [
+                {"type": "text", "text": "found it"}, {"type": "toolCall", "name": "grep"}]}},
+        ])
+        (self.art / "Beta.md").write_text("final report text", encoding="utf-8")
+
+    def test_parallel_scouts_get_independent_records_and_transcripts(self):
+        self._store()
+        runs = self.parser(self.root, "omp-card-test", "chat123", self.SID).records()
+        self.assertEqual([run["job"]["executionId"] for run in runs], ["Alpha", "Beta", "Gamma"])
+        alpha, beta, gamma = runs
+        # Alpha failed with exit 1 on the last wait snapshot.
+        self.assertEqual(alpha["job"]["role"], "scout")
+        self.assertEqual(alpha["job"]["modelRole"], "smol")
+        self.assertEqual(alpha["job"]["toolCallId"], "call_1")
+        self.assertEqual(alpha["job"]["status"], "failed")
+        self.assertEqual(alpha["job"]["exitCode"], 1)
+        self.assertEqual(alpha["job"]["durationMs"], 250)  # latest snapshot wins
+        self.assertEqual(alpha["job"]["resolvedModel"], "ep/lfm3-1.7b:medium")
+        self.assertEqual(alpha["job"]["observedIdentity"], "ep/lfm3-1.7b")
+        self.assertEqual(alpha["question"], "find alpha")
+        self.assertTrue(alpha["transcript"])
+        self.assertEqual(alpha["observedSessionId"], "aaaaaaaa-0000-0000-0000-000000000001")
+        self.assertIn("Assistant: found it [tool call] grep", alpha["answer"])
+        # Beta completed; its transcript is missing, so its final report is kept.
+        self.assertEqual(beta["job"]["status"], "completed")
+        self.assertFalse(beta["transcript"])
+        self.assertIn("final report text", beta["answer"])
+        self.assertEqual(beta["job"]["durationMs"], 200)
+        # Gamma never settled; nothing invented.
+        self.assertEqual(gamma["job"]["status"], "pending")
+        self.assertFalse(gamma["transcript"])
+        self.assertEqual(gamma["answer"], "")
+        self.assertIsNone(gamma["job"].get("resolvedModel"))
+
+    def test_wrong_session_or_missing_store_returns_nothing(self):
+        self._store()
+        self.assertEqual(self.parser(self.root, "omp-card-test", "chat123", "9" * 36).records(), [])
+        self.assertEqual(self.parser(self.root, "omp-card-other", "chat123", self.SID).records(), [])
+
+    def test_settle_parses_task_result_statuses(self):
+        from acp_runtime import _settle
+        self.assertEqual(_settle("completed"), ("completed", None))
+        self.assertEqual(_settle("failed (exit 1)"), ("failed", 1))
+        self.assertEqual(_settle("aborted"), ("aborted", None))
