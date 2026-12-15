@@ -120,6 +120,20 @@ class DreamWork:
                     counts.update(combinations(sorted(known), 2))
                 report['pairs'] = [[a,b,n] for (a,b),n in counts.most_common(512) if n >= 2]
                 stats.append(f"{len(report['pairs'])} independently confirmed same-turn pairs")
+                if getattr(s.library, 'associations', None) is not None:
+                    from memory_associations import ASSOCIATION_HALF_LIFE_DAYS, sync_store
+                    if interrupted(False):
+                        return 'Yielded during association rebuild.'
+                    result = sync_store(s.library, scope, store, apply=True,
+                                        now=report['created'],
+                                        decay_half_life_days=ASSOCIATION_HALF_LIFE_DAYS)
+                    report['associations'] = {
+                        'edges': len(result['edges']),
+                        'confirmedEdges': sum(1 for edge in result['edges'] if edge['confirmed']),
+                    }
+                    stats.append(f"{len(result['edges'])} association edges")
+                else:
+                    report['associations'] = None
             if settings['semantic']:
                 skipped.update(k for group in checked['messageParts'] for k in group)
                 # No arbitrary truncation: skip long entries and multipart source fragments.

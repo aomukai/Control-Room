@@ -143,6 +143,12 @@ class DreamTests(unittest.TestCase):
         report=json.loads(self.plan.read_text())
         self.assertEqual(report['pairs'],[[*sorted(self.ids),2]])
         self.assertEqual(len(report['structural']),0)
+        if self.lib.associations is not None:
+            self.assertEqual(report['associations'], {'edges': 1, 'confirmedEdges': 1})
+            with self.lib.open(self.scope) as store:
+                entries = self.lib.associations.all_entries(store)
+            self.assertEqual(len(entries), 1)
+            self.assertEqual((entries[0]['used'], entries[0]['confirmed']), (2, 2))
         self.assertNotIn('example memory',self.plan.read_text())
         self.assertEqual(self.plan.stat().st_mode & 0o777,0o600)
         with self.lib.open(self.scope) as store:
