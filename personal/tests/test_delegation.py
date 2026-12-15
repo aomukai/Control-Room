@@ -280,3 +280,87 @@ class OmpDelegationParserTest(unittest.TestCase):
         self.assertEqual(_settle("completed"), ("completed", None))
         self.assertEqual(_settle("failed (exit 1)"), ("failed", 1))
         self.assertEqual(_settle("aborted"), ("aborted", None))
+
+
+class DelegateRecallPolicyTest(unittest.TestCase):
+    """Inherited scout recall is gated by the delegate card's own memory consent."""
+
+    class _Agent:
+        def __init__(self, destination):
+            self.destination = destination
+
+        def memory_destination(self, provider):
+            return self.destination
+
+    class _Agents:
+        def __init__(self, destination):
+            self.destination = destination
+
+        def card_runtime(self, card, required=True):
+            return DelegateRecallPolicyTest._Agent(self.destination)
+
+    class _Presets:
+        def __init__(self, agents, cards):
+            self.agents = agents
+            self.cards = cards
+
+        def lookup(self, card_id):
+            if card_id not in self.cards:
+                raise KeyError(card_id)
+            return self.cards[card_id]
+
+    class _Access:
+        def __init__(self, decisions):
+            self.decisions = decisions
+
+        def allowed(self, destination, grant=None, *, card_id=None):
+            return self.decisions.get(card_id) == "allow"
+
+    def _config(self, delegate="d" * 32):
+        return {"cardId": "p" * 32, "delegations": {"smol": {
+            "endpoint": "e" * 32, "model": "lfm3-1.7b",
+            "delegateId": delegate, "delegateName": "LFM3 1.7B・Local"}}}
+
+    def _denied(self, decision, destination=("cli:x", "lbl"), cards=None):
+        from acp_runtime import _delegate_recall_denied
+        cards = {("d" * 32): {"id": "d" * 32}} if cards is None else cards
+        presets = self._Presets(self._Agents(destination), cards)
+        access = self._Access({("d" * 32): decision})
+        return _delegate_recall_denied(self._config(), presets, access)
+
+    def test_allowed_delegate_inherits_recall(self):
+        self.assertEqual(self._denied("allow"), [])
+
+    def test_explicit_deny_blocks_inherited_recall(self):
+        self.assertEqual(self._denied("deny"), ["card-" + "d" * 32 + "/lfm3-1.7b"])
+
+    def test_undecided_delegate_is_denied_by_default(self):
+        self.assertEqual(self._denied(None), ["card-" + "d" * 32 + "/lfm3-1.7b"])
+
+    def test_local_only_delegate_needs_no_consent(self):
+        self.assertEqual(self._denied(None, destination=None), [])
+
+    def test_missing_delegate_card_stays_denied(self):
+        from acp_runtime import _delegate_recall_denied
+        presets = self._Presets(self._Agents(("cli:x", "lbl")), {})
+        access = self._Access({("d" * 32): "allow"})
+        self.assertEqual(_delegate_recall_denied(self._config(), presets, access), ["card-" + "d" * 32 + "/lfm3-1.7b"])
+
+    def test_same_card_and_missing_access_service(self):
+        from acp_runtime import _delegate_recall_denied
+        presets = self._Presets(self._Agents(("cli:x", "lbl")), {("p" * 32): {"id": "p" * 32}})
+        self.assertEqual(_delegate_recall_denied(self._config(delegate="p" * 32), presets, self._Access({})), [])
+        self.assertEqual(_delegate_recall_denied(self._config(), presets, None), ["card-" + "d" * 32 + "/lfm3-1.7b"])
+
+    def test_two_cards_on_the_same_endpoint_with_different_consent(self):
+        from acp_runtime import _delegate_recall_denied
+        allowed, denied_id = "a" * 32, "b" * 32
+        config = {"cardId": "p" * 32, "delegations": {
+            "smol": {"endpoint": "e" * 32, "model": "lfm3-1.7b", "delegateId": allowed, "delegateName": "A"},
+            "task": {"endpoint": "e" * 32, "model": "lfm3-1.7b", "delegateId": denied_id, "delegateName": "B"},
+        }}
+        cards = {allowed: {"id": allowed}, denied_id: {"id": denied_id}}
+        presets = self._Presets(self._Agents(("cli:x", "lbl")), cards)
+        access = self._Access({allowed: "allow", denied_id: "deny"})
+        self.assertEqual(_delegate_recall_denied(config, presets, access),
+                         ["card-" + denied_id + "/lfm3-1.7b"])

@@ -444,6 +444,47 @@ class _OmpDelegations:
         return "", False, observed_session
 
 
+
+def _delegate_recall_denied(config, presets, access):
+    """Model selectors of delegated cards that have no memory-access allow.
+
+    A bound delegate's subagents run inside the parent's session and would
+    inherit the parent's recall tool. Only a delegate card whose own memory
+    access is explicitly allowed keeps that inherited recall; an explicit deny
+    -- or no decision at all -- turns it off for that delegate's models. An
+    unevaluable delegate stays denied.
+    """
+    from omp_catalog import delegate_provider_id
+    bindings = config.get("delegations") or {}
+    agents = getattr(presets, "agents", None)
+    parent_id = config.get("cardId")
+    denied = set()
+    for binding in bindings.values():
+        if not isinstance(binding, dict):
+            continue
+        endpoint, model = binding.get("endpoint"), binding.get("model")
+        if not isinstance(endpoint, str) or not isinstance(model, str) or not model:
+            continue
+        card_id = binding.get("delegateId")
+        if isinstance(card_id, str) and card_id == parent_id:
+            continue
+        allowed = False
+        try:
+            card = presets.lookup(card_id) if presets is not None else None
+            agent = agents.card_runtime(card, required=False) if (card and agents is not None) else None
+            destination = agent.memory_destination("configured") if agent is not None else None
+            if destination is None:
+                allowed = agent is not None  # a local-only card needs no sharing consent
+            else:
+                allowed = bool(destination[0]) and bool(access is not None
+                              and access.allowed(destination[0], None, card_id=card_id))
+        except (AttributeError, KeyError, TypeError, ValueError, RuntimeError):
+            allowed = False
+        if not allowed:
+            denied.add(f"{delegate_provider_id(endpoint, card_id)}/{model}")
+    return sorted(denied)
+
+
 class _OmpUsage:
     """ACP can emit usage only at agent_end. Sample the active root session,
     never a subagent or another conversation. Ignore incomplete JSONL writes."""
@@ -713,11 +754,21 @@ class ACPRuntime(Runtime):
                     (Path(__file__).with_name("omp_memory_skill.md"),
                      "/profile/.omp/agent/skills/mind-memory/SKILL.md"),
                     (Path(__file__).with_name("omp_memory.py"), "/runtime/omp_memory.py"),
+                    # Read-only recall as a first-class tool, so OMP subagents
+                    # (scouts have no shell, only read/find/grep/glob/web_search)
+                    # inherit it the same way the parent has recall.
+                    (Path(__file__).with_name("omp_memory_tool.ts"),
+                     "/profile/.omp/agent/tools/recall_memory/index.ts"),
                 ]
                 if session.rollover_enabled:
                     settings += [(Path(__file__).with_name("ripcord_skill.md"), "/profile/.omp/agent/skills/ripcord/SKILL.md"),
                                  (Path(__file__).with_name("ripcord.py"), "/runtime/ripcord.py")]
                 env["CONTROL_ROOM_RECALL_URL"] = session.recall_server.url
+                denied = _delegate_recall_denied(
+                    self.config, getattr(self._conversations, "presets", None),
+                    getattr(self._conversations.library, "memory_access", None))
+                if denied:
+                    env["CONTROL_ROOM_RECALL_DENIED"] = json.dumps(denied)
             else:
                 settings.append((Path(__file__).with_name("recall_stdio.py"), "/runtime/recall_stdio.py"))
         args = sandbox_command(profile, session.path, command, "/agent", settings=settings,
