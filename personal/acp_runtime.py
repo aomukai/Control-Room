@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 import re
 import shutil
 import socket
@@ -445,6 +446,40 @@ class _OmpDelegations:
 
 
 
+def _bun_script_launch(command):
+    """Resolve the Bun interpreter when an ACP command is a Bun script.
+
+    The standalone ``omp`` binary is an ELF that embeds Bun and needs nothing
+    extra. An npm-installed ``omp`` is a Bun script (``#!/usr/bin/env bun``);
+    inside the sandbox PATH has no host Bun and the script's package tree must
+    be mounted. Returns ``(bun, mounts, argv_prefix)`` or ``None`` for ELF.
+    """
+    resolved = Path(command).resolve(strict=True)
+    with resolved.open("rb") as executable:
+        head = executable.read(256)
+    if head.startswith(b"\x7fELF"):
+        return None
+    shebang = head.split(b"\n", 1)[0].decode("utf-8", "replace").strip()
+    if not shebang.startswith("#!") or "bun" not in shebang.casefold():
+        return None
+    bun = shutil.which("bun")
+    if not bun:
+        raise ValueError("This Oh My Pi installation is a Bun script; install Bun 1.4.4+ or the standalone omp executable.")
+    root = None
+    for parent in resolved.parents:
+        if parent.name == "node_modules":
+            root = parent
+    if root is not None:
+        relative = resolved.relative_to(root)
+        mounts = [(root, "/runtime/node_modules")]
+        script = "/runtime/node_modules/" + relative.as_posix()
+    else:
+        mounts = [(resolved.parent, "/runtime/omp")]
+        script = "/runtime/omp/" + resolved.name
+    return bun, mounts, [script]
+
+
+
 def _delegate_recall_denied(config, presets, access):
     """Model selectors of delegated cards that have no memory-access allow.
 
@@ -685,7 +720,10 @@ class ACPRuntime(Runtime):
 
     def _digest_settings(self, digest):
         for path, target in sorted(self.config["settings"], key=lambda item: item[1]):
-            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            if sys.platform == "win32":
+                flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+            else:
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
             with os.fdopen(os.open(checked_path(path), flags), "rb") as file:
                 info = os.fstat(file.fileno())
                 if not stat.S_ISREG(info.st_mode):
@@ -771,9 +809,15 @@ class ACPRuntime(Runtime):
                     env["CONTROL_ROOM_RECALL_DENIED"] = json.dumps(denied)
             else:
                 settings.append((Path(__file__).with_name("recall_stdio.py"), "/runtime/recall_stdio.py"))
+        bun_launch = _bun_script_launch(command)
+        if bun_launch:
+            command, mounts, argv_prefix = bun_launch
+            settings.extend(mounts)
+        else:
+            argv_prefix = []
         args = sandbox_command(profile, session.path, command, "/agent", settings=settings,
                                workspace_id=session.workspace or None, data_root=self._data_root)
-        return ACPConnection([*args, *self.config["args"], *self._approval_args()], env)
+        return ACPConnection([*args, *argv_prefix, *self.config["args"], *self._approval_args()], env)
 
     def _approval_args(self):
         # YOLO (auto-approve) for Oh My Pi: tell the CLI to never prompt, the way

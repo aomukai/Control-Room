@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 from pathlib import Path
 import platform
 import re
@@ -121,11 +122,19 @@ def custom_row(row, *, existing=False):
 class RuntimeSettings:
     def __init__(self, root):
         self.path = checked_path(root / "agent-runtimes.json")
+        windows = sys.platform == "win32"
         try:
-            with os.fdopen(os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+            if windows:
+                if stat.S_ISLNK(os.lstat(self.path).st_mode):
+                    raise ValueError("Invalid private agent runtime settings file.")
+                flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+            else:
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(self.path, flags), "rb") as file:
                 info = os.fstat(file.fileno())
-                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & 0o077
-                        or info.st_uid != os.geteuid() or info.st_size > MAX_REGISTRY_BYTES):
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or (not windows and (info.st_mode & 0o077 or info.st_uid != os.geteuid()))
+                        or info.st_size > MAX_REGISTRY_BYTES):
                     raise ValueError("Invalid private agent runtime settings file.")
                 rows = json.loads(file.read(MAX_REGISTRY_BYTES + 1))
         except FileNotFoundError:

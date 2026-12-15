@@ -16,6 +16,7 @@ file). A provider without ``models`` is used only for memory processing.
 
 import json
 import os
+import sys
 from pathlib import Path
 import re
 import secrets
@@ -45,11 +46,18 @@ class OpenAICompatible:
         self._data = self._load()
 
     def _load(self):
+        windows = sys.platform == "win32"
         try:
-            with os.fdopen(os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+            if windows:
+                if stat.S_ISLNK(os.lstat(self.path).st_mode):
+                    raise ValueError("The provider file is not private.")
+                flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+            else:
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(self.path, flags), "rb") as file:
                 info = os.fstat(file.fileno())
                 if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                        or info.st_mode & 0o077 or info.st_uid != os.geteuid()):
+                        or (not windows and (info.st_mode & 0o077 or info.st_uid != os.geteuid()))):
                     raise ValueError("The provider file is not private.")
                 raw = file.read(MAX_FILE + 1)
                 if len(raw) > MAX_FILE:

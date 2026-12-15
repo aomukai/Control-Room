@@ -6,6 +6,7 @@ import math
 import os
 import re
 import sqlite3
+import sys
 
 from memories import InputError, checked_database
 
@@ -77,7 +78,10 @@ def save_layout(library, scope, identity, layout, revision):
 
     path = _path(library, scope, identity)
     try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+        if sys.platform != "win32":
+            flags |= os.O_NOFOLLOW
+        fd = os.open(path, flags, 0o600)
     except FileExistsError:
         pass
     else:

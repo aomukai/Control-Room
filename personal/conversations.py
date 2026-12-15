@@ -2,7 +2,11 @@
 
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
-import fcntl
+import sys
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 import hashlib
 import json
 from pathlib import Path
@@ -109,8 +113,16 @@ class Conversations:
         self.presets = None
         self.lock = open(checked_database(self.root / "personal-host.lock"), "a+b")
         try:
-            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+            if sys.platform == "win32":
+                self.lock.seek(0, 2)
+                if self.lock.tell() == 0:
+                    self.lock.write(b"\0")
+                    self.lock.flush()
+                self.lock.seek(0)
+                msvcrt.locking(self.lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, OSError):
             self.lock.close()
             raise ValueError("Control Room is already using this data directory.") from None
         self.stopping = threading.Event()

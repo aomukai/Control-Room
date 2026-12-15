@@ -1,9 +1,11 @@
 """Files in directories the operator explicitly granted when starting Control Room."""
 
 from contextlib import contextmanager
+import errno
 from hashlib import sha256
 import json
 import os
+import sys
 from pathlib import Path
 import stat
 from tempfile import mkstemp
@@ -47,7 +49,21 @@ def read_bytes(fd):
     return text, sha256(raw).hexdigest()
 
 
-DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_WINDOWS = sys.platform == "win32"
+DIR_FLAGS = os.O_RDONLY if _WINDOWS else (os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+FILE_FLAGS = (os.O_RDONLY | getattr(os, "O_BINARY", 0)) if _WINDOWS else (
+    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+
+def _open_leaf(parent, name):
+    """Open one file below a verified directory without following a symlink."""
+    path = Path(parent) / name
+    info = os.lstat(path)
+    if stat.S_ISLNK(info.st_mode):
+        raise OSError(errno.ELOOP, "Too many levels of symbolic links", str(path))
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError(errno.EINVAL, "Not a regular file", str(path))
+    return os.open(path, FILE_FLAGS)
 
 
 def resolve_root(raw, protected_roots=()):
@@ -111,10 +127,16 @@ class Workspaces:
         if self.store is None:
             return []
         try:
-            with os.fdopen(os.open(self.store, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+            if _WINDOWS:
+                if stat.S_ISLNK(os.lstat(self.store).st_mode):
+                    raise ValueError()
+                flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+            else:
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(self.store, flags), "rb") as file:
                 info = os.fstat(file.fileno())
                 if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                        or info.st_mode & 0o077 or info.st_uid != os.geteuid()):
+                        or (not _WINDOWS and (info.st_mode & 0o077 or info.st_uid != os.geteuid()))):
                     raise ValueError()
                 data = json.loads(file.read(64_001))
         except FileNotFoundError:
@@ -190,6 +212,17 @@ class Workspaces:
 
     @contextmanager
     def directory(self, key, names):
+        if _WINDOWS:
+            path = self.root(key)
+            for name in names:
+                path = path / name
+                info = os.lstat(path)
+                if stat.S_ISLNK(info.st_mode):
+                    raise OSError(errno.ELOOP, "Too many levels of symbolic links", str(path))
+                if not stat.S_ISDIR(info.st_mode):
+                    raise OSError(errno.ENOTDIR, "Not a directory", str(path))
+            yield path
+            return
         fd = os.open(self.root(key), DIR_FLAGS)
         try:
             start = os.fstat(fd)
@@ -209,7 +242,10 @@ class Workspaces:
             raise KeyError(name)
         try:
             with self.directory(key, (".control-room", "attachments")) as parent:
-                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+                if _WINDOWS:
+                    fd = _open_leaf(parent, name)
+                else:
+                    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
                 with os.fdopen(fd, "rb") as stream:
                     info = os.fstat(fd)
                     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
@@ -258,7 +294,10 @@ class Workspaces:
     def read(self, key, path):
         names = parts(path)
         with self.directory(key, names[:-1]) as parent:
-            fd = os.open(names[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            if _WINDOWS:
+                fd = _open_leaf(parent, names[-1])
+            else:
+                fd = os.open(names[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
             try:
                 text, revision = read_bytes(fd)
             finally:
@@ -284,7 +323,10 @@ class Workspaces:
         with self.lock, self.directory(key, names[:-1]) as parent:
             mode = 0o600
             if revision is not None:
-                fd = os.open(leaf, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
+                if _WINDOWS:
+                    fd = _open_leaf(parent, leaf)
+                else:
+                    fd = os.open(leaf, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
                 try:
                     _, current = read_bytes(fd)
                     if current != revision:
@@ -293,21 +335,40 @@ class Workspaces:
                 finally:
                     os.close(fd)
             temp = ".control-room-save-" + uuid4().hex
-            fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=parent)
-            try:
-                with os.fdopen(fd, "wb") as file:
-                    file.write(raw)
-                    file.flush()
-                    os.fchmod(file.fileno(), mode)
-                    os.fsync(file.fileno())
-                if revision is None:
-                    os.link(temp, leaf, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
-                else:
-                    os.replace(temp, leaf, src_dir_fd=parent, dst_dir_fd=parent)
-                os.fsync(parent)
-            finally:
+            if _WINDOWS:
+                temp_path, leaf_path = parent / temp, parent / leaf
+                fd = os.open(temp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
                 try:
-                    os.unlink(temp, dir_fd=parent)
-                except FileNotFoundError:
-                    pass
+                    with os.fdopen(fd, "wb") as file:
+                        file.write(raw)
+                        file.flush()
+                        os.fsync(file.fileno())
+                    os.chmod(temp_path, mode)
+                    if revision is None:
+                        os.link(temp_path, leaf_path)
+                    else:
+                        os.replace(temp_path, leaf_path)
+                finally:
+                    try:
+                        temp_path.unlink()
+                    except FileNotFoundError:
+                        pass
+            else:
+                fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=parent)
+                try:
+                    with os.fdopen(fd, "wb") as file:
+                        file.write(raw)
+                        file.flush()
+                        os.fchmod(file.fileno(), mode)
+                        os.fsync(file.fileno())
+                    if revision is None:
+                        os.link(temp, leaf, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+                    else:
+                        os.replace(temp, leaf, src_dir_fd=parent, dst_dir_fd=parent)
+                    os.fsync(parent)
+                finally:
+                    try:
+                        os.unlink(temp, dir_fd=parent)
+                    except FileNotFoundError:
+                        pass
         return {"path": path, "revision": sha256(raw).hexdigest()}
