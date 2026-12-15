@@ -45,6 +45,16 @@ CREATE TABLE IF NOT EXISTS outbox(
  id TEXT PRIMARY KEY,turn TEXT NOT NULL REFERENCES turns(id),role TEXT NOT NULL,
  part INTEGER NOT NULL,body TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'queued',
  error TEXT,receipt TEXT);
+CREATE TABLE IF NOT EXISTS memory_events(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ turn TEXT NOT NULL REFERENCES turns(id),
+ memory TEXT NOT NULL,
+ kind TEXT NOT NULL CHECK(kind IN ('requested','activated','used','confirmed')),
+ channel TEXT NOT NULL,
+ detail TEXT,
+ created TEXT NOT NULL,
+ UNIQUE(turn,memory,kind,channel));
+CREATE INDEX IF NOT EXISTS memory_events_turn ON memory_events(turn);
 """ + PROCESSING_SCHEMA
 
 
@@ -179,7 +189,8 @@ class Conversations:
             db.execute("INSERT INTO chats VALUES (?,?,?)", (key, title, at))
         return {"id": key, "title": title, "created": at, "kind": "direct"}
 
-    def record_exchange(self, scope, chat, question, answer, *, title="Card chat", provenance=None):
+    def record_exchange(self, scope, chat, question, answer, *, title="Card chat", provenance=None,
+                        memory_events=None):
         """Record one completed card-chat exchange into the shared store and feed
         it to memory processing, mirroring what ``send`` does at turn completion:
         a complete turn row, a turn-provenance snapshot (when given), an outbox
@@ -200,17 +211,29 @@ class Conversations:
         details = dict(provenance or {})
         identity = details.pop("identity", None)
         origin = details.pop("origin", "chat")
+        delivered = []
+        for event in (memory_events or []):
+            if (not isinstance(event, dict) or not isinstance(event.get("id"), str)
+                    or event.get("kind") not in ("requested", "activated")
+                    or not isinstance(event.get("channel"), str)):
+                raise InputError("Invalid memory event.")
+            delivered.append(event)
+        ids = list(dict.fromkeys(event["id"] for event in delivered))
+        if ids:
+            details["retrievalIds"] = list(dict.fromkeys([*(details.get("retrievalIds") or []), *ids]))
         key, at = uuid4().hex, now()
         with self.db(scope) as db:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT 1 FROM chats WHERE id=?", (chat,)).fetchone() is None:
                 db.execute("INSERT INTO chats VALUES (?,?,?)", (chat, title, at))
-            db.execute("INSERT INTO turns(id,chat,created,question,answer,core,state,capture) "
-                       "VALUES(?,?,?,?,?,?,'complete',1)",
-                       (key, chat, at, question or "", answer, "card-chat"))
+            db.execute("INSERT INTO turns(id,chat,created,question,answer,core,state,capture,evidence) "
+                       "VALUES(?,?,?,?,?,?,'complete',1,?)",
+                       (key, chat, at, question or "", answer, "card-chat", json.dumps(ids)))
             if provenance is not None:
                 self.record_provenance(db, scope, chat, key, origin, identity, startedAt=at, **details)
                 self.complete_provenance(db, key)
+            self._record_memory_events(db, key, delivered, at)
+            self._note_used(db, key, answer)
             self.queue(db, chat, key, question, answer)
             if self.memory_processing is not None:
                 self.memory_processing.enqueue(db, key)
@@ -281,6 +304,12 @@ class Conversations:
                 if snapshot is not None:
                     turn["provenance"] = json.loads(snapshot)
                 turn["evidence"] = json.loads(turn["evidence"])
+                turn["memoryEvents"] = [
+                    {"id": row["memory"], "kind": row["kind"], "channel": row["channel"]}
+                    for row in db.execute(
+                        "SELECT memory,kind,channel FROM memory_events WHERE turn=? ORDER BY id",
+                        (t["id"],))
+                ]
                 turn["steers"] = json.loads(turn["steers"] or "[]")
                 turn["receipts"] = [dict(row) for row in db.execute(
                     "SELECT role,part,state,error,receipt FROM outbox WHERE turn=? ORDER BY rowid", (t["id"],))]
@@ -337,7 +366,47 @@ class Conversations:
         snapshot["completedAt"] = now()
         db.execute("UPDATE turn_provenance SET snapshot=? WHERE turn=?", (json.dumps(snapshot, allow_nan=False), turn))
 
-    def record_recall(self, scope, chat, turn, ids):
+    @staticmethod
+    def _record_memory_events(db, turn, events, created=None):
+        """Append delivery/outcome evidence. Never rewrite an earlier event."""
+        created = created or now()
+        for event in events:
+            kind, channel, memory = event.get("kind"), event.get("channel"), event.get("id")
+            if kind not in ("requested", "activated", "used", "confirmed"):
+                raise InputError("Invalid memory event kind.")
+            if not isinstance(memory, str) or not memory or not isinstance(channel, str) or not channel:
+                raise InputError("Invalid memory event.")
+            detail = event.get("detail")
+            db.execute(
+                "INSERT OR IGNORE INTO memory_events(turn,memory,kind,channel,detail,created) "
+                "VALUES (?,?,?,?,?,?)",
+                (turn, memory, kind, channel,
+                 json.dumps(detail, ensure_ascii=False, allow_nan=False) if detail is not None else None,
+                 created),
+            )
+
+    @staticmethod
+    def _note_used(db, turn, answer):
+        """A delivered memory cited in the answer is evidence of actual use.
+        Citation is checked only against what was delivered to this turn, and
+        never marks a memory as confirmed."""
+        if not isinstance(answer, str) or not answer:
+            return
+        cited = {key.lower() for key in re.findall(
+            r"(?<![0-9a-fA-F])[0-9a-fA-F]{32}(?![0-9a-fA-F])", answer)}
+        if not cited:
+            return
+        delivered = {row[0] for row in db.execute(
+            "SELECT DISTINCT memory FROM memory_events WHERE turn=? AND kind IN ('requested','activated')",
+            (turn,))}
+        for memory in sorted(cited & delivered):
+            db.execute(
+                "INSERT OR IGNORE INTO memory_events(turn,memory,kind,channel,created) "
+                "VALUES (?,?,'used','answer_citation',?)",
+                (turn, memory, now()),
+            )
+
+    def record_recall(self, scope, chat, turn, ids, *, via="recall"):
         """Record delivered memory receipts before their text reaches the core."""
         active = self.library.personal_ai()
         if active is None or active["id"] != scope:
@@ -360,6 +429,29 @@ class Conversations:
                 snapshot["retrievalIds"] = merged
                 db.execute("UPDATE turn_provenance SET snapshot=? WHERE turn=?",
                            (json.dumps(snapshot, allow_nan=False), turn))
+            self._record_memory_events(
+                db, turn,
+                [{"id": key, "kind": "requested", "channel": via} for key in dict.fromkeys(ids)])
+
+    def record_confirmation(self, scope, chat, turn, ids, *, channel="verification", detail=None):
+        """Record an independently supplied confirmation, separate from any
+        retrieval delivery or answer citation. Confirmations are never inferred
+        from the fact that a memory was returned to a core."""
+        active = self.library.personal_ai()
+        if active is None or active["id"] != scope:
+            raise InputError("Memory confirms belong to the active mind.")
+        ids = list(dict.fromkeys(ids))
+        if not ids:
+            return 0
+        self.library.validate_recall_ids(scope, ids)
+        with self.db(scope) as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM turns WHERE id=? AND chat=?", (turn, chat)).fetchone() is None:
+                raise KeyError(turn)
+            self._record_memory_events(
+                db, turn,
+                [{"id": key, "kind": "confirmed", "channel": channel, "detail": detail} for key in ids])
+        return len(ids)
 
     def plan_selection(self, request):
         core, preset_id = request.get("core"), request.get("presetId")
@@ -426,7 +518,7 @@ class Conversations:
 
                 options["recall"] = RecallTools(
                     self.library, scope, permitted=permitted,
-                    on_recall=lambda ids: self.record_recall(scope, chat, key, ids),
+                    on_recall=lambda ids, tool: self.record_recall(scope, chat, key, ids, via=tool),
                 )
             token, account = self.plan.credentials_for_model(plan_model)
             with self.db(scope) as db:
@@ -449,6 +541,7 @@ class Conversations:
             return self.read(scope, chat)
         with self.db(scope) as db:
             db.execute("UPDATE turns SET state='complete',answer=? WHERE id=?", (response, key))
+            self._note_used(db, key, response)
             db.execute("INSERT INTO plan_turn_context VALUES (?,?,?,?)", replay)
             self.complete_provenance(db, key, model=actual.get("model"), effort=actual.get("effort"),
                                      openaiRecall=share_memory if identity is not None else None)
@@ -547,6 +640,9 @@ class Conversations:
                 openaiRecall=provenance.get("openaiRecall") if type(provenance.get("openaiRecall")) is bool else None,
                 memoryDestination=provenance.get("memoryDestination"),
             )
+            self._record_memory_events(
+                db, turn_id,
+                [{"id": key, "kind": "activated", "channel": "excerpt"} for key in initial_retrieval])
 
     @staticmethod
     def native_turn(db, conversation_id, turn_id):
@@ -605,6 +701,7 @@ class Conversations:
             db.execute("UPDATE turns SET state=?,answer=?,error=? WHERE id=?",
                        (state, answer, transcript_text(error, 2000), turn_id))
             db.execute("UPDATE native_details SET activity=? WHERE turn=?", (activity, turn_id))
+            self._note_used(db, turn_id, answer)
             actual: dict = {key: value for key, value in (observed or {}).items()
                             if key in {"runtime", "runtimeName", "provider", "modelProvider", "model", "effort"}
                             and isinstance(value, str) and value.strip()}

@@ -60,10 +60,6 @@ class DreamWork:
             return should_yield() or (s.library.personal_ai() or {}).get('id') != scope
         if interrupted():
             return 'Yielded to foreground activity.'
-        # A bounded recent window, rather than reinforcing our own proposed groups.
-        with s.conversations.db(scope) as db:
-            traces = [json.loads(row[0]) for row in db.execute(
-                "SELECT evidence FROM turns WHERE state='complete' ORDER BY rowid DESC LIMIT 128")]
         report = {'scope': scope, 'created': datetime.now(timezone.utc).isoformat(), 'shadow': True}
         stats = []
         samples = {}
@@ -97,17 +93,33 @@ class DreamWork:
                 stats.append(f"{len(checked['messageParts'])} joins, {len(checked['exactRepeats'])} exact repeat groups")
                 stats.append(f"{len(report['structural'])} multi-cell entries")
             if settings['associative']:
+                # Delivered receipts are not relevance labels: a composite that
+                # returned its own members must never reinforce its group.
+                # Only independently confirmed same-turn co-occurrences count.
                 counts = Counter()
-                for trace in traces:
+                confirmed = {}
+                with s.conversations.db(scope) as history:
+                    for turn, memory in history.execute(
+                            """SELECT memory_events.turn, memory_events.memory FROM memory_events
+                               JOIN turns ON turns.id=memory_events.turn
+                               WHERE memory_events.kind='confirmed' AND turns.state='complete'
+                                 AND memory_events.turn IN (
+                                     SELECT id FROM turns WHERE state='complete' ORDER BY rowid DESC LIMIT 128)"""):
+                        if interrupted(False):
+                            return 'Yielded during evidence scan.'
+                        confirmed.setdefault(turn, set()).add(memory)
+                for members in confirmed.values():
                     if interrupted(False):
                         return 'Yielded during evidence scan.'
-                    if not isinstance(trace,list) or not 2 <= len(trace) <= 64:
+                    members = sorted(members - skipped)
+                    if len(members) < 2:
                         continue
-                    members = {row[0] for row in db.execute('SELECT id FROM memories WHERE id=cluster AND id IN ('+
-                               ','.join('?' for _ in trace)+')',trace)}
-                    counts.update(combinations(sorted(members - skipped),2))
+                    known = {row[0] for row in db.execute(
+                        'SELECT id FROM memories WHERE id IN (' + ','.join('?' for _ in members) + ')',
+                        members)}
+                    counts.update(combinations(sorted(known), 2))
                 report['pairs'] = [[a,b,n] for (a,b),n in counts.most_common(512) if n >= 2]
-                stats.append(f"{len(report['pairs'])} repeated same-turn pairs (not proven relevance)")
+                stats.append(f"{len(report['pairs'])} independently confirmed same-turn pairs")
             if settings['semantic']:
                 skipped.update(k for group in checked['messageParts'] for k in group)
                 # No arbitrary truncation: skip long entries and multipart source fragments.

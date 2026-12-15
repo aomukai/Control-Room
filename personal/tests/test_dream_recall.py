@@ -75,7 +75,7 @@ class Inspection(TestCase):
                 self.report = dict(scope=scope, shadow=True, **audit(history,self.lib,store,scope,lambda:False))
 
     def inspect(self, key, card='one', scope=ACTIVE):
-        tools = RecallTools(self.lib, scope, self.receipts.append,
+        tools = RecallTools(self.lib, scope, lambda ids, tool: self.receipts.append(ids),
                             permitted=lambda: self.access.allowed('cloud', card_id=card))
         return tools.call('inspect_memory', {'id':key})['memory']
 

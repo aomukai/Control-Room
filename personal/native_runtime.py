@@ -1106,8 +1106,8 @@ class Runtime:
                 raise RuntimeError("Memory access for this provider was disabled before the turn.")
             tools = RecallTools(
                 conversations.library, session.mycelium,
-                on_recall=lambda ids: conversations.record_recall(
-                    session.mycelium, session.conversation, session.id, ids,
+                on_recall=lambda ids, tool: conversations.record_recall(
+                    session.mycelium, session.conversation, session.id, ids, via=tool,
                 ),
                 **({"permitted": permission} if permission else {}),
             )

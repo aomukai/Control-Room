@@ -17,6 +17,19 @@ Distinguish an experience (who asserted or observed what, when and under which c
 
 Dreaming reads sealed user and assistant captures back through Mycelium, checking decoded bytes, cell order, source, receipt and available provenance against the transcript. The structural plan lists `verifiedMessages`, `messageParts`, `messageIssues`, `unverified` and `exactRepeats`. Missing historical snapshots remain unknown. Repeat groups identify identical same-role texts by first receipt; they are not evidence of redundant experiences. Suspect raw parts are excluded from proposals, never restored or deleted. The audit does not establish whether missing records were forgotten deliberately. It runs during Dreaming, not on chat turns.
 
+
+## Implemented: delivery and outcome accounting
+
+Each turn records append-only `memory_events` rows in its conversation store, separate from the sealed
+experience: `requested` (an explicit recall or inspect_memory tool call, with the tool as channel),
+`activated` (memory excerpts supplied automatically at turn start), `used` when the answer cites a
+delivered memory's ID (`answer_citation`), and `confirmed` only when an explicit caller records an
+independent confirmation; none of the last three is inferred from a delivery. `turns.evidence` and
+`retrievalIds` remain the union of delivered receipts. Dream association pairs count only independently
+confirmed same-turn co-occurrences; delivered receipts alone never suggest a pair. Outcome rows are
+written by `personal/conversations.py` (`record_recall`, `record_confirmation`) and exercised by
+`personal/tests/test_memory_outcomes.py`.
+
 ## Dream stages
 
 The scheduler writes advisory plans. Explicit `inspect_memory` may use a structural plan (up to 1 MiB) to find 2–4 numbered parts of one captured user or assistant message. `personal/dream_recall.py` checks the active scope, current sealed receipts, original boundaries, ordered decoded cells and available attribution before returning `memory.message.text` once, with part IDs and receipts for each part. Without a verified join, ordinary fragment inspection remains the fallback. Inactive personal stores are rejected before opening. Search ranking is unchanged. This is not physical packing, replacement training or a measured speed or disk saving.
