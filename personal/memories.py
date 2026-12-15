@@ -435,6 +435,14 @@ class Library:
             operation_id = clean_text(operation_id, label="Operation ID", max_bytes=512)
             entry_id = sha256(f"control-room-capture:{operation_id}".encode()).hexdigest()[:32]
         created_at = datetime.now(timezone.utc).isoformat()
+        region = None
+        if isinstance(provenance, dict):
+            conversation = provenance.get("conversationId")
+            if isinstance(conversation, str) and conversation:
+                region = "chat:" + conversation
+        if region is None:
+            prefix = source.split("/", 1)[0]
+            region = "source:" + prefix if prefix else None
         with self.open(instance_id) as store:
             db = store.db
             with db:
@@ -461,7 +469,7 @@ class Library:
                         for i, chunk in enumerate(self.chunks(text)):
                             cell_id = entry_id if i == 0 else f"{entry_id}-{i:04d}"
                             store.teach(cell_id, chunk, entry_id, None, source, added_time=created_at)
-                    self.retrieval.describe(store, entry_id, [text])
+                    self.retrieval.describe(store, entry_id, [text], region=region)
                 finally:
                     store.db = db
                 if snapshot is not None:
