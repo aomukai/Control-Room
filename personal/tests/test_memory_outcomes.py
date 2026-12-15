@@ -52,6 +52,19 @@ class FakeLibrary:
     def capture(self, scope, value, *, operation_id=None, source="control-room", provenance=None):
         return {"id": str(operation_id)}
 
+    @contextmanager
+    def open(self, scope):
+        if scope != SCOPE:
+            raise KeyError(scope)
+        yield self
+
+    def recall(self, key):
+        return {"id": key, "text": {FIRST: "first memory", SECOND: "second memory"}.get(key, ""),
+                "added_time": "now"}
+
+    def entry(self, store, first):
+        return {"id": first["id"], "text": first["text"]}
+
 
 class MemoryOutcomeTests(unittest.TestCase):
     def setUp(self):
@@ -140,6 +153,19 @@ class MemoryOutcomeTests(unittest.TestCase):
                          [{"id": FIRST, "kind": "requested", "channel": "recall_memories"},
                           {"id": FIRST, "kind": "used", "channel": "answer_citation"}])
 
+    def test_recalled_excerpts_come_from_delivered_events_only(self):
+        from memory_processing import MemoryProcessing
+        self.native(retrievalIds=[FIRST])
+        self.conversations.record_recall(SCOPE, CHAT, TURN, [SECOND], via="recall")
+        self.conversations.record_recall(SCOPE, CHAT, TURN, [OTHER], via="inspect_memory")
+        self.conversations.finish_native(SCOPE, CHAT, TURN, "complete", "done")
+        processor = MemoryProcessing.__new__(MemoryProcessing)
+        processor.conversations = self.conversations
+        processor.library = self.conversations.library
+        self.assertEqual(
+            [(item["id"], item["text"]) for item in processor._recalled(SCOPE, TURN)],
+            [(FIRST, "first memory"), (SECOND, "second memory")],
+        )
     def test_recall_tools_reports_the_tool_that_delivered(self):
         class Stub:
             def memories(self, scope, query, limit):

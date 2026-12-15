@@ -28,7 +28,10 @@ independent confirmation; none of the last three is inferred from a delivery. `t
 `retrievalIds` remain the union of delivered receipts. Dream association pairs count only independently
 confirmed same-turn co-occurrences; delivered receipts alone never suggest a pair. Outcome rows are
 written by `personal/conversations.py` (`record_recall`, `record_confirmation`) and exercised by
-`personal/tests/test_memory_outcomes.py`.
+`personal/tests/test_memory_outcomes.py`. The memory-processing writer (the configured DS Flash card in
+the live setup) also receives the turn's delivered excerpts and returns an optional `outcomes` object:
+both `used` and `confirmed` ids are validated against delivered ids only and recorded under the
+`outcome_review` channel; malformed outcome data is ignored rather than failing claim processing.
 
 ## Dream stages
 

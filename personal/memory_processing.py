@@ -76,7 +76,8 @@ def _settings(db):
 
 
 def _claims(result, exchange):
-    if not isinstance(result, dict) or set(result) != {"claims"}:
+    if (not isinstance(result, dict) or "claims" not in result
+            or set(result) - {"claims", "outcomes"}):
         raise InputError("The memory writer returned an invalid result.")
     rows = result["claims"]
     if not isinstance(rows, list):
@@ -105,6 +106,27 @@ def _approved(result, claims):
     ):
         raise InputError("The memory reviewer did not identify valid notes.")
     return set(indices)
+
+
+def _outcomes(result, recalled_ids):
+    """Lenient outcome labels from the writer's optional outcomes object.
+
+    Only ids the turn actually delivered are accepted; malformed outcome data
+    is ignored rather than failing claim processing or inventing confirmation.
+    """
+    empty = {"used": [], "confirmed": []}
+    if not isinstance(result, dict) or "outcomes" not in result:
+        return empty
+    raw, allowed = result["outcomes"], set(recalled_ids)
+    if not isinstance(raw, dict) or not set(raw) <= {"used", "confirmed"}:
+        return empty
+    output = {}
+    for kind in ("used", "confirmed"):
+        values = raw.get(kind, [])
+        if not isinstance(values, list) or len(values) > 64:
+            values = []
+        output[kind] = sorted({value for value in values if isinstance(value, str) and value in allowed})
+    return output
 
 
 class MemoryProcessing:
@@ -282,6 +304,29 @@ class MemoryProcessing:
         ))
         self.wake.set()
 
+    def _recalled(self, scope, turn):
+        """Delivered memory excerpts for a turn, for independent outcome review."""
+        try:
+            with self.conversations.db(scope) as db:
+                ids = [row[0] for row in db.execute(
+                    "SELECT DISTINCT memory FROM memory_events WHERE turn=? "
+                    "AND kind IN ('requested','activated') ORDER BY memory LIMIT 12", (turn,))]
+            if not ids:
+                return []
+            recalled = []
+            with self.library.open(scope) as store:
+                for key in ids:
+                    try:
+                        item = self.library.entry(store, store.recall(key))
+                    except Exception:
+                        continue
+                    text = item.get("text")
+                    if isinstance(text, str) and text:
+                        recalled.append({"id": key, "text": text[:1500]})
+            return recalled
+        except (AttributeError, KeyError, OSError, TypeError, ValueError, sqlite3.Error):
+            return []
+
     @staticmethod
     def _allowed(config, roles):
         return bool(config["enabled"] and (roles.get("writer") or {}).get("approved") and (
@@ -349,9 +394,16 @@ class MemoryProcessing:
             batch = (job["batch"] or 0) if role == "reviewer" else 0
             offset = batch * MAX_CLAIMS
             claims = stored[offset:offset + MAX_CLAIMS] if role == "reviewer" else []
+            recalled = self._recalled(scope, job["turn"]) if role == "writer" else []
             payload = {"exchange": exchange, "claims": claims} if role == "reviewer" else {"exchange": exchange}
+            if role == "writer" and recalled:
+                payload["recalled"] = recalled
             if len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()) > MAX_INPUT:
-                raise ProcessingFailed("This exchange exceeds the memory processing input limit. Its full transcript is saved.")
+                if role == "writer" and "recalled" in payload:
+                    payload.pop("recalled")
+                    recalled = []
+                else:
+                    raise ProcessingFailed("This exchange exceeds the memory processing input limit. Its full transcript is saved.")
             route = routes[role]
             if self.stopping.is_set():
                 return False
@@ -362,9 +414,11 @@ class MemoryProcessing:
                                          processing_host=config["processingHost"], expected_binding=route["key"])
             if self.stopping.is_set():
                 return False
+            outcomes = {"used": [], "confirmed": []}
             if role == "writer":
                 claims = _claims(result, exchange)
                 approved = set(range(len(claims)))
+                outcomes = _outcomes(result, [item["id"] for item in recalled])
             else:
                 approved = _approved(result, claims)
             _, _, current, _ = self._permit(scope, job)
@@ -381,6 +435,12 @@ class MemoryProcessing:
                     else:
                         self._publish(db, scope, job, claims, approved, routes)
                         self._set_state(db, job["turn"], "ready" if approved else "discarded", None, 0)
+                    if any(outcomes.values()):
+                        detail = {"core": route["preset"].get("id"), "model": route["model"]}
+                        events = [{"id": key, "kind": kind, "channel": "outcome_review", "detail": detail}
+                                  for kind in ("used", "confirmed") for key in outcomes[kind]]
+                        from conversations import Conversations
+                        Conversations._record_memory_events(db, job["turn"], events)
                 else:
                     self._publish(db, scope, job, claims, approved, routes, offset=offset)
                     if offset + MAX_CLAIMS < len(stored):
