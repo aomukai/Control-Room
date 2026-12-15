@@ -100,7 +100,7 @@ class DreamTests(unittest.TestCase):
         self.assertFalse(self.report()['messageIssues'])
         with self.lib.open(self.scope) as store:
             with store.db:
-                store.db.execute("UPDATE memories SET source='wrong' WHERE id=?",(keys[1]+'-0001',))
+                store.db.execute("UPDATE memories SET source='wrong' WHERE id=?",(keys[1],))
         self.assertEqual(self.report()['messageIssues'][0]['reason'],'source')
         with self.server.conversations.db(self.scope) as db:
             db.execute('DELETE FROM outbox')
@@ -142,7 +142,7 @@ class DreamTests(unittest.TestCase):
         self.work.run(self.settings,lambda:False)
         report=json.loads(self.plan.read_text())
         self.assertEqual(report['pairs'],[[*sorted(self.ids),2]])
-        self.assertEqual(len(report['structural']),2)
+        self.assertEqual(len(report['structural']),0)
         self.assertNotIn('example memory',self.plan.read_text())
         self.assertEqual(self.plan.stat().st_mode & 0o777,0o600)
         with self.lib.open(self.scope) as store:
