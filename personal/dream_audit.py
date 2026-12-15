@@ -3,6 +3,7 @@ from collections import defaultdict
 from hashlib import sha256
 import json
 import re
+import sqlite3
 
 from conversations import capture_parts
 
@@ -17,16 +18,34 @@ def _key(operation):
 
 def _verify(library, store, key, source, snapshot, body, stop, decoded=None):
     chunks = list(library.chunks(body))
-    cells = store.db.execute('SELECT id,source FROM memories WHERE cluster=? ORDER BY id LIMIT ?',
-                             (key, len(chunks)+1)).fetchall()
+    try:
+        cells = store.db.execute('SELECT id,source,reader FROM memories WHERE cluster=? ORDER BY id LIMIT ?',
+                                 (key, len(chunks)+1)).fetchall()
+        has_reader = True
+    except sqlite3.OperationalError:
+        cells = store.db.execute('SELECT id,source FROM memories WHERE cluster=? ORDER BY id LIMIT ?',
+                                 (key, len(chunks)+1)).fetchall()
+        has_reader = False
     if not cells:
         return 'missing_cluster'
-    if len(cells) != len(chunks):
-        return 'cell_count'
     try:
         if library.provenance(store, [key]).get(key) != snapshot:
             return 'snapshot'
-        for n, ((cell, origin), expected) in enumerate(zip(cells, chunks)):
+        if (has_reader and len(cells) == 1 and cells[0]['id'] == key
+                and cells[0]['reader'] == getattr(library, 'cell_reader', None)):
+            # One consolidated cell holds the whole logical memory.
+            if cells[0]['source'] != source:
+                return 'source'
+            record = store.recall(key)
+            if record['text'] != body:
+                return 'content'
+            if decoded is not None:
+                decoded.append(record)
+            return None
+        if len(cells) != len(chunks):
+            return 'cell_count'
+        for n, row, expected in zip(range(len(cells)), cells, chunks):
+            cell, origin = row[0], row[1]
             if stop():
                 raise YieldAudit
             if cell != (key if not n else f'{key}-{n:04d}'):

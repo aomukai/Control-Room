@@ -127,6 +127,8 @@ class Library:
         self.store_type = store.Store
         self.retrieval = retrieval
         self.cell_bytes = memory.MAX_BYTES
+        self.cell_reader = getattr(memory, "BIT_READER", memory.READER)
+        self.cell_max_bytes = getattr(memory, "CELL_MAX_BYTES", memory.MAX_BYTES)
         self.attachments = {}
 
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -179,7 +181,7 @@ class Library:
                 raise InputError("The snapshot is already attached.")
             fingerprint = self.fingerprint(path)
             with self.open_snapshot(path, fingerprint) as snapshot:
-                self.validate_snapshot(snapshot, memory.READER)
+                self.validate_snapshot(snapshot, {memory.READER, self.cell_reader})
             self.attachments[snapshot_id] = (name, path, fingerprint)
             used_names.add(name_key(name))
 
@@ -221,7 +223,10 @@ class Library:
         store.db.execute("SELECT src, dst, relation FROM links LIMIT 0")
         if "descriptors" in tables:
             store.db.execute("SELECT id, term FROM descriptors LIMIT 0")
-        if store.db.execute("SELECT 1 FROM memories WHERE reader IS NOT ? LIMIT 1", (reader,)).fetchone():
+        readers = (reader,) if isinstance(reader, str) else tuple(reader)
+        if store.db.execute(
+                "SELECT 1 FROM memories WHERE reader NOT IN (" + ",".join("?" for _ in readers) + ") LIMIT 1",
+                readers).fetchone():
             raise InputError("The configured memory reader cannot open this snapshot.")
 
     def list(self):
@@ -449,9 +454,13 @@ class Library:
                     return existing
                 store.db = CaptureTransaction(db)
                 try:
-                    for i, chunk in enumerate(self.chunks(text)):
-                        cell_id = entry_id if i == 0 else f"{entry_id}-{i:04d}"
-                        store.teach(cell_id, chunk, entry_id, None, source, added_time=created_at)
+                    if len(text.encode("utf-8")) <= self.cell_max_bytes and hasattr(store, "teach_cell"):
+                        # One logical memory is one sealed cell; no fragment rows.
+                        store.teach_cell(entry_id, text, entry_id, None, source, added_time=created_at)
+                    else:
+                        for i, chunk in enumerate(self.chunks(text)):
+                            cell_id = entry_id if i == 0 else f"{entry_id}-{i:04d}"
+                            store.teach(cell_id, chunk, entry_id, None, source, added_time=created_at)
                     self.retrieval.describe(store, entry_id, [text])
                 finally:
                     store.db = db
