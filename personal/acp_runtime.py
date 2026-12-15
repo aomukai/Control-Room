@@ -454,6 +454,7 @@ def _delegate_recall_denied(config, presets, access):
     -- or no decision at all -- turns it off for that delegate's models. An
     unevaluable delegate stays denied.
     """
+    from omp_catalog import delegate_provider_id
     bindings = config.get("delegations") or {}
     agents = getattr(presets, "agents", None)
     parent_id = config.get("cardId")
@@ -480,7 +481,7 @@ def _delegate_recall_denied(config, presets, access):
         except (AttributeError, KeyError, TypeError, ValueError, RuntimeError):
             allowed = False
         if not allowed:
-            denied.add(f"{endpoint}/{model}")
+            denied.add(f"{delegate_provider_id(endpoint, card_id)}/{model}")
     return sorted(denied)
 
 

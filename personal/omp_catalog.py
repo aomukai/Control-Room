@@ -15,6 +15,7 @@ key is injected into the sandboxed process environment at launch.
 
 from hashlib import sha256
 import json
+import re
 from pathlib import Path
 from tempfile import mkdtemp
 from urllib.parse import urlsplit
@@ -65,6 +66,19 @@ DEFAULT_MODEL = {
     "maxTokens": 8192,
     "compat": {"supportsStore": False, "supportsDeveloperRole": False, "maxTokensField": "max_tokens"},
 }
+
+
+def delegate_provider_id(endpoint, delegate_id):
+    """Provider key for a delegated card in the generated OMP profile.
+
+    Keyed by the card (not just its endpoint) so two delegate cards that point
+    at the same endpoint and model stay distinguishable by their model selector
+    -- they can carry different memory-access consents, and the recall tool
+    gates by the calling agent's selector.
+    """
+    if isinstance(delegate_id, str) and re.fullmatch(r"[a-f0-9]{32}", delegate_id):
+        return "card-" + delegate_id
+    return endpoint
 
 
 class OmpCatalog:
@@ -165,7 +179,8 @@ class OmpCatalog:
                 continue
             if not isinstance(base, str) or urlsplit(base).scheme not in ("http", "https"):
                 continue
-            spec = {"providerId": endpoint, "baseUrl": base, "model": model,
+            provider_id = delegate_provider_id(endpoint, binding.get("delegateId"))
+            spec = {"providerId": provider_id, "baseUrl": base, "model": model,
                     "modelDict": {"id": model, "name": model, **DEFAULT_MODEL}}
             if key:
                 env_name = DELEGATE_KEY_PREFIX + endpoint[:8]

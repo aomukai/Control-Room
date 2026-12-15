@@ -332,10 +332,10 @@ class DelegateRecallPolicyTest(unittest.TestCase):
         self.assertEqual(self._denied("allow"), [])
 
     def test_explicit_deny_blocks_inherited_recall(self):
-        self.assertEqual(self._denied("deny"), ["e" * 32 + "/lfm3-1.7b"])
+        self.assertEqual(self._denied("deny"), ["card-" + "d" * 32 + "/lfm3-1.7b"])
 
     def test_undecided_delegate_is_denied_by_default(self):
-        self.assertEqual(self._denied(None), ["e" * 32 + "/lfm3-1.7b"])
+        self.assertEqual(self._denied(None), ["card-" + "d" * 32 + "/lfm3-1.7b"])
 
     def test_local_only_delegate_needs_no_consent(self):
         self.assertEqual(self._denied(None, destination=None), [])
@@ -344,10 +344,23 @@ class DelegateRecallPolicyTest(unittest.TestCase):
         from acp_runtime import _delegate_recall_denied
         presets = self._Presets(self._Agents(("cli:x", "lbl")), {})
         access = self._Access({("d" * 32): "allow"})
-        self.assertEqual(_delegate_recall_denied(self._config(), presets, access), ["e" * 32 + "/lfm3-1.7b"])
+        self.assertEqual(_delegate_recall_denied(self._config(), presets, access), ["card-" + "d" * 32 + "/lfm3-1.7b"])
 
     def test_same_card_and_missing_access_service(self):
         from acp_runtime import _delegate_recall_denied
         presets = self._Presets(self._Agents(("cli:x", "lbl")), {("p" * 32): {"id": "p" * 32}})
         self.assertEqual(_delegate_recall_denied(self._config(delegate="p" * 32), presets, self._Access({})), [])
-        self.assertEqual(_delegate_recall_denied(self._config(), presets, None), ["e" * 32 + "/lfm3-1.7b"])
+        self.assertEqual(_delegate_recall_denied(self._config(), presets, None), ["card-" + "d" * 32 + "/lfm3-1.7b"])
+
+    def test_two_cards_on_the_same_endpoint_with_different_consent(self):
+        from acp_runtime import _delegate_recall_denied
+        allowed, denied_id = "a" * 32, "b" * 32
+        config = {"cardId": "p" * 32, "delegations": {
+            "smol": {"endpoint": "e" * 32, "model": "lfm3-1.7b", "delegateId": allowed, "delegateName": "A"},
+            "task": {"endpoint": "e" * 32, "model": "lfm3-1.7b", "delegateId": denied_id, "delegateName": "B"},
+        }}
+        cards = {allowed: {"id": allowed}, denied_id: {"id": denied_id}}
+        presets = self._Presets(self._Agents(("cli:x", "lbl")), cards)
+        access = self._Access({allowed: "allow", denied_id: "deny"})
+        self.assertEqual(_delegate_recall_denied(config, presets, access),
+                         ["card-" + denied_id + "/lfm3-1.7b"])

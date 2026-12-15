@@ -128,8 +128,10 @@ class ConfiguredAgentRuntimeTest(unittest.TestCase):
         sub_id = self.providers.configure(
             {"name": "Local LFM3", "baseUrl": "http://127.0.0.1:18090/v1",
              "apiKey": "sk-lfm-secret", "models": ["lfm3-1.7b"]})["id"]
+        delegate_id = "d" * 32
         bindings = {"smol": {"endpoint": sub_id, "model": "lfm3-1.7b",
-                             "delegateId": "d" * 32, "delegateName": "LFM3 1.7B・Local"}}
+                             "delegateId": delegate_id, "delegateName": "LFM3 1.7B・Local"}}
+        delegate_provider = "card-" + delegate_id
         catalog = OmpCatalog([], str(self.tmp), self.providers,
                              delegations=lambda card_id: bindings if card_id == "c" * 32 else {})
         row, metadata = catalog.card_profile(main_id, "qwen4-35b", card_id="c" * 32)
@@ -137,12 +139,14 @@ class ConfiguredAgentRuntimeTest(unittest.TestCase):
         document = json.loads(profile)
         config = json.loads(Path(row["settings"]["/profile/.omp/agent/config.yml"]).read_text())
         # Both providers are registered in the same profile; the delegate role is
-        # bound to the delegate model while the parent core keeps its own roles.
-        self.assertEqual(set(document["providers"]), {main_id, sub_id})
-        self.assertEqual([m["id"] for m in document["providers"][sub_id]["models"]], ["lfm3-1.7b"])
+        # bound to the delegate model under a card-keyed provider (so two cards on
+        # the same endpoint stay distinguishable) while the parent keeps its roles.
+        self.assertEqual(set(document["providers"]), {main_id, delegate_provider})
+        self.assertEqual(document["providers"][delegate_provider]["baseUrl"], "http://127.0.0.1:18090/v1")
+        self.assertEqual([m["id"] for m in document["providers"][delegate_provider]["models"]], ["lfm3-1.7b"])
         self.assertEqual(config["modelRoles"]["default"], f"{main_id}/qwen4-35b")
         self.assertEqual(config["modelRoles"]["task"], f"{main_id}/qwen4-35b")
-        self.assertEqual(config["modelRoles"]["smol"], f"{sub_id}/lfm3-1.7b")
+        self.assertEqual(config["modelRoles"]["smol"], f"{delegate_provider}/lfm3-1.7b")
         self.assertEqual(metadata["delegations"], bindings)
         self.assertEqual(metadata["cardId"], "c" * 32)
         delegate_env = "OMP_DELEGATE_KEY_" + sub_id[:8]
@@ -172,6 +176,31 @@ class ConfiguredAgentRuntimeTest(unittest.TestCase):
         self.assertEqual(set(document["providers"]), {main_id})
         self.assertEqual(config["modelRoles"]["smol"], f"{main_id}/qwen4-35b")
         self.assertNotIn("delegations", metadata)
+
+
+    def test_two_delegate_cards_on_one_endpoint_get_distinct_card_selectors(self):
+        import json
+        main_id = self.providers.configure(
+            {"name": "Local Qwen", "baseUrl": "http://127.0.0.1:18081/v1",
+             "models": ["qwen4-35b"]})["id"]
+        sub_id = self.providers.configure(
+            {"name": "Local LFM3", "baseUrl": "http://127.0.0.1:19090/v1",
+             "models": ["lfm3-1.7b"]})["id"]
+        first, second = "a" * 32, "b" * 32
+        bindings = {
+            "smol": {"endpoint": sub_id, "model": "lfm3-1.7b", "delegateId": first, "delegateName": "A"},
+            "task": {"endpoint": sub_id, "model": "lfm3-1.7b", "delegateId": second, "delegateName": "B"},
+        }
+        catalog = OmpCatalog([], str(self.tmp), self.providers,
+                             delegations=lambda card_id: bindings)
+        row, metadata = catalog.card_profile(main_id, "qwen4-35b", card_id="c" * 32)
+        document = json.loads(Path(row["settings"]["/profile/.omp/agent/models.yml"]).read_text())
+        config = json.loads(Path(row["settings"]["/profile/.omp/agent/config.yml"]).read_text())
+        self.assertEqual(set(document["providers"]), {main_id, "card-" + first, "card-" + second})
+        self.assertEqual(config["modelRoles"]["smol"], f"card-{first}/lfm3-1.7b")
+        self.assertEqual(config["modelRoles"]["task"], f"card-{second}/lfm3-1.7b")
+        self.assertEqual(metadata["delegations"]["smol"]["delegateId"], first)
+        self.assertEqual(metadata["delegations"]["task"]["delegateId"], second)
 
 
 if __name__ == "__main__":
