@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from conversations import SCHEMA
 from memories import InputError
-from memory_processing import MAX_CLAIMS, MAX_TOTAL_CLAIMS, MemoryProcessing, _claims
+from memory_processing import MAX_CLAIMS, MAX_TOTAL_CLAIMS, MemoryProcessing, _claims, _outcomes
 
 
 class FixtureConversations:
@@ -48,6 +48,7 @@ class FixtureModels:
         self.review_error = False
         self.writer_claims = None  # None keeps the default two-claim writer; N emits N claims.
         self.approve_all = False   # Reviewer approves every claim in the batch it is sent.
+        self.writer_outcomes = None
 
     def binding(self, preset, processing_host):
         key = preset["id"]
@@ -61,9 +62,13 @@ class FixtureModels:
         self.calls.append((role, preset["id"]))
         if role == "writer":
             if self.writer_claims is not None:
-                return {"claims": [{"role": "assistant", "text": f"note {i}"} for i in range(self.writer_claims)]}
-            return {"claims": [{"role": "user", "text": "Discarded"},
-                               {"role": "assistant", "text": "Approved"}]}
+                result = {"claims": [{"role": "assistant", "text": f"note {i}"} for i in range(self.writer_claims)]}
+            else:
+                result = {"claims": [{"role": "user", "text": "Discarded"},
+                                     {"role": "assistant", "text": "Approved"}]}
+            if self.writer_outcomes is not None:
+                result["outcomes"] = self.writer_outcomes
+            return result
         if self.review_error:
             raise RuntimeError("Fixture review failure")
         if self.approve_all:
@@ -308,6 +313,41 @@ class MemoryProcessingTest(unittest.TestCase):
         self.assertEqual(len(self.derived()), total)  # Idempotent: a finished job is not re-run.
 
 
+    def test_outcome_review_records_used_and_confirmed_for_delivered_ids(self):
+        self.configure()
+        turn = self.enqueue()
+        first, second, stray = "1" * 32, "2" * 32, "3" * 32
+        self.processing._recalled = lambda scope, t: [
+            {"id": first, "text": "first"}, {"id": second, "text": "second"}]
+        self.models.writer_outcomes = {"used": [first], "confirmed": [second, stray]}
+        self.processing._job(self.scope)
+        with self.conversations.db(self.scope) as db:
+            rows = [(row["memory"], row["kind"], row["channel"]) for row in db.execute(
+                "SELECT memory,kind,channel FROM memory_events WHERE turn=? ORDER BY kind,memory", (turn,))]
+        self.assertEqual(rows, [(second, "confirmed", "outcome_review"),
+                                (first, "used", "outcome_review")])
+        self.assertEqual(self.state(turn), "ready")
+
+    def test_malformed_outcomes_do_not_block_claim_processing(self):
+        self.configure()
+        turn = self.enqueue()
+        self.processing._recalled = lambda scope, t: [{"id": "1" * 32, "text": "x"}]
+        self.models.writer_outcomes = "nonsense"
+        self.processing._job(self.scope)
+        self.assertEqual(self.state(turn), "ready")
+        with self.conversations.db(self.scope) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM memory_events WHERE turn=?", (turn,)).fetchone()[0], 0)
+
+    def test_outcomes_without_recalled_memories_are_ignored(self):
+        self.configure()
+        turn = self.enqueue()
+        self.models.writer_outcomes = {"used": ["1" * 32], "confirmed": []}
+        self.processing._job(self.scope)
+        with self.conversations.db(self.scope) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM memory_events WHERE turn=?", (turn,)).fetchone()[0], 0)
+
+
+
 class ClaimsTest(unittest.TestCase):
     EXCHANGE = {"user": "u", "assistant": "a"}
 
@@ -330,3 +370,12 @@ class ClaimsTest(unittest.TestCase):
     def test_rejects_unknown_role(self):
         with self.assertRaises(InputError):
             _claims({"claims": [{"role": "system", "text": "x"}]}, self.EXCHANGE)
+
+    def test_accepts_and_filters_optional_outcomes(self):
+        self.assertEqual(_claims({"claims": [], "outcomes": {"used": [], "confirmed": []}}, self.EXCHANGE), [])
+        self.assertEqual(
+            _outcomes({"outcomes": {"used": ["a" * 32, "x", "a" * 32], "confirmed": ["b" * 32]}},
+                      ["a" * 32, "b" * 32]),
+            {"used": ["a" * 32], "confirmed": ["b" * 32]})
+        self.assertEqual(_outcomes({"outcomes": {"used": "nope"}}, ["a" * 32]),
+                         {"used": [], "confirmed": []})
