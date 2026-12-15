@@ -1020,7 +1020,8 @@ class SimpleChat:
         # processing pipeline). Only when this conversation's session remember
         # toggle is on. Best-effort — a memory-write failure must never break the
         # chat reply.
-        captured = self._record_memory(scope, preset, question, answer, thread=thread) if remember else None
+        captured = self._record_memory(scope, preset, question, answer, thread=thread,
+                                       model=model) if remember else None
         return {"memoryWarning": bool(native and not captured), "reply": answer, "turns": turns, "sources": sources, "webActivity": events, "conversationId": thread}
 
     @staticmethod
@@ -1029,12 +1030,53 @@ class SimpleChat:
         from one card lands in the one chat rather than spawning new ones."""
         return hashlib.md5(("card-chat:" + preset_id).encode()).hexdigest()
 
-    def _record_memory(self, scope, preset, question, answer, *, thread=None):
+    def _record_memory(self, scope, preset, question, answer, *, thread=None, model=None):
         if self.conversations is None or not answer:
             return
         try:
             chat_id = self._card_chat_id(thread or preset["id"])
             title = (preset.get("name") or "Card chat").strip() or "Card chat"
-            return self.conversations.record_exchange(scope, chat_id, question, answer, title=title)
+            return self.conversations.record_exchange(
+                scope, chat_id, question, answer, title=title,
+                provenance=self._chat_provenance(scope, preset, model, thread),
+            )
         except Exception:  # noqa: BLE001 - memory persistence is best-effort
             pass
+
+    def _chat_provenance(self, scope, preset, model, thread):
+        """Execution provenance for one card-chat turn, attached to its captured
+        memory the same way native and plan turns attach theirs (see
+        Conversations.record_provenance). Every model-produced memory names the
+        model and card that produced it."""
+        identity = None
+        if self.library is not None:
+            try:
+                identity = self.library.identity(scope)
+            except Exception:  # noqa: BLE001 - an unknown identity stays unattributed
+                identity = None
+        provider = preset.get("provider") or "openai-compatible"
+        model_provider = None
+        if provider == "chatgpt-plan":
+            model_provider = "chatgpt-plan"
+        elif self.providers is not None and preset.get("endpoint"):
+            try:
+                model_provider = self.providers.label(preset["endpoint"])
+            except Exception:  # noqa: BLE001 - a missing provider label stays unknown
+                model_provider = None
+        return {
+            "origin": "chat",
+            "identity": identity,
+            "core": preset.get("name"),
+            "runtime": "card-chat",
+            "runtimeName": preset.get("name"),
+            "provider": provider,
+            "modelProvider": model_provider,
+            "model": model or preset.get("model"),
+            "effort": preset.get("effort"),
+            "presetId": preset.get("id"),
+            "corePreset": {
+                key: preset.get(key)
+                for key in ("id", "name", "runtimeId", "provider", "model", "effort")
+            },
+            "sessionId": thread,
+        }

@@ -672,6 +672,39 @@ class CardMemoryWriteTest(unittest.TestCase):
         with self.assertRaises(InputError):
             service.turn(SCOPE, {"presetId": CARD, "question": "hi", "remember": "yes"})
 
+    def test_completed_turn_records_model_provenance(self):
+        root, service, processing = self._card_service()
+        result = service.turn(SCOPE, {"presetId": CARD, "question": "who wrote me"})
+        self.assertEqual(result["reply"], "canned reply")
+        self.assertEqual(len(processing.enqueued), 1)
+        with sqlite3.connect(root / f"chat-{SCOPE}.sqlite3") as db:
+            db.row_factory = sqlite3.Row
+            turn = db.execute("SELECT id FROM turns").fetchone()
+            row = db.execute("SELECT snapshot FROM turn_provenance WHERE turn=?", (turn["id"],)).fetchone()
+        self.assertIsNotNone(row, "a card-chat turn must record its provenance")
+        snapshot = json.loads(row["snapshot"])
+        self.assertEqual(snapshot["origin"], "chat")
+        self.assertEqual(snapshot["turnId"], turn["id"])
+        self.assertEqual(snapshot["conversationId"], SimpleChat._card_chat_id(CARD))
+        self.assertEqual(snapshot["model"], MODEL)
+        self.assertEqual(snapshot["provider"], "openai-compatible")
+        self.assertEqual(snapshot["modelProvider"], "Local")
+        self.assertEqual(snapshot["presetId"], CARD)
+        self.assertEqual(snapshot["core"], "Chatty")
+        self.assertEqual(snapshot["runtime"], "card-chat")
+        self.assertEqual(snapshot["corePreset"]["id"], CARD)
+        self.assertIn("startedAt", snapshot)
+        self.assertIn("completedAt", snapshot)
+
+    def test_remember_false_records_no_provenance(self):
+        root, service, processing = self._card_service()
+        service.turn(SCOPE, {"presetId": CARD, "question": "off the record", "remember": False})
+        self.assertEqual(processing.enqueued, [])
+        db_path = root / f"chat-{SCOPE}.sqlite3"
+        if db_path.exists():
+            with sqlite3.connect(db_path) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM turn_provenance").fetchone()[0], 0)
+
     def test_successive_turns_share_one_chat(self):
         from conversations import Conversations
 
