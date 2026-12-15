@@ -5,6 +5,7 @@ Run with PYTHONPATH=personal python3 -B -m unittest discover -s personal/tests.
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import json
 import unittest
 
 from omp_catalog import KEY_ENV, OmpCatalog
@@ -117,6 +118,60 @@ class ConfiguredAgentRuntimeTest(unittest.TestCase):
         self.assertFalse(deepseek["compat"]["supportsStore"])
         # A non-DeepSeek model keeps its compat free of the DSML grammar.
         self.assertNotIn("streamMarkupHealingPattern", by_id["z-ai/glm-4.6"]["compat"])
+
+
+    def test_delegation_bindings_add_provider_and_override_only_their_role(self):
+        import json
+        main_id = self.providers.configure(
+            {"name": "Local Qwen", "baseUrl": "http://127.0.0.1:18081/v1",
+             "models": ["qwen4-35b"]})["id"]
+        sub_id = self.providers.configure(
+            {"name": "Local LFM3", "baseUrl": "http://127.0.0.1:18090/v1",
+             "apiKey": "sk-lfm-secret", "models": ["lfm3-1.7b"]})["id"]
+        bindings = {"smol": {"endpoint": sub_id, "model": "lfm3-1.7b",
+                             "delegateId": "d" * 32, "delegateName": "LFM3 1.7B・Local"}}
+        catalog = OmpCatalog([], str(self.tmp), self.providers,
+                             delegations=lambda card_id: bindings if card_id == "c" * 32 else {})
+        row, metadata = catalog.card_profile(main_id, "qwen4-35b", card_id="c" * 32)
+        profile = Path(row["settings"]["/profile/.omp/agent/models.yml"]).read_text()
+        document = json.loads(profile)
+        config = json.loads(Path(row["settings"]["/profile/.omp/agent/config.yml"]).read_text())
+        # Both providers are registered in the same profile; the delegate role is
+        # bound to the delegate model while the parent core keeps its own roles.
+        self.assertEqual(set(document["providers"]), {main_id, sub_id})
+        self.assertEqual([m["id"] for m in document["providers"][sub_id]["models"]], ["lfm3-1.7b"])
+        self.assertEqual(config["modelRoles"]["default"], f"{main_id}/qwen4-35b")
+        self.assertEqual(config["modelRoles"]["task"], f"{main_id}/qwen4-35b")
+        self.assertEqual(config["modelRoles"]["smol"], f"{sub_id}/lfm3-1.7b")
+        self.assertEqual(metadata["delegations"], bindings)
+        self.assertEqual(metadata["cardId"], "c" * 32)
+        delegate_env = "OMP_DELEGATE_KEY_" + sub_id[:8]
+        self.assertEqual(metadata["env"][delegate_env], "sk-lfm-secret")
+        self.assertNotIn(KEY_ENV, metadata["env"])
+        self.assertIn(delegate_env, profile)
+        self.assertNotIn("sk-lfm-secret", profile)
+        # A card without bindings keeps a single-provider profile.
+        plain, plain_metadata = catalog.card_profile(main_id, "qwen4-35b", card_id="f" * 32)
+        plain_document = json.loads(Path(plain["settings"]["/profile/.omp/agent/models.yml"]).read_text())
+        self.assertEqual(set(plain_document["providers"]), {main_id})
+        self.assertNotIn("delegations", plain_metadata)
+        plain_config = json.loads(Path(plain["settings"]["/profile/.omp/agent/config.yml"]).read_text())
+        self.assertEqual(plain_config["modelRoles"]["smol"], f"{main_id}/qwen4-35b")
+
+    def test_delegation_to_missing_provider_falls_back_to_the_parent_model(self):
+        main_id = self.providers.configure(
+            {"name": "Local Qwen", "baseUrl": "http://127.0.0.1:18081/v1",
+             "models": ["qwen4-35b"]})["id"]
+        bindings = {"smol": {"endpoint": "e" * 32, "model": "lfm3-1.7b",
+                             "delegateId": "d" * 32, "delegateName": "Gone"}}
+        catalog = OmpCatalog([], str(self.tmp), self.providers,
+                             delegations=lambda card_id: bindings)
+        row, metadata = catalog.card_profile(main_id, "qwen4-35b", card_id="c" * 32)
+        document = json.loads(Path(row["settings"]["/profile/.omp/agent/models.yml"]).read_text())
+        config = json.loads(Path(row["settings"]["/profile/.omp/agent/config.yml"]).read_text())
+        self.assertEqual(set(document["providers"]), {main_id})
+        self.assertEqual(config["modelRoles"]["smol"], f"{main_id}/qwen4-35b")
+        self.assertNotIn("delegations", metadata)
 
 
 if __name__ == "__main__":

@@ -123,6 +123,181 @@ def _zvec_grep_mcp():
     return {"type": "http", "name": "zvec_grep", "url": f"http://{host}:{port}/mcp", "headers": []}
 
 
+def _task_call_items(raw):
+    """The task items (agent + objective) of a `task` tool call's rawInput."""
+    if not isinstance(raw, dict):
+        return []
+    items = raw.get("tasks")
+    if not isinstance(items, list):
+        items = [raw]
+    out = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        agent = item.get("agent") if isinstance(item.get("agent"), str) else None
+        objective = item.get("task") if isinstance(item.get("task"), str) else ""
+        out.append({"agent": agent, "objective": objective[:4000]})
+    return out
+
+
+def _task_result_items(raw):
+    """The subagent results inside a task tool result (the ACP rawOutput)."""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return []
+    if not isinstance(raw, dict):
+        return []
+    details = raw.get("details") if isinstance(raw.get("details"), dict) else raw
+    results = details.get("results") if isinstance(details, dict) else None
+    if not isinstance(results, list):
+        return []
+    return [res for res in results if isinstance(res, dict)]
+
+
+def _note_task_call(session, tool_id, raw_input):
+    items = _task_call_items(raw_input)
+    if items:
+        session.delegation_calls[tool_id] = items
+
+
+def _note_task_result(session, tool_id, raw_output):
+    calls = session.delegation_calls.get(tool_id)
+    if not calls:
+        return
+    for res in _task_result_items(raw_output):
+        execution_id = res.get("id")
+        if not isinstance(execution_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", execution_id):
+            continue
+        if execution_id in session.delegation_executions:
+            continue
+        index = res.get("index")
+        agent = res.get("agent") if isinstance(res.get("agent"), str) else None
+        objective = res.get("task") if isinstance(res.get("task"), str) else ""
+        if not objective and isinstance(index, int) and 0 <= index < len(calls):
+            objective = calls[index]["objective"]
+            agent = agent or calls[index]["agent"]
+        exit_code = res.get("exitCode")
+        aborted = res.get("aborted") is True
+        error = res.get("error")
+        failed = error not in (None, "")
+        if aborted:
+            status = "aborted"
+        elif failed or (isinstance(exit_code, int) and exit_code != 0):
+            status = "failed"
+        else:
+            status = "completed"
+        session.delegation_executions[execution_id] = {
+            "toolCallId": tool_id,
+            "role": agent,
+            "objective": objective[:4000],
+            "modelRole": res.get("modelRole") if isinstance(res.get("modelRole"), str) else None,
+            "resolvedModel": res.get("resolvedModel") if isinstance(res.get("resolvedModel"), str) else None,
+            "resolvedModelIdentity": (res.get("resolvedModelIdentity")
+                                      if isinstance(res.get("resolvedModelIdentity"), str) else None),
+            "status": status,
+            "exitCode": exit_code if isinstance(exit_code, int) else None,
+            "error": str(error)[:500] if error not in (None, "") else None,
+            "durationMs": res.get("durationMs") if isinstance(res.get("durationMs"), (int, float)) else None,
+            "outputPath": res.get("outputPath") if isinstance(res.get("outputPath"), str) else None,
+            "isolated": res.get("isolated") is True,
+        }
+
+
+class _SubagentLog:
+    """Read a subagent execution's own transcript from the OMP session store.
+
+    Subagent transcripts persist beside the root session's JSONL as
+    <artifactsDir>/<executionId>.jsonl, where the artifacts directory shares the
+    root session file's stem. Returns (text, available); a missing transcript is
+    reported as missing evidence, never inferred.
+    """
+
+    LIMIT = 20000
+
+    def __init__(self, root, runtime, chat, sid):
+        self.root = root
+        self.parts = ("acp-profiles", runtime, chat, ".omp", "agent", "sessions", "--workspace--")
+        self.sid = sid
+
+    @staticmethod
+    def _safe(execution_id):
+        return (isinstance(execution_id, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", execution_id)
+                and ".." not in execution_id)
+
+    def transcript(self, execution_id):
+        if not self._safe(execution_id) or not re.fullmatch(r"[a-f0-9-]{36}", self.sid or "") or any(
+                p in ("", ".", "..") or "/" in p for p in self.parts):
+            return "", False
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+        dfd = None
+        try:
+            fd = os.open(self.root, flags)
+            try:
+                for part in self.parts:
+                    nxt = os.open(part, flags, dir_fd=fd)
+                    os.close(fd)
+                    fd = nxt
+                names = [n for n in os.listdir(fd) if n.endswith("_" + self.sid + ".jsonl")]
+                if len(names) != 1:
+                    return "", False
+                dfd = os.open(names[0][:-len(".jsonl")], flags, dir_fd=fd)
+            finally:
+                os.close(fd)
+            file = os.open(execution_id + ".jsonl", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+            try:
+                st = os.fstat(file)
+                if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > 8 * 1024 * 1024:
+                    return "", False
+                data = os.pread(file, st.st_size, 0)
+            finally:
+                os.close(file)
+        except OSError:
+            return "", False
+        finally:
+            if dfd is not None:
+                os.close(dfd)
+        return self._render(data), True
+
+    def _render(self, data):
+        lines, used = [], 0
+        labels = {"assistant": "Assistant", "user": "User", "toolResult": "Tool result"}
+        for raw in data.decode("utf-8", "replace").splitlines():
+            try:
+                row = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(row, dict) or row.get("type") != "message":
+                continue
+            msg = row.get("message") or {}
+            content = msg.get("content")
+            pieces = []
+            if isinstance(content, list):
+                for item in content:
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("type") == "text" and isinstance(item.get("text"), str):
+                        pieces.append(item["text"])
+                    elif item.get("type") == "toolCall":
+                        pieces.append(f"[tool call] {item.get('name') or 'tool'}")
+            text = " ".join(pieces)
+            text = re.sub(r"\s+", " ", text).strip()
+            if not text:
+                continue
+            label = labels.get(str(msg.get("role") or ""), "Message")
+            if msg.get("role") == "toolResult":
+                text = text[:200] + (" …" if len(text) > 200 else "")
+            else:
+                text = text[:600] + (" …" if len(text) > 600 else "")
+            lines.append(f"{label}: {text}")
+            used += len(text) + len(label) + 3
+            if used > self.LIMIT:
+                lines.append("[Transcript excerpt truncated at the capture limit.]")
+                break
+        return "\n".join(lines)[: self.LIMIT]
+
+
 class _OmpUsage:
     """ACP can emit usage only at agent_end. Sample the active root session,
     never a subagent or another conversation. Ignore incomplete JSONL writes."""
@@ -206,6 +381,84 @@ class ACPRuntime(Runtime):
     def _execution_metadata(self, provider, model, effort):
         return {"model": self.config.get("model"), "modelProvider": self.config.get("modelProvider"),
                 "effort": None}
+
+    def _delegation_records(self, session, state):
+        """Finalise subagent executions into delegation records for this turn.
+
+        Each execution carries its own provenance: execution id, parent
+        execution (the OMP session), parent turn and conversation (this Control
+        Room turn), tool call id, role, core id, configured and observed model,
+        objective, status and the transcript verdict. The observed model is the
+        runtime's own report; when OMP reports none it stays unknown and is
+        never guessed from configuration.
+        """
+        executions = list(session.delegation_executions.items())
+        if not executions:
+            return []
+        from conversations import delegation_ids
+        bindings = self.config.get("delegations") or {}
+        defaults = {"scout": "smol", "sonic": "smol", "task": "task"}
+        log = _SubagentLog(self._data_root, self.config["id"], session.conversation, session.thread_id)
+        records = []
+        for execution_id, item in executions:
+            role = item.get("role")
+            model_role = item.get("modelRole")
+            role_key = model_role.lstrip("@").lower() if isinstance(model_role, str) and model_role else None
+            if role_key not in bindings:
+                role_key = defaults.get(role or "") if defaults.get(role or "") in bindings else None
+            bound = bindings.get(role_key) if role_key else None
+            text, available = log.transcript(execution_id)
+            item["transcriptText"] = text
+            chat, turn = delegation_ids(execution_id)
+            records.append({
+                "executionId": execution_id,
+                "parentExecutionId": session.thread_id,
+                "parentTurnId": session.id,
+                "parentConversationId": session.conversation,
+                "toolCallId": item.get("toolCallId"),
+                "role": role,
+                "modelRole": model_role,
+                "coreId": bound.get("delegateId") if bound else self.config.get("cardId"),
+                "coreName": bound.get("delegateName") if bound else self.config.get("name"),
+                "configuredModel": bound.get("model") if bound else self.config.get("model"),
+                "observedModel": item.get("resolvedModel"),
+                "observedIdentity": item.get("resolvedModelIdentity"),
+                "objective": item.get("objective"),
+                "status": item.get("status"),
+                "exitCode": item.get("exitCode"),
+                "error": item.get("error"),
+                "durationMs": item.get("durationMs"),
+                "isolated": item.get("isolated") or None,
+                "transcript": "captured" if available else "missing",
+                "receipt": {"conversationId": chat, "turnId": turn},
+                "origin": "delegation",
+            })
+        return records
+
+    def _capture_delegations(self, session, records):
+        """Capture subagent experiences through the normal Mycelium pipeline.
+
+        Each execution becomes its own conversation turn (deterministic ids per
+        execution id) with the delegation provenance, so the investigator's
+        experience is attributed to the delegate model, not the parent core.
+        """
+        if not records or self._conversations is None:
+            return
+        for record in records:
+            item = session.delegation_executions.get(record["executionId"]) or {}
+            text = item.get("transcriptText") or ""
+            if not text:
+                text = ("The subagent transcript was not available to the host. "
+                        "Only the delegation result was reported: "
+                        f"status {record.get('status')}, exit code {record.get('exitCode')}.")
+            question = record.get("objective") or "Delegated subagent task"
+            try:
+                self._conversations.record_delegation(
+                    session.mycelium, session.conversation, session.id, record,
+                    question=question, answer=text,
+                )
+            except (KeyError, OSError, RuntimeError, ValueError, sqlite3.Error):
+                continue
 
     def memory_destination(self, provider):
         if self.config.get("subscription") and provider == "chatgpt-plan":
@@ -617,6 +870,10 @@ class ACPRuntime(Runtime):
                     session.emit("message", text=text[start:start + DISPLAY_MESSAGE_CHARS])
         elif kind in ("tool_call", "tool_call_update"):
             tool_id = str(update.get("toolCallId", ""))[:128]
+            if kind == "tool_call" and update.get("name") == "task":
+                _note_task_call(session, tool_id, update.get("rawInput"))
+            elif kind == "tool_call_update":
+                _note_task_result(session, tool_id, update.get("rawOutput"))
             state = str(update.get("status") or "in_progress")[:64]
             if tool_id in session.capture_tools or len(session.capture_tools) < MAX_EVENTS:
                 session.capture_tools[tool_id] = ("dynamicToolCall", state if state in {"pending","in_progress","completed","failed"} else "running")
@@ -801,7 +1058,8 @@ def omp_card(card):
 
 
 class AgentRuntimes:
-    def __init__(self, root, conversations, codex, config_file=None, omp_model=None, providers=None):
+    def __init__(self, root, conversations, codex, config_file=None, omp_model=None, providers=None,
+                 delegates=None):
         self.root = Path(root)
         self.conversations = conversations
         self.items = {"codex": codex}
@@ -814,11 +1072,12 @@ class AgentRuntimes:
         self.lock = threading.RLock()
         self.temporary = TemporaryDirectory(prefix="control-room-agent-settings-")
         self.custom = RuntimeSettings(self.root)
+        self.delegations = delegates
         configs = json.loads(config_file.read_text()) if config_file else []
         if not isinstance(configs, list):
             raise ValueError("Agent runtimes configuration must be a JSON array.")
         selectors = [omp_model] if isinstance(omp_model, str) else (omp_model or [])
-        self.omp_catalog = OmpCatalog(selectors, self.temporary.name, providers)
+        self.omp_catalog = OmpCatalog(selectors, self.temporary.name, providers, delegations=delegates)
         self.omp_ids = set()
         self.configured = {}
         for row in configs:
@@ -964,7 +1223,7 @@ class AgentRuntimes:
                 metadata = {"family": "oh-my-pi", "modelProvider": "chatgpt-plan", "model": card["model"],
                             "subscription": card["id"], "contextWindow": 131072}
             else:
-                row, metadata = self.omp_catalog.card_profile(card["endpoint"], card["model"])
+                row, metadata = self.omp_catalog.card_profile(card["endpoint"], card["model"], card_id=card["id"])
             binding = json.dumps([card["id"], row["modelBinding"]]).encode()
             key = "omp-card-" + sha256(binding).hexdigest()[:24]
             metadata["workspaceCard"] = True

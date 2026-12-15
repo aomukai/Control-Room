@@ -325,6 +325,12 @@ class _Session:
     rollover_depth: int = 0
     rollover_pending: dict = field(default_factory=dict)
     thinking: bool = False
+    # OMP delegation: tasks from a `task` tool call (keyed by toolCallId) and the
+    # subagent executions it reported (keyed by OMP execution id). Kept on the
+    # session until the turn finishes, then recorded on the parent turn and
+    # captured as their own mycelium experiences.
+    delegation_calls: dict = field(default_factory=dict)
+    delegation_executions: dict = field(default_factory=dict)
 
     context_sample: tuple[int, int, float] | None = None
 
@@ -1125,6 +1131,14 @@ class Runtime:
             finally:
                 session.recall_server = None
 
+    def _delegation_records(self, session, state):
+        """Subagent executions to record on this turn (ACP runtimes override)."""
+        return []
+
+    def _capture_delegations(self, session, records):
+        """Capture subagent experiences into Mycelium (ACP runtimes override)."""
+        return None
+
     def _checkpoint_capture(self, session):
         if self._conversations is None or time.monotonic() - session.checkpoint_at < CHECKPOINT_SECONDS:
             return
@@ -1179,10 +1193,11 @@ class Runtime:
                 answer = ((answer + "\n\n") if answer else "") + handoff
                 session.emit("message", text="\n\n" + handoff)
                 work = True
+            delegations = self._delegation_records(session, state)
             self._conversations.finish_native(
                 session.mycelium, session.conversation, session.id,
                 state, answer, activity=activity, error=error, observed=session.observed,
-                capture=work,
+                capture=work, delegations=delegations or None,
             )
         except (KeyError, OSError, RuntimeError, ValueError, sqlite3.Error):
             with self._lock:
@@ -1197,6 +1212,7 @@ class Runtime:
                         session.rollover_saved = True
                         session.emit("rollover", stage="awaiting_user" if session.ripcord_wait else "checkpoint", turnId=session.id)
                         session.ripcord_payload = None
+            self._capture_delegations(session, delegations)
 
     def _cancel_before_turn(self, session):
         with self._lock:

@@ -3,6 +3,7 @@
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -71,6 +72,14 @@ def transcript_text(text, limit=None):
     # Protocol text is supplied by an external process and may contain isolated surrogates.
     clean = text[:limit].encode("utf-8", errors="replace").decode("utf-8")
     return clean or None
+
+
+def delegation_ids(execution_id):
+    """Stable (chat_id, turn_id) for one subagent execution, so a duplicate
+    completion, retry or parent-rollover replay lands on the same rows."""
+    chat = hashlib.sha256(("delegation:" + execution_id).encode()).hexdigest()[:32]
+    turn = hashlib.sha256(("delegation-turn:" + execution_id).encode()).hexdigest()[:32]
+    return chat, turn
 
 
 def migrate_conversations(db):
@@ -207,6 +216,48 @@ class Conversations:
                 self.memory_processing.enqueue(db, key)
         self.wake.set()
         return key
+
+    def record_delegation(self, scope, parent_chat, parent_turn, record, *, question, answer=None):
+        """Capture one delegated subagent execution as its own Mycelium experience.
+
+        The execution lands in its own chat/turn (deterministic ids from the OMP
+        execution id) with its own provenance: execution id, parent execution /
+        turn / conversation, tool call id, role, core id, configured and
+        observed model, objective, status and transcript availability. The
+        exchange is queued through the normal outbox and memory-processing
+        pipeline. Idempotent per execution id, so a duplicate completion, retry
+        or parent-rollover replay can neither duplicate nor misattribute it.
+        """
+        if not isinstance(record, dict) or not isinstance(record.get("executionId"), str) or not record["executionId"]:
+            raise InputError("A delegation record needs an execution id.")
+        execution = clean_text(record["executionId"], label="Execution ID", max_bytes=200)
+        chat, turn = delegation_ids(execution)
+        question = transcript_text(question, MAX_MESSAGE_BYTES)
+        answer = transcript_text(answer, MAX_MESSAGE_BYTES)
+        title = ("Delegation · " + str(record.get("role") or "subagent") + " · " + execution)[:200]
+        details = {key: value for key, value in dict(record).items() if value is not None}
+        identity = details.pop("identity", None)
+        origin = details.pop("origin", "delegation")
+        details.setdefault("parentConversationId", parent_chat)
+        details.setdefault("parentTurnId", parent_turn)
+        created = now()
+        with self.db(scope) as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM turns WHERE id=?", (turn,)).fetchone() is not None:
+                return turn
+            if db.execute("SELECT 1 FROM chats WHERE id=?", (chat,)).fetchone() is None:
+                db.execute("INSERT INTO chats VALUES (?,?,?)", (chat, title, created))
+            db.execute("INSERT INTO turns(id,chat,created,question,answer,core,state,capture) "
+                       "VALUES(?,?,?,?,?,?,'complete',1)",
+                       (turn, chat, created, question or "", answer, "delegation"))
+            self.record_provenance(db, scope, chat, turn, origin, identity,
+                                   startedAt=created, **details)
+            self.complete_provenance(db, turn)
+            self.queue(db, chat, turn, question, answer)
+            if self.memory_processing is not None:
+                self.memory_processing.enqueue(db, turn)
+        self.wake.set()
+        return turn
 
     def read(self, scope, chat):
         with self.db(scope) as db:
@@ -541,7 +592,7 @@ class Conversations:
         return len(steers)
 
     def finish_native(self, scope, conversation_id, turn_id, state, answer=None, *, activity=None,
-                      error=None, observed=None, capture=None):
+                      error=None, observed=None, capture=None, delegations=None):
         if state not in ("complete", "failed", "interrupted", "canceled"):
             raise InputError("Invalid final turn state.")
         with self.db(scope) as db:
@@ -554,9 +605,14 @@ class Conversations:
             db.execute("UPDATE turns SET state=?,answer=?,error=? WHERE id=?",
                        (state, answer, transcript_text(error, 2000), turn_id))
             db.execute("UPDATE native_details SET activity=? WHERE turn=?", (activity, turn_id))
-            actual = {key: value for key, value in (observed or {}).items()
-                      if key in {"runtime", "runtimeName", "provider", "modelProvider", "model", "effort"}
-                      and isinstance(value, str) and value.strip()}
+            actual: dict = {key: value for key, value in (observed or {}).items()
+                            if key in {"runtime", "runtimeName", "provider", "modelProvider", "model", "effort"}
+                            and isinstance(value, str) and value.strip()}
+            # A memory from this turn also records what it delegated; receiving a
+            # subagent's result is not the same as verifying it.
+            delegations = [item for item in (delegations or []) if isinstance(item, dict)]
+            if delegations:
+                actual["delegations"] = delegations
             self.complete_provenance(db, turn_id, **actual)
             # The mycelium holds the agent's experience, not infrastructure
             # failures. Capture complete turns and turns that did substantive

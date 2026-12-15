@@ -21,6 +21,9 @@ from urllib.parse import urlsplit
 
 KEY_ENV = "OMP_PROVIDER_KEY"
 PROFILE_FIELDS = ("baseUrl", "api", "auth")
+# OMP model roles a delegation binding may target (see core_presets.DELEGATION_ROLES).
+MODEL_ROLES = ("default", "smol", "slow", "plan", "commit", "task", "advisor", "tiny", "memory")
+DELEGATE_KEY_PREFIX = "OMP_DELEGATE_KEY_"
 
 
 # Oh My Pi keys its DeepSeek in-band ("DSML") recovery — the streaming markup
@@ -65,10 +68,12 @@ DEFAULT_MODEL = {
 
 
 class OmpCatalog:
-    def __init__(self, selectors, temporary, providers=None):
+    def __init__(self, selectors, temporary, providers=None, delegations=None):
         self.selectors = selectors
         self.temporary = temporary
         self.providers = providers
+        # delegation callback: card id -> {role: {endpoint, model, delegateId, delegateName}}
+        self.delegations = delegations
         self.profiles = {}
 
     def read(self):
@@ -121,17 +126,56 @@ class OmpCatalog:
                 result.append((row, metadata))
         return result
 
-    def card_profile(self, endpoint, model):
+    def card_profile(self, endpoint, model, card_id=None):
         # Workbench also accepts manually entered models outside the discovery list.
         if self.providers is None:
             raise ValueError("Choose a saved endpoint.")
         entry, key = self.providers.agent_snapshot(endpoint)
-        rows = self._read_configured([{**entry, "models": [model]}], lambda _: key)
+        rows = self._read_configured([{**entry, "models": [model]}], lambda _: key, card_id=card_id)
         if not rows:
             raise ValueError("Choose a valid saved Oh My Pi endpoint.")
         return rows[0]
 
-    def _read_configured(self, entries=None, key_for=None):
+    def _delegation_specs(self, card_id):
+        """Resolve one card's role->delegate bindings into profile providers + env.
+
+        Returns (specs, env, applied) where specs maps an OMP model role to the
+        delegate provider/model it is bound to, env carries every delegate
+        bearer by environment-variable name (never a key in a profile file), and
+        applied is the subset of bindings that actually took effect.
+        """
+        if not self.delegations or not card_id or self.providers is None:
+            return {}, {}, {}
+        try:
+            bindings = self.delegations(card_id) or {}
+        except (AttributeError, TypeError, ValueError):
+            return {}, {}, {}
+        specs, env, applied = {}, {}, {}
+        for role, binding in sorted(bindings.items()):
+            if role not in MODEL_ROLES or not isinstance(binding, dict):
+                continue
+            endpoint, model = binding.get("endpoint"), binding.get("model")
+            if not isinstance(endpoint, str) or not isinstance(model, str) or not model:
+                continue
+            try:
+                entry = self.providers.get(endpoint)
+                base = entry.get("baseUrl")
+                key = self.providers.key_for(endpoint) or ""
+            except Exception:  # noqa: BLE001 - a missing provider stays unbound
+                continue
+            if not isinstance(base, str) or urlsplit(base).scheme not in ("http", "https"):
+                continue
+            spec = {"providerId": endpoint, "baseUrl": base, "model": model,
+                    "modelDict": {"id": model, "name": model, **DEFAULT_MODEL}}
+            if key:
+                env_name = DELEGATE_KEY_PREFIX + endpoint[:8]
+                spec["envKey"] = env_name
+                env[env_name] = key
+            specs[role] = spec
+            applied[role] = dict(binding)
+        return specs, env, applied
+
+    def _read_configured(self, entries=None, key_for=None, card_id=None):
         if self.providers is None:
             return []
         try:
@@ -141,6 +185,7 @@ class OmpCatalog:
                 key_for = self.providers.key_for
         except (AttributeError, TypeError):
             return []
+        delegates, delegate_env, delegate_bindings = self._delegation_specs(card_id)
         result = []
         for entry in entries:
             base = entry["baseUrl"]
@@ -154,30 +199,52 @@ class OmpCatalog:
                 provider = {"baseUrl": base, "api": "openai-completions"}
                 metadata = {"family": "oh-my-pi", "modelProvider": entry["name"], "model": model_id,
                             "endpoint": base, "recallLocal": False, "contextWindow": DEFAULT_MODEL["contextWindow"]}
+                if card_id:
+                    metadata["cardId"] = card_id
+                if delegate_bindings:
+                    metadata["delegations"] = delegate_bindings
+                env = dict(delegate_env)
                 if key:
                     provider["apiKey"] = KEY_ENV
-                    metadata["env"] = {KEY_ENV: key}
+                    env[KEY_ENV] = key
                 else:
                     provider["auth"] = "none"
+                if env:
+                    metadata["env"] = env
                 model = {"id": model_id, "name": model_id, **DEFAULT_MODEL}
-                settings = self.settings(entry["id"], provider, [model], selector)
+                settings = self.settings(entry["id"], provider, [model], selector, delegates=delegates)
                 row = {"id": runtime_id, "name": f"{entry['name']} · {model_id}"[:64], "command": "omp",
                        "args": ["acp"], "modelBinding": [selector, base], "settings": settings}
                 result.append((row, metadata))
         return result
 
-    def settings(self, name, provider, models, selector):
+    def settings(self, name, provider, models, selector, *, delegates=None):
         # An active CLI can keep reading its profile while the user refreshes the catalog.
         profile = {field: provider[field] for field in (*PROFILE_FIELDS, "apiKey") if field in provider}
         profile["models"] = [_heal_model(model) for model in models]
-        serialized = json.dumps({"providers": {name: profile}})
-        profile_key = (selector, serialized)
+        providers = {name: profile}
+        roles = dict.fromkeys(MODEL_ROLES, selector)
+        for role, spec in sorted((delegates or {}).items()):
+            roles[role] = f"{spec['providerId']}/{spec['model']}"
+            pid = spec["providerId"]
+            if pid == name:
+                if not any(model.get("id") == spec["model"] for model in profile["models"]):
+                    profile["models"].append(_heal_model(dict(spec["modelDict"])))
+            elif pid not in providers:
+                entry = {"baseUrl": spec["baseUrl"], "api": "openai-completions",
+                         "models": [_heal_model(dict(spec["modelDict"]))]}
+                if spec.get("envKey"):
+                    entry["apiKey"] = spec["envKey"]
+                else:
+                    entry["auth"] = "none"
+                providers[pid] = entry
+        serialized = json.dumps({"providers": providers}, sort_keys=True)
+        document = {"modelRoles": roles}
+        profile_key = (selector, serialized, json.dumps(document, sort_keys=True))
         location = self.profiles.get(profile_key)
         if location is None:
             location = Path(mkdtemp(dir=self.temporary))
             (location / "models.yml").write_text(serialized)
-            roles = ("default", "smol", "slow", "plan", "commit", "task", "advisor", "tiny", "memory")
-            document = {"modelRoles": dict.fromkeys(roles, selector)}
             (location / "config.yml").write_text(json.dumps(document))
             self.profiles[profile_key] = location
         return {

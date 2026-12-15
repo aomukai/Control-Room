@@ -22,6 +22,10 @@ FIELDS = {"name", "endpoint", "model", "cli", "internet"}
 ID = re.compile(r"[a-f0-9]{32}")
 MODEL = re.compile(r"[A-Za-z0-9._:/-]{1,128}")
 MAX_PRESETS = 128
+# OMP model roles a card may delegate to another sealed card. Scout and sonic
+# agent definitions consume the smol role; generic task subagents consume task.
+DELEGATION_ROLES = ("smol", "task", "slow", "plan", "advisor", "tiny", "memory", "commit")
+DELEGATION_ALIASES = {"scout": "smol", "sonic": "smol"}
 
 # Name uniqueness covers active cards only: an archived row keeps its historical
 # name but stops reserving it, so a new card may reuse an archived card's name.
@@ -88,6 +92,12 @@ class CorePresets:
             db.executescript(_NEW_TABLE + """
                 CREATE TABLE IF NOT EXISTS assignments(
                     task TEXT PRIMARY KEY, preset TEXT NOT NULL REFERENCES presets(id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS core_delegations(
+                    card TEXT NOT NULL REFERENCES presets(id) ON DELETE CASCADE,
+                    role TEXT NOT NULL,
+                    delegate TEXT NOT NULL REFERENCES presets(id) ON DELETE CASCADE,
+                    PRIMARY KEY (card, role)
                 );
             """)
             self._seal_schema(db)
@@ -378,3 +388,83 @@ class CorePresets:
                     (task, preset_id),
                 )
             return self._assignments(db)
+
+    # ---- OMP delegation bindings (side-door to the sealed card) -----------------
+
+    @staticmethod
+    def _delegation_role(value):
+        if not isinstance(value, str):
+            raise InputError("Choose an Oh My Pi role to delegate.")
+        role = DELEGATION_ALIASES.get(value.strip().lower(), value.strip().lower())
+        if role not in DELEGATION_ROLES:
+            raise InputError("Choose an Oh My Pi role to delegate: " + ", ".join(DELEGATION_ROLES) + ".")
+        return role
+
+    def delegations(self, preset_id):
+        """The card's delegation binding rows: [{role, delegate: card projection}]."""
+        card = self._key(preset_id)
+        with self._db() as db:
+            card_row = db.execute("SELECT 1 FROM presets WHERE id=?", (card,)).fetchone()
+            if card_row is None:
+                raise KeyError("Unknown core preset.")
+            rows = db.execute(
+                "SELECT p.*, d.role AS delegation_role FROM core_delegations d JOIN presets p ON p.id=d.delegate "
+                "WHERE d.card=? ORDER BY d.role", (card,)).fetchall()
+        return [{"role": row["delegation_role"], "delegate": self._preset(row)} for row in rows]
+
+    def set_delegations(self, preset_id, bindings):
+        """Replace a card's delegation bindings: {role: sealed card id | null}."""
+        card = self._key(preset_id)
+        if not isinstance(bindings, dict):
+            raise InputError("Provide delegation bindings by role.")
+        cleaned = {}
+        for raw_role, delegate in bindings.items():
+            role = self._delegation_role(raw_role)
+            if delegate is None:
+                cleaned[role] = None
+                continue
+            delegate_id = self._key(delegate)
+            if delegate_id == card:
+                raise InputError("A card cannot delegate to itself.")
+            target = self.lookup(delegate_id)
+            if target.get("archived"):
+                raise InputError("Choose an active card to delegate to.")
+            if not target.get("endpoint") or not target.get("model"):
+                raise InputError("Delegated cards need a saved endpoint and model.")
+            if self.providers is not None and not self._known_endpoint(target["endpoint"]):
+                raise InputError("Choose a saved OpenAI-compatible endpoint.")
+            cleaned[role] = delegate_id
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM presets WHERE id=? AND archived=0", (card,)).fetchone() is None:
+                raise InputError("Choose an active core preset.")
+            for role, delegate in cleaned.items():
+                if delegate is None:
+                    db.execute("DELETE FROM core_delegations WHERE card=? AND role=?", (card, role))
+                else:
+                    db.execute(
+                        "INSERT INTO core_delegations(card,role,delegate) VALUES (?,?,?) "
+                        "ON CONFLICT(card,role) DO UPDATE SET delegate=excluded.delegate",
+                        (card, role, delegate),
+                    )
+        return self.delegations(card)
+
+    def delegation_bindings(self, preset_id):
+        """role -> {endpoint, model, delegateId, delegateName} for ACTIVE delegates only.
+
+        OMP profile generation consumes this; an archived delegate card is skipped
+        so the role falls back to the card's own model."""
+        try:
+            rows = self.delegations(preset_id)
+        except (KeyError, InputError):
+            return {}
+        if self.lookup(preset_id).get("archived"):
+            return {}
+        out = {}
+        for row in rows:
+            delegate = row["delegate"]
+            if delegate.get("archived") or not delegate.get("endpoint") or not delegate.get("model"):
+                continue
+            out[row["role"]] = {"endpoint": delegate["endpoint"], "model": delegate["model"],
+                                "delegateId": delegate["id"], "delegateName": delegate["name"]}
+        return out
