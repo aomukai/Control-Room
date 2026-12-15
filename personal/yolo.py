@@ -8,6 +8,7 @@ confines the agent to its workspace is unaffected.
 
 import json
 import os
+import sys
 from pathlib import Path
 import stat
 from tempfile import mkstemp
@@ -22,11 +23,18 @@ def _path(data_root):
 
 def read_settings(data_root):
     path = _path(data_root)
+    windows = sys.platform == "win32"
     try:
-        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        if windows:
+            if stat.S_ISLNK(os.lstat(path).st_mode):
+                return dict(DEFAULTS)
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        else:
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         with os.fdopen(os.open(path, flags), "rb") as file:
             info = os.fstat(file.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & 0o077:
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or (not windows and info.st_mode & 0o077)):
                 return dict(DEFAULTS)
             data = json.loads(file.read(_MAX_BYTES + 1))
     except (FileNotFoundError, OSError, ValueError):

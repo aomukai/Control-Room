@@ -13,6 +13,8 @@ import sys
 import unicodedata
 from uuid import uuid4
 
+_WINDOWS = sys.platform == "win32"
+
 ID = re.compile(r"[a-f0-9]{32}")
 MAX_TEXT_BYTES = 4096
 MAX_MESSAGE_BYTES = 4 * 1024 * 1024
@@ -132,7 +134,7 @@ class Library:
         self.attachments = {}
 
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if self.root.stat().st_mode & 0o077:
+        if not _WINDOWS and self.root.stat().st_mode & 0o077:
             raise ValueError("The data directory must be private to its owner (chmod 700).")
         self.catalog = checked_database(self.root / "control-room.sqlite3")
         if self.catalog.exists():
@@ -318,11 +320,12 @@ class Library:
                     with marker.open("xb") as pending:
                         marked = True
                         os.fsync(pending.fileno())
-                    directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
-                    try:
-                        os.fsync(directory)
-                    finally:
-                        os.close(directory)
+                    if not _WINDOWS:
+                        directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+                        try:
+                            os.fsync(directory)
+                        finally:
+                            os.close(directory)
                     with closing(self.store_type(path)) as store:
                         self.retrieval.setup(store)
                 else:

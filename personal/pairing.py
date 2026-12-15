@@ -4,6 +4,7 @@ from contextlib import closing
 import hmac
 from http.client import HTTPConnection, HTTPException
 import os
+import sys
 from pathlib import Path
 import re
 import secrets
@@ -17,6 +18,7 @@ COOKIE_LIFETIME = 365 * 24 * 60 * 60
 PAIR_TOKEN = re.compile(r"([0-9]{1,12})\.([a-zA-Z0-9_-]{32})\.([0-9a-f]{64})")
 CHALLENGE = re.compile(r"[a-zA-Z0-9_-]{32}")
 APP_ID = 0x43525031
+_WINDOWS = sys.platform == "win32"
 OPERATOR_ERROR = "Run ./service.py open on this computer to pair this browser."
 
 
@@ -27,18 +29,21 @@ def loopback_host(port):
 def pairing_path(root, *, create=False):
     root = checked_path(Path(root))
     info = root.stat()
-    if not root.is_dir() or info.st_uid != os.getuid() or info.st_mode & 0o077:
+    if not root.is_dir() or (not _WINDOWS and (info.st_uid != os.getuid() or info.st_mode & 0o077)):
         raise ValueError("The data directory must be private to its owner.")
     path = checked_database(root / "browser-pairing.sqlite3")
     if create and not path.exists():
         try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
+            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+            if not _WINDOWS:
+                flags |= os.O_NOFOLLOW
+            fd = os.open(path, flags, 0o600)
         except FileExistsError:
             pass
         else:
             os.close(fd)
     info = path.stat(follow_symlinks=False)
-    if not path.is_file() or info.st_uid != os.getuid() or info.st_mode & 0o077:
+    if not path.is_file() or (not _WINDOWS and (info.st_uid != os.getuid() or info.st_mode & 0o077)):
         raise ValueError("Browser pairing requires an owner-private state file.")
     return path
 
