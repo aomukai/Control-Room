@@ -120,14 +120,21 @@ class Library:
         sys.dont_write_bytecode = True
         try:
             from mycelium import memory, retrieval, store
+            try:
+                from mycelium import associations
+            except ImportError:  # Older checkouts may predate the association ledger.
+                associations = None
         finally:
             sys.dont_write_bytecode = previous_bytecode_setting
             sys.path.pop(0)
         for module in (memory, retrieval, store):
             if source not in Path(module.__file__).resolve().parents:
                 raise ValueError("The modules must come from the configured memory source.")
+        if associations is not None and source not in Path(associations.__file__).resolve().parents:
+            raise ValueError("The modules must come from the configured memory source.")
         self.store_type = store.Store
         self.retrieval = retrieval
+        self.associations = associations
         self.cell_bytes = memory.MAX_BYTES
         self.cell_reader = getattr(memory, "BIT_READER", memory.READER)
         self.cell_max_bytes = getattr(memory, "CELL_MAX_BYTES", memory.MAX_BYTES)
