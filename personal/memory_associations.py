@@ -100,7 +100,34 @@ def read_scope_events(library, scope):
         return []
 
 
-def sync_scope(library, scope, *, apply=False, now=None):
+ASSOCIATION_HALF_LIFE_DAYS = 30
+
+
+def _known_edges(store, edges):
+    known = {row[0] for row in store.db.execute("SELECT id FROM memories")}
+    return [edge for edge in edges if edge["a"] in known and edge["b"] in known]
+
+
+def sync_store(library, scope, store, *, apply=False, now=None, decay_half_life_days=None):
+    """Reduce events for ``scope`` and apply them through an open memory store."""
+    if library.associations is None:
+        raise RuntimeError("The configured Mycelium source has no association ledger.")
+    events = read_scope_events(library, scope)
+    edges = _known_edges(store, reduce_events(events, now=now))
+    written = []
+    if apply:
+        written = library.associations.replace(
+            store, edges, when=now, decay_half_life_days=decay_half_life_days)
+    return {
+        "scope": scope,
+        "events": len(events),
+        "edges": edges,
+        "written": len(written),
+        "applied": bool(apply),
+    }
+
+
+def sync_scope(library, scope, *, apply=False, now=None, decay_half_life_days=None):
     """Reduce one scope's outcome events; optionally replace the derived table.
 
     This never mutates the conversation ledger or the memories themselves. The
@@ -109,23 +136,6 @@ def sync_scope(library, scope, *, apply=False, now=None):
     """
     if library.associations is None:
         raise RuntimeError("The configured Mycelium source has no association ledger.")
-    events = read_scope_events(library, scope)
-    edges = reduce_events(events, now=now)
-    written = []
-    if apply:
-        with library.open(scope) as store:
-            known = {row[0] for row in store.db.execute("SELECT id FROM memories")}
-            kept = [edge for edge in edges if edge["a"] in known and edge["b"] in known]
-            written = library.associations.replace(store, kept)
-        edges = kept
-    else:
-        with library.open(scope) as store:
-            known = {row[0] for row in store.db.execute("SELECT id FROM memories")}
-            edges = [edge for edge in edges if edge["a"] in known and edge["b"] in known]
-    return {
-        "scope": scope,
-        "events": len(events),
-        "edges": edges,
-        "written": len(written),
-        "applied": bool(apply),
-    }
+    with library.open(scope) as store:
+        return sync_store(library, scope, store, apply=apply, now=now,
+                          decay_half_life_days=decay_half_life_days)

@@ -71,6 +71,30 @@ class SyncScopeTest(unittest.TestCase):
         finally:
             db.close()
 
+    def test_memories_recall_expands_one_weighted_association_slot(self):
+        c = self.library.capture(self.scope, "cobalt lighthouse schematics")["id"]
+        a = self.library.capture(self.scope, "harbor beacon maintenance")["id"]
+        b = self.library.capture(self.scope, "unrelated garden notes")["id"]
+        with self.library.open(self.scope) as store:
+            self.library.associations.record(store, [(c, a), (c, b)], "used")
+            self.library.associations.record(store, [(c, a)], "confirmed")
+        found = self.library.memories(self.scope, "cobalt lighthouse", limit=2)
+        self.assertEqual(found[0]["id"], c)
+        self.assertEqual(found[1]["id"], a)
+
+    def test_sync_scope_applies_age_discount_to_stale_edges(self):
+        self._chat_db([
+            ("t1", self.a, "used", "answer_citation", "2026-01-01T00:00:00+00:00"),
+            ("t1", self.b, "used", "answer_citation", "2026-01-01T00:00:01+00:00"),
+        ], turns=("t1",))
+        sync_scope(self.library, self.scope, apply=True,
+                   now="2026-02-01T00:00:00+00:00", decay_half_life_days=30)
+        with self.library.open(self.scope) as store:
+            entries = self.library.associations.all_entries(store)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["used"], 1)
+        self.assertEqual(entries[0]["weight"], 0.5)
+
     def test_sync_scope_rebuilds_the_mycelium_association_table_idempotently(self):
         self._chat_db([
             ("t1", self.a, "used", "answer_citation", "2026-01-01T00:00:01+00:00"),

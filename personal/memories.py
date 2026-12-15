@@ -505,7 +505,7 @@ class Library:
                         "SELECT 1 FROM pragma_table_list WHERE name='descriptors' AND type='table'"
                     ).fetchone():
                         return []
-                    first_cells = self.retrieval.find(store, query, limit=limit, links=False)["memories"]
+                    first_cells = self.retrieval.find(store, query, limit=limit, links=True)["memories"]
                 elif attached:
                     ids = store.db.execute(
                         """SELECT id FROM memories ORDER BY
