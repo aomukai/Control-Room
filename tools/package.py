@@ -13,12 +13,13 @@ APP_PATHS = [
     "README.md", "AGENTS.md", "run.sh", "run.bat", "setup.bat", "setup.sh", "service.py",
     "requirements.txt", "package.json", "package-lock.json", "personal", "control-room-memory-worker",
     "docs/architecture/CONTINUITY.md", "docs/architecture/IDENTITY-AND-CORES.md",
+    "docs/architecture/CORE-PROVENANCE-AND-DREAMING.md",
     "personal/public/original/styles.css",
     "personal/public/original/audio",
     "personal/public/original/assets/icons",
     "personal/public/original/icons",
 ]
-STORE_MODULES = ("__init__.py", "store.py", "retrieval.py", "memory.py")
+STORE_MODULES = ("__init__.py", "store.py", "retrieval.py", "memory.py", "engram.py", "associations.py")
 EXECUTABLE = ("run.sh", "setup.sh", "control-room-memory-worker")
 
 
