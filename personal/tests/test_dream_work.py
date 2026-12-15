@@ -133,6 +133,12 @@ class DreamTests(unittest.TestCase):
         with self.lib.open(self.scope) as store:
             before=store.hashes()
         self.assertFalse(self.work.busy())
+        # Delivered receipts alone are not associative evidence.
+        self.work.run(self.settings,lambda:False)
+        self.assertEqual(json.loads(self.plan.read_text())['pairs'], [])
+        # Independent confirmations in separate turns can suggest a pair.
+        for turn in ('0', '1'):
+            self.server.conversations.record_confirmation(self.scope, 'c', turn, self.ids)
         self.work.run(self.settings,lambda:False)
         report=json.loads(self.plan.read_text())
         self.assertEqual(report['pairs'],[[*sorted(self.ids),2]])

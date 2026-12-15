@@ -685,7 +685,7 @@ class SimpleChat:
             return rest
         return [{"role": "system", "content": "\n\n".join(systems)}] + rest
 
-    def _run_tool_call(self, scope, name, arguments, recent=None):
+    def _run_tool_call(self, scope, name, arguments, recent=None, delivered=None):
         if not isinstance(arguments, dict):
             arguments = {}
         if name in WEB_KINDS:
@@ -711,6 +711,9 @@ class SimpleChat:
         result = {"memories": kept, "truncated": len(kept) < len(found)}
         if result["truncated"]:
             result["note"] = f"{len(found) - len(kept)} further matches omitted to fit the reply budget."
+        if delivered is not None:
+            delivered.extend({"id": item["id"], "kind": "requested", "channel": name}
+                             for item in kept if item.get("id"))
         return json.dumps(result, ensure_ascii=False)
 
     def _memory_preamble(self, scope, question):
@@ -832,6 +835,7 @@ class SimpleChat:
         text_files, images = self._split_attachments(files)
 
         injected = []
+        recalled = []
         injected.extend(self._memory_preamble(scope, question))
         if not web_search:
             injected[0]["content"] += "\nWeb tools are disabled for this card. Do not claim a live lookup."
@@ -916,8 +920,11 @@ class SimpleChat:
                 def permitted():
                     return self.library.memory_access.allowed("openai", data.get("memoryGrant"), card_id=preset_id)
 
-                options: dict = {"recall": RecallTools(self.library, scope, on_recall=lambda _ids: None,
-                                                  permitted=permitted, recent=recent_memory)} if identity and permitted() else {}
+                options: dict = {"recall": RecallTools(
+                    self.library, scope,
+                    on_recall=lambda ids, tool: recalled.extend(
+                        {"id": key, "kind": "requested", "channel": tool} for key in ids),
+                    permitted=permitted, recent=recent_memory)} if identity and permitted() else {}
                 if native:
                     options["session_note"] = (session_note if "recall" in options or not all_turns else
                                                "[Continuation] Memory access is unavailable. Ask for missing context.")
@@ -958,7 +965,7 @@ class SimpleChat:
                             arguments = {}
                         name = function.get("name")
                         output = (call_web(name, arguments) if name in WEB_KINDS else
-                                  self._run_tool_call(scope, name, arguments, recent_memory)
+                                  self._run_tool_call(scope, name, arguments, recent_memory, recalled)
                                   if endpoint_recall and can_recall() else "Memory access is disabled.")
                         work.append({"role": "tool", "tool_call_id": call.get("id"), "content": output})
                 if not answer.strip():
@@ -1021,7 +1028,7 @@ class SimpleChat:
         # toggle is on. Best-effort — a memory-write failure must never break the
         # chat reply.
         captured = self._record_memory(scope, preset, question, answer, thread=thread,
-                                       model=model) if remember else None
+                                       model=model, memory_events=recalled) if remember else None
         return {"memoryWarning": bool(native and not captured), "reply": answer, "turns": turns, "sources": sources, "webActivity": events, "conversationId": thread}
 
     @staticmethod
@@ -1030,7 +1037,7 @@ class SimpleChat:
         from one card lands in the one chat rather than spawning new ones."""
         return hashlib.md5(("card-chat:" + preset_id).encode()).hexdigest()
 
-    def _record_memory(self, scope, preset, question, answer, *, thread=None, model=None):
+    def _record_memory(self, scope, preset, question, answer, *, thread=None, model=None, memory_events=None):
         if self.conversations is None or not answer:
             return
         try:
@@ -1039,6 +1046,7 @@ class SimpleChat:
             return self.conversations.record_exchange(
                 scope, chat_id, question, answer, title=title,
                 provenance=self._chat_provenance(scope, preset, model, thread),
+                memory_events=memory_events,
             )
         except Exception:  # noqa: BLE001 - memory persistence is best-effort
             pass

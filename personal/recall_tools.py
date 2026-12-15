@@ -53,7 +53,7 @@ class RecallTools:
             if query != "":
                 query = clean_text(query, label="Search query", max_bytes=1024)
             matches = self.recent() if self.recent and not query else self.library.memories(self.scope, query, limit=4)
-            self.on_recall([row["id"] for row in matches])
+            self.on_recall([row["id"] for row in matches], name)
             return {"memories": memory_excerpts(matches)}
         if name == "inspect_memory" and set(arguments) == {"id"}:
             key = clean_text(arguments["id"], label="Memory ID", max_bytes=128)
@@ -64,7 +64,7 @@ class RecallTools:
             if message:
                 # The complete message already contains the requested fragment.
                 item = {k: v for k, v in item.items() if k != 'text'}
-            self.on_recall([part['id'] for part in message['parts']] if message else [item['id']])
+            self.on_recall([part['id'] for part in message['parts']] if message else [item['id']], name)
             return {"memory": item}
         raise ValueError("Unknown memory tool or invalid arguments.")
 
