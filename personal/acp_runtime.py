@@ -713,6 +713,11 @@ class ACPRuntime(Runtime):
                     (Path(__file__).with_name("omp_memory_skill.md"),
                      "/profile/.omp/agent/skills/mind-memory/SKILL.md"),
                     (Path(__file__).with_name("omp_memory.py"), "/runtime/omp_memory.py"),
+                    # Read-only recall as a first-class tool, so OMP subagents
+                    # (scouts have no shell, only read/find/grep/glob/web_search)
+                    # inherit it the same way the parent has recall.
+                    (Path(__file__).with_name("omp_memory_tool.ts"),
+                     "/profile/.omp/agent/tools/recall_memory/index.ts"),
                 ]
                 if session.rollover_enabled:
                     settings += [(Path(__file__).with_name("ripcord_skill.md"), "/profile/.omp/agent/skills/ripcord/SKILL.md"),
