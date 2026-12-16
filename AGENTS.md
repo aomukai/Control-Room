@@ -57,11 +57,12 @@ Then register `http://127.0.0.1:18081/v1` in **Settings → OpenAI-compatible pr
 ### 4. Start the service and pair the browser
 
 ```sh
-./service.py install --workspace "$PWD" [--agent-runtimes /abs/path/agents.json] [--omp-model provider/model]
+./service.py install --workspace "$PWD"
 ./service.py open
 ```
 
 - `--workspace` is repeatable; grant only folders the user wants editable. Never grant the Control Room data root.
+- Add `--agent-runtimes /abs/path/agents.json` and/or `--omp-model provider/model` to the `install` command when you need those options.
 - `service.py` is the Linux systemd **user** service. For a one-off foreground session use `./run.sh --workspace "$PWD"`; on Windows use `./run.bat`.
 - `./service.py open` launches the paired browser; `./service.py open --print` prints the private pairing link if the browser is on another machine or you need to hand it to the user. After opening the link, bookmark `http://127.0.0.1:8765/`.
 - The server binds to loopback only. For a remote machine, reach it over an SSH tunnel rather than changing it to listen publicly.
