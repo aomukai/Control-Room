@@ -21,6 +21,7 @@
     <script src="/memory-access.js" defer></script>
     <script src="/workspace.js" defer></script>
     <script src="/native.js" defer></script>
+    <script src="/provider-templates.js" defer></script>
     <script src="/presets.js" defer></script>
     <script src="/simple-chat.js" defer></script>
     <script src="/memory-settings.js" defer></script>
@@ -50,6 +51,12 @@
               <img src="/original/assets/icons/heroicons_outline/magnifying-glass.svg" alt="">
             </span>
             <span class="btn-text">Search files</span>
+          </button>
+          <button type="button" class="sidebar-btn" id="btn-new-core" title="New core" aria-label="New core">
+            <span class="btn-icon">
+              <img src="/original/assets/icons/heroicons_outline/plus-circle.svg" alt="">
+            </span>
+            <span class="btn-text">New core</span>
           </button>
         </nav>
         <div class="sidebar-footer">
@@ -165,9 +172,6 @@
               <h2 id="chat-workbench-heading" class="sr-only">Workbench</h2>
               <div id="workbench-view" class="view-panel active">
                 <div id="workbench-layout">
-                  <div id="workbench-toolbar" class="workbench-toolbar">
-                    <div id="workbench-agent-footer" class="workbench-agent-footer"></div>
-                  </div>
                   <div id="workbench-canvas">
                     <div id="agent-list" class="agent-list" role="group" aria-label="Core cards"></div>
                   </div>
@@ -281,6 +285,7 @@
                 <p class="error" id="mind-setup-warning" role="alert"></p>
                 <section class="scope-panel" id="core-settings-content" aria-labelledby="core-preset-heading">
                   <h2 id="core-preset-heading">Core cards</h2>
+                  <p class="status">Core cards are sealed so runs and memories stay attributed to the model and settings that produced them. To change settings, clone a card. Archiving retires it from new runs while keeping its history.</p>
                   <label for="core-preset-select">Active core</label>
                   <select id="core-preset-select">
                     <option value="">Manual selection</option>
@@ -419,6 +424,23 @@
                   </form>
                   <p class="status" id="openai-provider-status" role="status"></p>
                   <p class="error" id="openai-provider-error" role="alert"></p>
+                </section>
+                <section class="scope-panel" id="provider-templates-settings" aria-labelledby="provider-templates-heading">
+                  <h2 id="provider-templates-heading">Provider templates</h2>
+                  <p class="status">Reusable base URLs shown in the New core wizard. Built-in templates live in <code>provider-templates.json</code>; templates you save here stay private on this computer. Templates never store API keys.</p>
+                  <ul id="provider-template-list" class="runtime-list"></ul>
+                  <form id="provider-template-form" class="sidebar-form">
+                    <label for="provider-template-name">Template name</label>
+                    <input id="provider-template-name" required maxlength="120" autocomplete="off" spellcheck="false">
+                    <label for="provider-template-url">Base URL</label>
+                    <input id="provider-template-url" required autocomplete="off" spellcheck="false"
+                           placeholder="https://api.example.com/v1">
+                    <div class="actions">
+                      <button type="submit" id="provider-template-save">Save template</button>
+                    </div>
+                  </form>
+                  <p class="status" id="provider-template-status" role="status"></p>
+                  <p class="error" id="provider-template-error" role="alert"></p>
                 </section>
                 <section class="scope-panel" id="appearance-settings" aria-labelledby="appearance-heading">
                   <h2 id="appearance-heading">Appearance</h2>

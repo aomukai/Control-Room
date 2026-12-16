@@ -53,6 +53,35 @@
 .core-settings-dialog .modal-error-hint { color: var(--error, #f99); }
 .core-settings-dialog .modal-error-hint:empty,
 .core-settings-dialog .modal-hint:empty { display: none; }
+.core-settings-dialog .core-seal-note {
+    margin: 0 0 .85rem;
+    padding: .55rem .7rem;
+    border-left: 3px solid var(--accent-color);
+    border-radius: .25rem;
+    background: var(--bg-dark);
+    color: var(--text-secondary);
+    line-height: 1.45;
+}
+.core-settings-dialog .core-wizard-step-hidden { display: none !important; }
+.core-settings-dialog .core-wizard-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: .75rem;
+    margin-bottom: .15rem;
+    color: var(--text-secondary);
+    font-size: .8rem;
+}
+.core-settings-dialog .core-wizard-skip {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--accent-color);
+    font: inherit;
+    text-decoration: underline;
+    cursor: pointer;
+}
+.core-settings-dialog .core-wizard-skip:hover { color: var(--accent-hover); }
 
 .ide-core-picker { display: flex; align-items: center; gap: .4rem; position: relative; }
 .ide-core-summary { display: grid; min-width: 0; gap: .12rem; line-height: 1.1; }
@@ -84,16 +113,6 @@
    are absolutely positioned and pointer-draggable by their body. */
 #workbench-layout { position: relative; display: flex; flex-direction: column; }
 #workbench-canvas { position: relative; flex: 1 1 auto; min-height: 0; display: flex; }
-#workbench-toolbar {
-    display: flex;
-    align-items: center;
-    gap: .6rem;
-    flex: 0 0 auto;
-    padding: 6px 10px;
-    background: var(--bg-medium);
-    border-bottom: 1px solid var(--border-color);
-}
-#workbench-toolbar #workbench-agent-footer { margin-left: auto; display: flex; align-items: center; gap: .5rem; }
 #agent-list.agent-list {
     position: absolute;
     inset: 0;

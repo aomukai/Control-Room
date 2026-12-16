@@ -35,6 +35,7 @@ DELEGATION_ROUTE = re.compile(r"/api/core-presets/([a-f0-9]{32})/delegations")
 MEMORY_ROUTE = re.compile(r"/api/mycelia/([a-f0-9]{32})/memories")
 PROCESSING_ROUTE = re.compile(r"/api/mycelia/([a-f0-9]{32})/memory-settings(?:/(preview|retry))?")
 OPENAI_ROUTE = re.compile(r"/api/openai-providers(?:/([a-f0-9]{32}))?")
+PROVIDER_TEMPLATE_ROUTE = re.compile(r"/api/provider-templates(?:/([a-f0-9]{32}))?")
 EXPLORE_ROUTE = re.compile(r"/api/mycelia/([a-f0-9]{32})/memories/([^/]{1,2048})")
 WORKSPACE_ROUTE = re.compile(r"/api/workspaces/([a-zA-Z0-9_-]{1,128})/(files|file|search)")
 NATIVE_ROUTE = re.compile(
@@ -344,6 +345,19 @@ class Handler(BaseHTTPRequestHandler):
                 self.json(201, store.configure(self.body(("name", "baseUrl"), ("apiKey", "models"))))
             elif self.command == "PUT" and key is not None:
                 self.json(200, store.configure({**self.body(("name", "baseUrl"), ("apiKey", "models")), "id": key}))
+            elif self.command == "DELETE" and key is not None:
+                self.json(200, store.remove(key))
+            else:
+                raise KeyError(path)
+            return True
+        templates = PROVIDER_TEMPLATE_ROUTE.fullmatch(path)
+        if templates:
+            store = self.server.provider_templates  # pyright: ignore[reportAttributeAccessIssue]
+            key = templates[1]
+            if self.command == "GET" and key is None:
+                self.json(200, store.status())
+            elif self.command == "POST" and key is None:
+                self.json(201, store.create(self.body(("name", "baseUrl"))))
             elif self.command == "DELETE" and key is not None:
                 self.json(200, store.remove(key))
             else:
@@ -803,6 +817,7 @@ def main():
     from memory_models import MemoryModels
     from memory_processing import MemoryProcessing
     from openai_provider import OpenAICompatible
+    from provider_templates import ProviderTemplates
     from workspaces import Workspaces
 
     try:
@@ -822,6 +837,7 @@ def main():
             server.conversations = Conversations(library, library.root, plan=server.plan)
             server.runtime = Runtime(library.root, conversations=server.conversations, plan=server.plan)
             server.openai_providers = OpenAICompatible(library.root)
+            server.provider_templates = ProviderTemplates(library.root)  # pyright: ignore[reportAttributeAccessIssue]
             server.agents = AgentRuntimes(library.root, server.conversations, server.runtime,
                                           args.agent_runtimes, args.omp_model, server.openai_providers,
                                           delegates=lambda card_id: server.presets.delegation_bindings(card_id))
