@@ -357,6 +357,205 @@ class Library:
                 self.clear_setup(marker, instance_id, registered=registered)
         return self._scope_row(instance_id, name, identity)
 
+    def minds(self):
+        """List registered minds that have a usable memory store."""
+        with closing(sqlite3.connect(checked_database(self.catalog))) as db:
+            rows = db.execute("""SELECT mycelia.id, mycelia.name, identities.id, identities.name
+                FROM mycelia JOIN identity_bindings ON identity_bindings.scope=mycelia.id
+                JOIN identities ON identities.id=identity_bindings.identity
+                ORDER BY mycelia.normalized_name, mycelia.id""").fetchall()
+        active = self.personal_ai()
+        active_id = active["id"] if active else None
+        result = []
+        for scope, _store_name, identity_id, identity_name in rows:
+            if not checked_database(self.root / f"{scope}.sqlite3").is_file():
+                continue
+            result.append({
+                **self._scope_row(scope, identity_name, {"id": identity_id, "name": identity_name}),
+                "active": scope == active_id,
+            })
+        return result
+
+    def add_mind(self, name):
+        """Create a fresh identity-bound mind without changing the active one."""
+        name = clean_name(name)
+        normalized_name = name_key(name)
+        instance_id = uuid4().hex
+        marker = self.root / f".setup-{instance_id}"
+        marked = registered = False
+        try:
+            with closing(sqlite3.connect(checked_database(self.catalog))) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                if db.execute("SELECT 1 FROM mycelia WHERE normalized_name=?", (normalized_name,)).fetchone():
+                    raise InputError("That mind name is already in use.")
+                if any(name_key(attached_name) == normalized_name
+                       for attached_name, _, _ in self.attachments.values()):
+                    raise InputError("That mind name is already in use.")
+                db.execute("INSERT INTO mycelia VALUES (?,?,?)", (instance_id, name, normalized_name))
+                path = checked_database(self.root / f"{instance_id}.sqlite3")
+                if path.exists():
+                    raise InputError("Could not allocate a new memory store. Try again.")
+                with marker.open("xb") as pending:
+                    marked = True
+                    os.fsync(pending.fileno())
+                if not _WINDOWS:
+                    directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        os.fsync(directory)
+                    finally:
+                        os.close(directory)
+                with closing(self.store_type(path)) as store:
+                    self.retrieval.setup(store)
+                identity_id = uuid4().hex
+                db.execute("INSERT INTO identities VALUES (?,?)", (identity_id, name))
+                db.execute("INSERT INTO identity_bindings VALUES (?,?)", (instance_id, identity_id))
+            registered = True
+        except sqlite3.IntegrityError as error:
+            raise InputError("That mind name is already in use.") from error
+        finally:
+            if marked:
+                self.clear_setup(marker, instance_id, registered=registered)
+        return self._scope_row(instance_id, name, {"id": identity_id, "name": name})
+
+    def switch_mind(self, scope):
+        """Point the single active-mind binding at another registered mind."""
+        if not isinstance(scope, str) or not ID.fullmatch(scope):
+            raise InputError("Choose a mind.")
+        with closing(sqlite3.connect(checked_database(self.catalog))) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("""SELECT identities.id, identities.name
+                FROM mycelia JOIN identity_bindings ON identity_bindings.scope=mycelia.id
+                JOIN identities ON identities.id=identity_bindings.identity
+                WHERE mycelia.id=?""", (scope,)).fetchone()
+            if row is None:
+                raise KeyError(scope)
+            if not checked_database(self.root / f"{scope}.sqlite3").is_file():
+                raise InputError("That mind's memory store is missing.")
+            active = self._personal_ai(db)
+            if active is None:
+                raise InputError("Start a mind before switching.")
+            if active[0] != scope:
+                db.execute("UPDATE personal_ai SET scope=? WHERE singleton=1", (scope,))
+        return self._scope_row(scope, row[1], {"id": row[0], "name": row[1]})
+
+    @staticmethod
+    def _valid_store(path):
+        try:
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+                return db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'"
+                ).fetchone() is not None
+        except sqlite3.Error:
+            return False
+
+    def scan_anomalies(self):
+        """Report unregistered, missing, invalid or orphaned memory stores."""
+        with closing(sqlite3.connect(checked_database(self.catalog))) as db:
+            rows = db.execute("""SELECT mycelia.id, mycelia.name,
+                    CASE WHEN identity_bindings.scope IS NULL THEN 0 ELSE 1 END
+                FROM mycelia LEFT JOIN identity_bindings ON identity_bindings.scope=mycelia.id
+                ORDER BY mycelia.normalized_name, mycelia.id""").fetchall()
+        known = {row[0] for row in rows}
+        anomalies = []
+        for scope, name, bound in rows:
+            path = checked_database(self.root / f"{scope}.sqlite3")
+            exists = path.is_file()
+            if not bound:
+                anomalies.append({"id": scope, "name": name, "kind": "unregistered",
+                                  "hasStore": exists, "bytes": path.stat().st_size if exists else 0})
+            elif not exists or not self._valid_store(path):
+                anomalies.append({"id": scope, "name": name,
+                                  "kind": "missing" if not exists else "invalid",
+                                  "hasStore": exists, "bytes": path.stat().st_size if exists else 0})
+        for path in sorted(self.root.iterdir()):
+            match = re.fullmatch(r"([a-f0-9]{32})\.sqlite3", path.name)
+            if match and match[1] not in known and path.is_file():
+                anomalies.append({"id": match[1], "name": "", "kind": "orphan",
+                                  "hasStore": True, "bytes": path.stat().st_size})
+        return anomalies
+
+    def restore_mind(self, scope, name):
+        """Register a leftover store as a mind without changing the active one."""
+        if not isinstance(scope, str) or not ID.fullmatch(scope):
+            raise InputError("Choose a memory store to restore.")
+        name = clean_name(name)
+        normalized_name = name_key(name)
+        path = checked_database(self.root / f"{scope}.sqlite3")
+        marker = self.root / f".setup-{scope}"
+        marked = registered = False
+        try:
+            with closing(sqlite3.connect(checked_database(self.catalog))) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT name FROM mycelia WHERE id=?", (scope,)).fetchone()
+                if db.execute("SELECT 1 FROM identity_bindings WHERE scope=?", (scope,)).fetchone():
+                    raise InputError("That memory store is already a registered mind.")
+                if db.execute("SELECT 1 FROM mycelia WHERE normalized_name=? AND id<>?",
+                              (normalized_name, scope)).fetchone():
+                    raise InputError("That mind name is already in use.")
+                if any(name_key(attached_name) == normalized_name
+                       for attached_name, _, _ in self.attachments.values()):
+                    raise InputError("That mind name is already in use.")
+                if row is None:
+                    if not path.is_file():
+                        raise InputError("The memory store file is missing.")
+                    db.execute("INSERT INTO mycelia VALUES (?,?,?)", (scope, name, normalized_name))
+                else:
+                    db.execute("UPDATE mycelia SET name=?, normalized_name=? WHERE id=?",
+                               (name, normalized_name, scope))
+                if path.is_file():
+                    if not self._valid_store(path):
+                        raise InputError("That file is not a compatible memory store.")
+                else:
+                    with marker.open("xb") as pending:
+                        marked = True
+                        os.fsync(pending.fileno())
+                    if not _WINDOWS:
+                        directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+                        try:
+                            os.fsync(directory)
+                        finally:
+                            os.close(directory)
+                    with closing(self.store_type(path)) as store:
+                        self.retrieval.setup(store)
+                identity_id = uuid4().hex
+                db.execute("INSERT INTO identities VALUES (?,?)", (identity_id, name))
+                db.execute("INSERT INTO identity_bindings VALUES (?,?)", (scope, identity_id))
+            registered = True
+        except sqlite3.IntegrityError as error:
+            raise InputError("That mind name is already in use.") from error
+        finally:
+            if marked:
+                self.clear_setup(marker, scope, registered=registered)
+        return self._scope_row(scope, name, {"id": identity_id, "name": name})
+
+    def delete_anomaly(self, scope):
+        """Delete a leftover/broken store and its associated runtime files."""
+        if not isinstance(scope, str) or not ID.fullmatch(scope):
+            raise InputError("Choose a memory store to delete.")
+        anomaly = next((item for item in self.scan_anomalies() if item["id"] == scope), None)
+        if anomaly is None:
+            raise InputError("That memory store is not a leftover or broken store.")
+        active = self.personal_ai()
+        if active and active["id"] == scope:
+            raise InputError("The active mind cannot be deleted here.")
+        with closing(sqlite3.connect(checked_database(self.catalog))) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            bound = db.execute("SELECT identity FROM identity_bindings WHERE scope=?", (scope,)).fetchone()
+            db.execute("DELETE FROM identity_bindings WHERE scope=?", (scope,))
+            if bound:
+                db.execute("DELETE FROM identities WHERE id=? AND NOT EXISTS "
+                           "(SELECT 1 FROM identity_bindings WHERE identity=?)", (bound[0], bound[0]))
+            db.execute("UPDATE personal_ai SET source_scope=NULL WHERE source_scope=?", (scope,))
+            db.execute("DELETE FROM mycelia WHERE id=?", (scope,))
+        for name in (f"{scope}.sqlite3", f"chat-{scope}.sqlite3", f"workbench-{scope}.sqlite3"):
+            base = self.root / name
+            for suffix in ("", "-journal", "-wal", "-shm"):
+                target = Path(f"{base}{suffix}")
+                if target.is_symlink() or target.is_file():
+                    target.unlink()
+        (self.root / f"dream-plan-{scope}.json").unlink(missing_ok=True)
+        return {"id": scope, "deleted": True}
+
     def validate_recall_ids(self, instance_id, ids):
         self.require_personal(instance_id)
         if not isinstance(ids, (list, tuple)) or len(ids) > 16 or not all(

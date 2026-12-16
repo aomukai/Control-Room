@@ -260,6 +260,40 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 raise KeyError(path)
             return True
+        if path == "/api/minds":
+            if self.command == "GET":
+                self.json(200, {"minds": library.minds()})
+            elif self.command == "POST":
+                data = self.body(("name",))
+                self.json(201, library.add_mind(data["name"]))
+            else:
+                raise KeyError(path)
+            return True
+        if path == "/api/minds/switch":
+            if self.command != "POST":
+                raise KeyError(path)
+            data = self.body(("id",))
+            anomalies = library.scan_anomalies()
+            if anomalies:
+                self.json(409, {
+                    "error": "Resolve leftover memory stores before switching minds.",
+                    "anomalies": anomalies,
+                })
+                return True
+            self.json(200, {"mind": library.switch_mind(data["id"])})
+            return True
+        if path == "/api/minds/restore":
+            if self.command != "POST":
+                raise KeyError(path)
+            data = self.body(("id", "name"))
+            self.json(201, library.restore_mind(data["id"], data["name"]))
+            return True
+        if path == "/api/minds/delete":
+            if self.command != "POST":
+                raise KeyError(path)
+            data = self.body(("id",))
+            self.json(200, library.delete_anomaly(data["id"]))
+            return True
         presets = self.server.presets
         processing = PROCESSING_ROUTE.fullmatch(path)
         if processing:
