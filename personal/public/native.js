@@ -1139,6 +1139,9 @@ function applyNativeEvent(view, state, event) {
       }
       break;
     }
+    case "warning":
+      rolloverStatus(event.message || "The agent turn timed out.");
+      break;
     case "phase":
       state.phase = event.phase === "thinking" ? "Thinking…" : "Working…";
       break;

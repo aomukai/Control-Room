@@ -9,7 +9,10 @@ import re
 
 
 def main():
-    checking = sys.argv[1:] == ["--context-status"]
+    mode = (sys.argv[1] if len(sys.argv) == 2 and sys.argv[1] in ("--context-status", "--time-left")
+            else None)
+    checking = mode is not None
+    tool = "--context-status" if mode == "--context-status" else "time_left" if mode == "--time-left" else "ripcord"
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--objective", required=True)
     parser.add_argument("--verified", required=True)
@@ -24,7 +27,7 @@ def main():
     if not match or int(match[1]) > 65535:
         raise SystemExit("Ripcord is unavailable outside an enabled IDE turn.")
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                       "params": {"name": "context_status" if checking else "ripcord", "arguments": fields}})
+                       "params": {"name": tool, "arguments": fields}})
     # Direct loopback only: never proxy or follow redirects with the capability.
     connection = HTTPConnection("127.0.0.1", int(match[1]), timeout=30)
     try:

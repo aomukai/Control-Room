@@ -23,7 +23,10 @@ from assistant_provider import _split_inline_images, MAX_INLINE_IMAGE_BASE64
 from memories import InputError, checked_path, clean_text, MAX_MESSAGE_BYTES
 from omp_catalog import OmpCatalog
 from omp_tunnel import prepare_tunnel
-from native_runtime import Runtime, _AppServer, DISPLAY_MESSAGE_CHARS, MAX_EVENTS, TURN_TIMEOUT, CANCEL_TIMEOUT, TERMINAL
+from native_runtime import (Runtime, _AppServer, DISPLAY_MESSAGE_CHARS, MAX_EVENTS, TURN_TIMEOUT,
+                            TIMEOUT_EXTENSION, MAX_TIMEOUT_RECOVERIES, TIME_WARNING_SECONDS,
+                            TIME_FINAL_WARNING_SECONDS, timeout_warning, time_warning,
+                            CANCEL_TIMEOUT, TERMINAL)
 from runtime_discovery import RUNTIME_ID, RuntimeSettings, custom_row, discovered, executable
 
 # Mid-turn steering extension (claude-agent-acp / codex-acp; ACP spec proposal
@@ -992,6 +995,9 @@ class ACPRuntime(Runtime):
             parts = self._prompt_parts(session, question, excerpts)
             prompt = server.request("session/prompt", {"sessionId": session.thread_id, "prompt": parts})
             deadline = time.monotonic() + TURN_TIMEOUT
+            session.turn_started_at = time.monotonic()
+            session.turn_deadline = deadline
+            session.timeout_warned = 0
             size = self.config.get("contextWindow")
             if self.config.get("subscription"):
                 size = session.plan_metadata.get("contextWindow", size)
@@ -1000,7 +1006,34 @@ class ACPRuntime(Runtime):
                     and type(size) is int and size > 0):
                 meter = _OmpUsage(self._data_root, self.config["id"], session.conversation, session.thread_id)
             sample_at = 0
-            while time.monotonic() < deadline:
+            while True:
+                if time.monotonic() >= deadline:
+                    if (session.interrupt_deadline is None and session.steering_supported
+                            and session.timeout_recoveries < MAX_TIMEOUT_RECOVERIES
+                            and not session.closing and not session.ripcord_payload and not session.final_status):
+                        session.timeout_recoveries += 1
+                        warning = timeout_warning(session)
+                        session.emit("warning", message=warning, stage="timeout",
+                                     recovery=session.timeout_recoveries)
+                        session.steers.append(warning)
+                        deadline = time.monotonic() + TIMEOUT_EXTENSION
+                        session.turn_deadline = deadline
+                        session.timeout_warned = 0
+                        continue
+                    if session.interrupt_deadline is not None:
+                        break
+                    raise ValueError("The agent turn timed out.")
+                if (session.interrupt_deadline is None and session.steering_supported
+                        and session.status == "running" and not session.closing
+                        and not session.ripcord_payload and not session.final_status):
+                    remaining = deadline - time.monotonic()
+                    level = (2 if remaining <= TIME_FINAL_WARNING_SECONDS else
+                             1 if remaining <= TIME_WARNING_SECONDS else 0)
+                    if level > session.timeout_warned:
+                        session.timeout_warned = level
+                        warning = time_warning(session, remaining, level)
+                        session.emit("warning", message=warning, stage="time", remaining=round(max(0, remaining)))
+                        session.steers.append(warning)
                 if meter and time.monotonic() >= sample_at:
                     sample_at = time.monotonic() + 1
                     used = meter.sample()
@@ -1077,8 +1110,6 @@ class ACPRuntime(Runtime):
                 dispatch(message)
             if session.interrupt_deadline:
                 status = "cancelled"
-            else:
-                raise ValueError("The agent turn timed out.")
         except (KeyError, RuntimeError, TypeError, ValueError, OSError, sqlite3.Error) as error:
             with self._lock:
                 if session.closing or session.status == "cancelling":

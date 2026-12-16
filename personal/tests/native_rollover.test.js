@@ -216,3 +216,10 @@ test('toggle is binding-specific, persisted and disabled outside workspace OMP',
   f.ctx.renderRolloverPreference({ key: 'workbench', supportsRollover: false });
   assert.equal(f.element('native-rollover-label').hidden, true);
 });
+
+test('runtime warning is shown in the rollover banner', async () => {
+  const f = await fixture();
+  f.ctx.applyNativeEvent(f.view, f.state, { type: 'warning', message: 'The agent turn timed out. Continue.' });
+  assert.equal(f.element('native-rollover-banner').hidden, false);
+  assert.equal(f.element('native-rollover-status').text, 'The agent turn timed out. Continue.');
+});
