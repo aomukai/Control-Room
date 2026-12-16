@@ -50,5 +50,5 @@ def instruction(level, used, size):
     }[level]
     prefix = f"Context {used}/{size}. Safety buffer starts at {3*size//4}. {choice} "
     return prefix + (REQUEST if level == 3 else
-                     "Estimate remaining work. Optional snapshot: context_status or python3 /runtime/ripcord.py --context-status. "
+                     "Estimate remaining work. Optional snapshots: context_status, time_left or python3 /runtime/ripcord.py --context-status/--time-left. "
                      "At a natural cutoff use the ripcord skill, not a prose checkpoint.")

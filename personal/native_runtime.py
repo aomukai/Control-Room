@@ -34,6 +34,17 @@ CHECKPOINT_SECONDS = 2
 CHECKPOINT_GROWTH_START = 256 * 1024
 RPC_TIMEOUT = 25
 TURN_TIMEOUT = 90 * 60  # A deliberately long exploration can exceed half an hour; Stop still cancels sooner.
+TIMEOUT_EXTENSION = 30 * 60
+MAX_TIMEOUT_RECOVERIES = 2
+TIME_WARNING_SECONDS = 15 * 60
+TIME_FINAL_WARNING_SECONDS = 5 * 60
+TIMEOUT_WARNING = (
+    "Control Room timeout recovery: the previous turn reached the runtime time limit "
+    "and timed out. Continue from the work already in progress; do not restart from scratch "
+    "or discard existing work. Re-check the workspace and current state, finish the remaining "
+    "steps, and report a clear result. If the remaining context cannot finish the task, preserve "
+    "a structured checkpoint or handover instead of starting new work."
+)
 CANCEL_TIMEOUT = 15
 SETUP_ERROR = (
     "Could not start the isolated runtime. Check that the runtime CLI, "
@@ -63,6 +74,30 @@ def _error_text(value):
                     return nested
         return ""
     return value if isinstance(value, str) else ""
+
+
+def timeout_warning(session):
+    """A recovery steer after the runtime turn timeout; keeps the model on its existing task."""
+    text = TIMEOUT_WARNING
+    sample = getattr(session, "context_sample", None)
+    if sample:
+        used, size, _ = sample
+        if type(used) is int and type(size) is int and size > 0 and used * 4 >= size * 3:
+            text += f" Context is at {used}/{size} tokens ({used * 100 // size}%): wrap up and checkpoint rather than starting new work."
+    return text
+
+
+def time_warning(session, remaining, level):
+    """A proactive steer before the runtime turn limit."""
+    minutes = "five minutes or less" if level >= 2 else "about fifteen minutes"
+    text = (f"Control Room time warning: {minutes} remain in this turn. Finish the current step and "
+            "checkpoint or report what remains; do not start new work or a long-running operation.")
+    sample = getattr(session, "context_sample", None)
+    if sample:
+        used, size, _ = sample
+        if type(used) is int and type(size) is int and size > 0 and used * 4 >= size * 3:
+            text += f" Context is also at {used}/{size} tokens ({used * 100 // size}%): preserve a handover now."
+    return text
 
 
 def _turn_error_message(turn, params):
@@ -324,6 +359,11 @@ class _Session:
     rollover_tier: int = 0
     rollover_depth: int = 0
     rollover_pending: dict = field(default_factory=dict)
+    timeout_recoveries: int = 0
+    timeout_requests: dict = field(default_factory=dict)
+    timeout_warned: int = 0
+    turn_started_at: float | None = None
+    turn_deadline: float | None = None
     thinking: bool = False
     # OMP delegation: subagent transcript text read at turn finish (execution id
     # -> (objective, transcript)), held for capture after the parent commits.
@@ -341,6 +381,23 @@ class _Session:
                 "used": used, "capacity": size, "remaining": max(0, size - used),
                 "percent": round(100 * used / size, 1), "safety_at": safety,
                 "before_safety": max(0, safety - used)}
+
+    def time_left(self):
+        now = time.monotonic()
+        if self.turn_deadline is None or self.turn_started_at is None:
+            return {"status": "unknown", "reason": "No active turn deadline"}
+        remaining = max(0, self.turn_deadline - now)
+        elapsed = max(0, now - self.turn_started_at)
+        limit = max(0, self.turn_deadline - self.turn_started_at)
+        if remaining <= TIME_FINAL_WARNING_SECONDS:
+            guidance = "Five minutes or less left. Stop starting new work; finish or checkpoint now."
+        elif remaining <= TIME_WARNING_SECONDS:
+            guidance = "Fifteen minutes or less left. Wrap up and checkpoint before the limit."
+        else:
+            guidance = "Enough time for the current step; keep the task moving."
+        return {"status": "active", "remaining_seconds": round(remaining),
+                "elapsed_seconds": round(elapsed), "limit_seconds": round(limit),
+                "recoveries": self.timeout_recoveries, "guidance": guidance}
 
     def emit(self, event_type, **fields):
         if event_type == "usage":
@@ -1114,9 +1171,9 @@ class Runtime:
             if session.rollover_enabled:
                 session.recall_server = TurnRecallServer(
                     tools, ripcord=lambda data: self._accept_ripcord(session, data),
-                    context_status=session.context_status)
+                    context_status=session.context_status, time_left=session.time_left)
             else:
-                session.recall_server = TurnRecallServer(tools)
+                session.recall_server = TurnRecallServer(tools, time_left=session.time_left)
             session.recall_url = session.recall_server.url
 
     @staticmethod
@@ -1219,7 +1276,11 @@ class Runtime:
             return False
 
     def _follow(self, session, server, dispatch):
-        deadline = time.monotonic() + TURN_TIMEOUT
+        started = time.monotonic()
+        deadline = started + TURN_TIMEOUT
+        session.turn_started_at = started
+        session.turn_deadline = deadline
+        session.timeout_warned = 0
         interrupt_id = None
         while True:
             self._checkpoint_capture(session)
@@ -1241,8 +1302,35 @@ class Runtime:
             for rpc_id, decision in decisions:
                 server.send({"id": rpc_id, "result": {"decision": "accept" if decision == "approve" else "decline"}})
             now = time.monotonic()
+            if (session.interrupt_deadline is None and session.status == "running"
+                    and not session.closing and not session.ripcord_payload and not session.final_status
+                    and deadline > now):
+                remaining = deadline - now
+                level = (2 if remaining <= TIME_FINAL_WARNING_SECONDS else
+                         1 if remaining <= TIME_WARNING_SECONDS else 0)
+                if level > session.timeout_warned:
+                    session.timeout_warned = level
+                    warning = time_warning(session, remaining, level)
+                    session.emit("warning", message=warning, stage="time", remaining=round(max(0, remaining)))
+                    rpc = server.request("turn/steer", {
+                        "threadId": session.thread_id, "expectedTurnId": session.turn_id,
+                        "input": [{"type": "text", "text": warning}]})
+                    session.timeout_requests[rpc] = warning
             if now > deadline or (session.interrupt_deadline and now > session.interrupt_deadline):
-                raise RuntimeError("The core turn timed out.")
+                if (session.interrupt_deadline is None and session.timeout_recoveries < MAX_TIMEOUT_RECOVERIES
+                        and not session.closing and not session.ripcord_payload and not session.final_status):
+                    session.timeout_recoveries += 1
+                    warning = timeout_warning(session)
+                    session.emit("warning", message=warning, stage="timeout", recovery=session.timeout_recoveries)
+                    rpc = server.request("turn/steer", {
+                        "threadId": session.thread_id, "expectedTurnId": session.turn_id,
+                        "input": [{"type": "text", "text": warning}]})
+                    session.timeout_requests[rpc] = warning
+                    deadline = now + TIMEOUT_EXTENSION
+                    session.turn_deadline = deadline
+                    session.timeout_warned = 0
+                else:
+                    raise RuntimeError("The core turn timed out.")
             message = server.receive()
             if message is None:
                 continue
@@ -1261,6 +1349,11 @@ class Runtime:
                         session.ripcord_requested = False
                         session.ripcord_sent = None
                         session.emit("rollover", stage="failed")
+                    return
+                if type(rpc) is int and rpc in session.timeout_requests:
+                    session.timeout_requests.pop(rpc, None)
+                    if "error" in message:
+                        session.emit("warning", message="The timeout recovery warning could not be delivered to the runtime.", stage="failed")
                     return
                 pending = session.rollover_pending.pop(rpc, None) if type(rpc) is int else None
                 result = message.get("result")

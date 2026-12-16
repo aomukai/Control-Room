@@ -112,6 +112,7 @@ class _TurnHTTPServer(ThreadingHTTPServer):
     tools: Optional[RecallTools]
     ripcord: Optional[Callable[[dict], str]]
     context_status: Optional[Callable[[], dict]]
+    time_left: Optional[Callable[[], dict]]
     capability: bytes
 
 
@@ -185,6 +186,10 @@ class _MCPHandler(BaseHTTPRequestHandler):
                 catalogue += ({"name": "context_status", "description":
                                "Read latest context usage, sample age and room before safety. No handoff.",
                                "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},)
+            if server.time_left is not None:
+                catalogue += ({"name": "time_left", "description":
+                               "Read time remaining in this turn before the runtime limit. No handoff.",
+                               "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},)
             result = {"tools": catalogue}
         elif method == "tools/call":
             handoff = params.get("name") == "ripcord"
@@ -194,6 +199,10 @@ class _MCPHandler(BaseHTTPRequestHandler):
                     if arguments != {} or server.context_status is None:
                         raise ValueError("Context status unavailable.")
                     text = json.dumps(server.context_status())
+                elif params.get("name") == "time_left":
+                    if arguments != {} or server.time_left is None:
+                        raise ValueError("Time remaining unavailable.")
+                    text = json.dumps(server.time_left())
                 elif handoff and server.ripcord is not None:
                     text = server.ripcord(_handoff(arguments))
                 elif not handoff and server.tools is not None:
@@ -213,11 +222,12 @@ class _MCPHandler(BaseHTTPRequestHandler):
 
 
 class TurnRecallServer:
-    def __init__(self, tools, *, ripcord=None, context_status=None):
+    def __init__(self, tools, *, ripcord=None, context_status=None, time_left=None):
         self._server = _TurnHTTPServer(("127.0.0.1", 0), _MCPHandler)
         self._server.tools = tools
         self._server.ripcord = ripcord
         self._server.context_status = context_status
+        self._server.time_left = time_left
         path = "/" + secrets.token_urlsafe(32)
         self._server.capability = path.encode("ascii")
         self.url = f"http://127.0.0.1:{self._server.server_port}{path}"
