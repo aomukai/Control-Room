@@ -19,7 +19,7 @@ When a user asks you to install or set up Control Room, use this runbook. `READM
 
 This creates `.venv`, installs Python dependencies, and runs both `npm ci --ignore-scripts` commands. On Windows use `setup.bat` instead.
 
-Release bundles include the memory store at `dependencies/mycelium/`. A git clone does not; check for a sibling `../Mycelium` or `~/Ninereeds/Mycelium`, or pass `--mycelium-source /abs/path/to/Mycelium` to the launcher/service command (test with `test -f /path/Mycelium/mycelium/store.py`).
+Release bundles include the memory store at `dependencies/mycelium/`. A git clone does not. **Do not clone Mycelium AI Memory Research** — that repo is the old research implementation and is not compatible. For a git clone, use a compatible development Mycelium checkout supplied by the user (or use a release bundle) and pass `--mycelium-source /abs/path/to/Mycelium` to the launcher/service command (test with `test -f /path/Mycelium/mycelium/store.py`).
 
 ### 3. Connect the user's model
 
