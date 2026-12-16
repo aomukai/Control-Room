@@ -6,7 +6,7 @@ Already using Codex, Claude Code, OpenCode or Pi? You can set up Control Room wi
 
 ## Start your mind
 
-Download the [latest release](https://github.com/aomukai/Control-Room/releases/latest) and unpack it, or clone the repository. On Linux run `./setup.sh` once to install dependencies; on Windows run `setup.bat`. The memory store is bundled under `dependencies/mycelium/`, so no separate checkout is needed.
+Download the [latest release](https://github.com/aomukai/Control-Room/releases/latest) and unpack it. Release bundles include the memory store under `dependencies/mycelium/`, so no separate checkout is needed. On Linux run `./setup.sh` once to install dependencies; on Windows run `setup.bat`. For development from a git clone, see [Installation and recovery](#installation-and-recovery); a clone does not include that folder.
 
 For a foreground session, run the launcher and open the private loopback link it prints. The browser is then paired with this installation.
 
@@ -107,7 +107,7 @@ python3 tools/package.py --mycelium-source /path/to/Mycelium control-room.tar.gz
 
 The [Mycelium AI Memory Research](https://github.com/aomukai/Mycelium-AI-Memory-Research) repository documents the original research implementation. It is not a dependency of Control Room. Control Room ships with its own, newer Mycelium implementation. Do not install the research repository when setting up Control Room.
 
-Use Python 3.10+ (Linux or Windows), NumPy, local Monaco assets, and a compatible Mycelium CPU Store checkout as the storage dependency. Linux native agents additionally require Bubblewrap. The launcher discovers a sibling `Mycelium/`, `~/Ninereeds/Mycelium` or, on Windows, `%USERPROFILE%\Ninereeds\Mycelium`, and prefers its virtual environment. Use `--mycelium-source` or `CONTROL_ROOM_MYCELIUM_SOURCE` for a different checkout. `CONTROL_ROOM_PYTHON` selects an interpreter.
+Release bundles already include the Mycelium CPU Store under `dependencies/mycelium/`. To run or build from a development checkout that lacks that folder, you need a compatible development Mycelium CPU Store checkout separate from the old research repository; pass it with `--mycelium-source` or `CONTROL_ROOM_MYCELIUM_SOURCE`. The launcher also checks a sibling `Mycelium/`, `~/Ninereeds/Mycelium` or, on Windows, `%USERPROFILE%\Ninereeds\Mycelium`. Do not clone Mycelium AI Memory Research for this. Use Python 3.10+ (Linux or Windows), NumPy and local Monaco assets; Linux native agents additionally require Bubblewrap. `CONTROL_ROOM_PYTHON` selects an interpreter.
 
 From a fresh checkout, install the editor assets and the pinned Oh My Pi Workbench SDK. The SDK runs under Bun 1.4.4 or later. The standalone Linux `omp` executable also supplies Bun.
 
