@@ -2,6 +2,8 @@
 
 Name your personal AI and grow its memory through conversation. That name becomes the name of the interface and the speaker in chat. Control Room is the project name. A core card selects the model or coding CLI it uses. Changing cards preserves the mind and its memory. The IDE uses a separately granted workspace.
 
+Already using Codex, Claude Code, OpenCode or Pi? Give your coding agent this repository and ask it to set up Control Room. Try it with your existing models.
+
 ## Start your mind
 
 Download the [latest release](https://github.com/aomukai/Control-Room/releases/latest) and unpack it, or clone the repository. On Linux run `./setup.sh` once to install dependencies; on Windows run `setup.bat`. The memory store is bundled under `dependencies/mycelium/`, so no separate checkout is needed.
