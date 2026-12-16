@@ -5,7 +5,6 @@
   const ideCard = element("ide-card");
   const form = element("core-preset-form");
   const cardList = element("agent-list");
-  const cardFooter = element("workbench-agent-footer");
   const selected = {};
   let presets = [];
   let assignments = {};
@@ -53,18 +52,21 @@
     return row;
   }
 
-  // ---- Provider presets: each prefills the endpoint base URL -----------------
-  // Anthropic speaks its own Messages API, so it is offered only as a template
-  // with a note — Control Room cannot chat over it without a compatible gateway.
-  const PROVIDER_PRESETS = [
-    { key: "openai", label: "OpenAI", baseUrl: "https://api.openai.com/v1" },
-    { key: "deepseek", label: "DeepSeek", baseUrl: "https://api.deepseek.com/v1" },
-    { key: "qwen", label: "Qwen (Alibaba Cloud)", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1" },
-    { key: "openrouter", label: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1" },
-    { key: "anthropic", label: "Anthropic", baseUrl: "https://api.anthropic.com",
-      note: "Anthropic uses its own API and needs a compatible gateway. This is a template only." },
-    { key: "custom", label: "Custom", baseUrl: "" },
-  ];
+  // ---- Provider templates ----------------------------------------------------
+  // Endpoint base URLs are data (see personal/provider-templates.json) so new
+  // compatible providers can be contributed without touching the runtime. Local
+  // templates can also be saved from Settings. Credentials stay on saved
+  // connections, never in a template.
+  const CUSTOM_PROVIDER_TEMPLATE = { key: "custom", label: "Custom", baseUrl: "" };
+  const providerTemplates = () => window.openAICompatibleTemplates?.() || [];
+  function providerPresets() {
+    return [
+      ...providerTemplates().map(({ id, name, baseUrl, note }) => ({
+        key: `template:${id}`, label: name, baseUrl, note: note || "",
+      })),
+      CUSTOM_PROVIDER_TEMPLATE,
+    ];
+  }
 
   // ---- Wizard dialog ---------------------------------------------------------
   const dialog = node("dialog", "core-settings-dialog");
@@ -72,6 +74,8 @@
   const modal = node("div", "modal agent-settings-modal");
   const heading = node("h2", "modal-title", "New core card");
   heading.id = "core-settings-title";
+  const sealNote = node("p", "modal-hint core-seal-note");
+  sealNote.id = "core-wizard-seal-note";
   const modalBody = node("div", "modal-body agent-settings-body");
   const modalButtons = node("div", "modal-buttons");
   const errorNote = node("p", "modal-hint modal-error-hint");
@@ -181,18 +185,37 @@
   keyRow.append(keyLabel, apiKeyField, keyHint);
   const baseUrlRow = modalRow("Base URL", baseUrlField);
 
+  const coreCardRow = modalRow("Core card", edit);
+  const nameRow = modalRow("Card name", nameField);
+  const cliRow = inlineRow("Run in IDE via (optional)", cliSelect, browseCli);
+  const WIZARD_STEPS = [
+    { label: "Connect", rows: [endpointRow, baseUrlRow, keyRow] },
+    { label: "Choose a model", rows: [modelRowEl] },
+    { label: "Name and finish", rows: [nameRow, cliRow, cliNote, internetRow, memoryRow] },
+  ];
+  let wizardActive = false;
+  let wizardStep = 0;
+  const wizardBar = node("div", "core-wizard-bar");
+  const wizardProgress = node("span", "core-wizard-progress");
+  const wizardSkip = button("Skip wizard", "core-wizard-skip", () => setWizard(false));
+  wizardBar.append(wizardProgress, wizardSkip);
+  const wizardBack = button("Back", "modal-btn modal-btn-secondary", () => changeWizardStep(-1));
+  const wizardNext = button("Next", "modal-btn modal-btn-primary", () => changeWizardStep(1));
+
   modalBody.append(
-    modalRow("Core card", edit),
-    modalRow("Card name", nameField),
+    wizardBar,
+    sealNote,
+    coreCardRow,
+    nameRow,
     endpointRow,
     baseUrlRow,
     keyRow, modelRowEl,
-    inlineRow("Run in IDE via (optional)", cliSelect, browseCli), cliNote,
+    cliRow, cliNote,
     internetRow,
     memoryRow,
     errorNote, reset,
   );
-  modalButtons.append(clone, remove, button("Cancel", "modal-btn modal-btn-secondary", () => dialog.close()), save);
+  modalButtons.append(wizardBack, clone, remove, button("Cancel", "modal-btn modal-btn-secondary", () => dialog.close()), wizardNext, save);
   form.replaceChildren(modalBody, modalButtons);
   modal.append(heading, form);
   dialog.append(modal);
@@ -202,9 +225,6 @@
   const legacyForm = element("core-preset-settings");
   if (legacyForm?.tagName === "DETAILS") {
     legacyForm.replaceWith(button("Manage core cards", "modal-btn modal-btn-secondary", () => openEditor()));
-  }
-  if (cardFooter) {
-    cardFooter.append(button("+ New core", "modal-btn modal-btn-secondary", () => openEditor()));
   }
   if (cardList) {
     selector.hidden = true;
@@ -680,6 +700,7 @@
   function renderCards(current) {
     // In the IDE/workspace surface, chat-only cards (no CLI) are hidden entirely.
     const list = surface() === "files-view" ? presets.filter((preset) => preset.cli) : presets;
+    element("btn-new-core")?.classList.toggle("is-attention", !list.length && mode === "chat-workbench");
     const rows = list.map((preset) => {
       const active = current?.id === preset.id;
       const ready = available(preset);
@@ -812,7 +833,7 @@
       option(id, `${name} — ${hasKey ? "key saved" : "no key"} · ${baseUrl}`)));
     const fresh = node("optgroup", "");
     fresh.label = "Create a separate connection";
-    fresh.append(...PROVIDER_PRESETS.map(({ key, label }) => option(`new:${key}`, `New ${label} connection`)));
+    fresh.append(...providerPresets().map(({ key, label }) => option(`new:${key}`, `New ${label} connection`)));
     endpointSelect.replaceChildren(option("", "None — no API connection"),
       option("new:chatgpt-plan", "ChatGPT subscription — Sign in with ChatGPT"), ...(rows.length ? [saved] : []), fresh);
     if (endpointEditId && !rows.some(({ id }) => id === endpointEditId)) {
@@ -823,7 +844,7 @@
 
   function updateKeyHint() {
     const endpoint = providerList().find(({ id }) => id === endpointEditId);
-    const template = PROVIDER_PRESETS.find(({ key }) => key === draftProvider);
+    const template = providerPresets().find(({ key }) => key === draftProvider);
     const reusable = endpoint && !endpoint.hasKey ? providerList().filter((item) =>
       item.hasKey && item.baseUrl === endpoint.baseUrl) : [];
     connectionHint.textContent = reusable.length === 1
@@ -876,7 +897,7 @@
     draftProvider = key;
     renderCliChoices(isPlan() ? "codex" : ompHarnessId());
     endpointSelect.value = key ? `new:${key}` : "";
-    baseUrlField.value = PROVIDER_PRESETS.find((template) => template.key === key)?.baseUrl || "";
+    baseUrlField.value = providerPresets().find((template) => template.key === key)?.baseUrl || "";
     apiKeyField.value = "";
     updateKeyHint();
   }
@@ -1061,13 +1082,72 @@
     save.disabled = !original || !name || name === original.name;
   }
 
-  function editFields(id, cloning = false) {
+  const wizardRows = [coreCardRow, ...WIZARD_STEPS.flatMap((step) => step.rows)];
+
+  function paintWizard() {
+    const step = WIZARD_STEPS[wizardStep];
+    for (const row of wizardRows) {
+      const hiddenByStep = wizardActive && (row === coreCardRow || !step.rows.includes(row));
+      row.classList.toggle("core-wizard-step-hidden", hiddenByStep);
+    }
+    wizardBar.hidden = !wizardActive;
+    wizardBack.hidden = !wizardActive || wizardStep === 0;
+    wizardNext.hidden = !wizardActive || wizardStep === WIZARD_STEPS.length - 1;
+    if (wizardActive) {
+      wizardProgress.textContent = `Step ${wizardStep + 1} of ${WIZARD_STEPS.length} · ${step.label}`;
+      save.hidden = wizardStep !== WIZARD_STEPS.length - 1;
+    } else {
+      wizardProgress.textContent = "";
+      save.hidden = false;
+    }
+  }
+
+  function setWizard(active) {
+    wizardActive = Boolean(active);
+    paintWizard();
+    errorNote.textContent = "";
+    modal.scrollTop = 0;
+    (wizardActive ? endpointSelect : nameField).focus();
+  }
+
+  function changeWizardStep(delta) {
+    errorNote.textContent = "";
+    if (delta > 0 && wizardStep === 0) {
+      const value = endpointSelect.value;
+      if (value.startsWith("new:") && !isPlan() && !baseUrlField.value.trim()) {
+        errorNote.textContent = "Enter a base URL, or choose None — no API connection.";
+        baseUrlField.focus();
+        return;
+      }
+    }
+    if (delta > 0 && wizardStep === 1 && isPlan() && !modelField.value.trim()) {
+      errorNote.textContent = "Fetch and choose a ChatGPT subscription model first.";
+      modelField.focus();
+      return;
+    }
+    const next = Math.min(WIZARD_STEPS.length - 1, Math.max(0, wizardStep + delta));
+    if (next === wizardStep) return;
+    wizardStep = next;
+    paintWizard();
+    modal.scrollTop = 0;
+    const focus = wizardStep === 0 ? endpointSelect : wizardStep === 1 ? modelField : nameField;
+    focus.focus();
+  }
+
+  function editFields(id, cloning = false, wizard = false) {
     const preset = presets.find((item) => item.id === id);
     const sealed = Boolean(preset && !cloning);
+    wizardActive = Boolean(wizard && !sealed && !cloning);
+    wizardStep = 0;
     parentId = cloning ? preset.id : null;
     edit.value = sealed ? preset.id : "";
     heading.textContent = sealed ? `Sealed core: ${preset.name}`
       : cloning ? `WIP · clone of ${preset.name}` : "New core · WIP";
+    sealNote.textContent = sealed
+      ? "Sealed so every run and memory records which model and settings produced it. You can rename this card; clone it to change settings, or archive it to retire it while keeping its history."
+      : cloning
+        ? "Cloning creates a new sealed card. The original stays unchanged, so its history remains attributable."
+        : "Saving seals this card so every run and memory records which model and settings produced it. You can clone it later to change settings.";
     reset.hidden = remove.hidden = clone.hidden = !sealed;
     errorNote.textContent = "";
     nameField.value = cloning ? `${preset.name} copy` : preset?.name || "";
@@ -1095,6 +1175,7 @@
       baseUrlField.value = "";
       renderCliChoices(preset.cli);
       updateKeyHint();
+      paintWizard();
       return;
     }
     if (preset?.endpoint) {
@@ -1112,13 +1193,14 @@
       updateKeyHint();
       renderCliChoices(preset ? preset.cli : ompHarnessId());
     }
+    paintWizard();
   }
 
-  function openEditor(id = "") {
+  function openEditor(id = "", wizard = false) {
     errorNote.textContent = "";
-    editFields(id);
+    editFields(id, false, wizard);
     if (!dialog.open) dialog.showModal();
-    (nameField.disabled ? endpointSelect : nameField).focus();
+    (wizardActive ? endpointSelect : nameField.disabled ? endpointSelect : nameField).focus();
   }
 
   async function archiveCore() {
@@ -1246,6 +1328,7 @@
 
   document.addEventListener("core-catalog-change", renderCatalog);
   document.addEventListener("openai-providers-change", renderCatalog);
+  document.addEventListener("provider-templates-change", renderEndpointChoices);
   document.addEventListener("mode-change", renderSelector);
   document.addEventListener("workbench-agent-change", () => {
     workbenchSurfaceChosen = true;
@@ -1365,6 +1448,8 @@
       save.disabled = false;
     }
   });
+
+  element("btn-new-core")?.addEventListener("click", () => openEditor("", true));
 
   renderCatalog();
   loadPresets();

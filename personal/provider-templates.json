@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "templates": [
+    {
+      "name": "OpenAI",
+      "baseUrl": "https://api.openai.com/v1"
+    },
+    {
+      "name": "DeepSeek",
+      "baseUrl": "https://api.deepseek.com/v1"
+    },
+    {
+      "name": "Qwen (Alibaba Cloud)",
+      "baseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    },
+    {
+      "name": "OpenRouter",
+      "baseUrl": "https://openrouter.ai/api/v1"
+    },
+    {
+      "name": "OpenCode Zen",
+      "baseUrl": "https://opencode.ai/zen/v1"
+    },
+    {
+      "name": "OpenCode Go",
+      "baseUrl": "https://opencode.ai/zen/go/v1"
+    },
+    {
+      "name": "Mistral AI",
+      "baseUrl": "https://api.mistral.ai/openai/v1",
+      "note": "Mistral's OpenAI-compatible endpoint. Some hosted models are available on the standard Mistral API instead."
+    },
+    {
+      "name": "Together AI",
+      "baseUrl": "https://api.together.xyz/v1"
+    },
+    {
+      "name": "Ollama (localhost)",
+      "baseUrl": "http://127.0.0.1:11434/v1",
+      "note": "A local Ollama server. If it has no authentication configured, enter any non-empty value as the API key."
+    },
+    {
+      "name": "Anthropic",
+      "baseUrl": "https://api.anthropic.com/v1",
+      "note": "Anthropic uses its own Messages API and needs a compatible gateway. This is a template only."
+    }
+  ]
+}

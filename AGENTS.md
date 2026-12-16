@@ -69,7 +69,7 @@ Then register `http://127.0.0.1:18081/v1` in **Settings → OpenAI-compatible pr
 
 ### 5. Create the mind and a core card
 
-Open the paired URL. Choose **Start a mind**, name the AI and select its first core. In the Workbench sidebar, **+ New core** creates a core card for another runtime/provider/model; conversation and coding can use separate cards. A core card is a frozen configuration: changing model settings requires a new card, and only its name can be renamed. Archive is a soft hide with provenance; never hard-delete cards.
+Open the paired URL. Choose **Start a mind**, name the AI and select its first core. In the left sidebar, **New core** creates a core card for another runtime/provider/model; conversation and coding can use separate cards. A core card is a frozen configuration: changing model settings requires a clone or a new card, and only its name can be renamed. Archive is a soft hide with provenance; never hard-delete cards.
 
 For an existing OpenCode/Oh My Pi/Codex CLI, select its CLI runtime when creating the card. For an OpenAI-compatible endpoint, select the saved provider and model. If the user's browser is unavailable to you, stop after pairing and give them the URL plus the exact UI choices; do not invent model IDs or paste secrets into a file.
 
