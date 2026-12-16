@@ -2,11 +2,6 @@
 
 const nativeStates = new Map();
 const savedNativeDrafts = new Map();
-const widgetContext = "Register it in the existing widget system in personal/public/widgets.js.";
-function widgetTurnPrompt(description) {
-  const text = String(description || "").trim();
-  return `Build a widget: ${text}. ${widgetContext}`;
-}
 const terminalStatuses = new Set(["completed", "failed", "cancelled"]);
 const nativeLabels = {
   recovering: "Restoring the last turn…",
@@ -1401,24 +1396,6 @@ element("native-form").addEventListener("submit", async (event) => {
     if (view === nativeView && currentConversation() === state) refreshNativeControls(state);
   }
 });
-
-async function startWidgetChat(sourceWorkspaceId, description) {
-  const view = nativeView;
-  if (mode !== "files-view" || view?.workspaceId !== sourceWorkspaceId) return;
-  if (currentConversation()?.needsTranscript) await view.historyTask;
-  if (view !== nativeView || mode !== "files-view" || workspaceView?.id !== sourceWorkspaceId) return;
-  const state = currentConversation();
-  if (!state || !view.available) {
-    show("native-error", "Choose an available CLI runtime before creating a widget.");
-    return;
-  }
-  if (turnRunning(state)) {
-    state.error = "Finish the current turn before starting a widget chat.";
-    refreshNativeControls(state);
-    return;
-  }
-  startNativeTurn(view, state, widgetTurnPrompt(description), { fresh: true });
-}
 
 async function startNativeTurn(view, previous, question, { editorContext, fresh = false, attachmentNote = "", queued = false, resumeFrom } = {}) {
   const resumeJob = resumeFrom && view.rolloverJob;

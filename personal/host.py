@@ -20,7 +20,6 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from assistant_provider import _split_inline_images
 from memories import InputError, Library, ReadOnlyError, checked_path, clean_text, MAX_MESSAGE_BYTES
 from pairing import CHALLENGE, COOKIE_LIFETIME, OPERATOR_ERROR, Pairing
-from widget_layout import route as widget_layout_route
 
 PUBLIC = Path(__file__).resolve().parent / "public"
 ORIGINAL_PUBLIC = PUBLIC / "original"
@@ -666,8 +665,6 @@ class Handler(BaseHTTPRequestHandler):
                           for item in sorted((ORIGINAL_PUBLIC / "audio").glob("*.mp3"))
                           if ORIGINAL_MEDIA.fullmatch(f"audio/{item.name}") and item.is_file() and not item.is_symlink()]
                 self.json(200, {"sounds": sounds})
-                return
-            if widget_layout_route(self, target.path):
                 return
             if target.path == "/api/ide-runtimes":
                 if self.command == "GET":
