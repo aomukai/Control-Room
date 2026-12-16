@@ -1,5 +1,6 @@
 """Timeout recovery warning and time_left tool tests (no runtime launch)."""
 import json
+from itertools import chain, repeat
 from pathlib import Path
 import subprocess
 import sys
@@ -103,10 +104,10 @@ class NativeTimeoutRecoveryTest(unittest.TestCase):
         server = Server(session)
         with tempfile.TemporaryDirectory() as tmp, \
                 patch("native_runtime.TURN_TIMEOUT", 100), \
-                patch("native_runtime.TIMEOUT_EXTENSION", 30), \
-                patch("native_runtime.TIME_WARNING_SECONDS", 90), \
-                patch("native_runtime.TIME_FINAL_WARNING_SECONDS", 30), \
-                patch("native_runtime.time.monotonic", side_effect=[0, 0, 101]):
+                patch("hooks.TIMEOUT_EXTENSION", 30), \
+                patch("hooks.TIME_WARNING_SECONDS", 90), \
+                patch("hooks.TIME_FINAL_WARNING_SECONDS", 30), \
+                patch("native_runtime.time.monotonic", side_effect=chain([0, 0, 101], repeat(101))):
             Runtime(tmp)._follow(session, server, lambda message: None)
         self.assertEqual(session.timeout_recoveries, 1)
         steers = [params for method, params in server.requests if method == "turn/steer"]

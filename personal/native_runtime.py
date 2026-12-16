@@ -34,17 +34,9 @@ CHECKPOINT_SECONDS = 2
 CHECKPOINT_GROWTH_START = 256 * 1024
 RPC_TIMEOUT = 25
 TURN_TIMEOUT = 90 * 60  # A deliberately long exploration can exceed half an hour; Stop still cancels sooner.
-TIMEOUT_EXTENSION = 30 * 60
-MAX_TIMEOUT_RECOVERIES = 2
-TIME_WARNING_SECONDS = 15 * 60
-TIME_FINAL_WARNING_SECONDS = 5 * 60
-TIMEOUT_WARNING = (
-    "Control Room timeout recovery: the previous turn reached the runtime time limit "
-    "and timed out. Continue from the work already in progress; do not restart from scratch "
-    "or discard existing work. Re-check the workspace and current state, finish the remaining "
-    "steps, and report a clear result. If the remaining context cannot finish the task, preserve "
-    "a structured checkpoint or handover instead of starting new work."
-)
+from hooks import (HookAction, HookBus, MAX_TIMEOUT_RECOVERIES, TIMEOUT_EXTENSION,
+                   TIMEOUT_WARNING, TIME_FINAL_WARNING_SECONDS, TIME_WARNING_SECONDS,
+                   time_budget_hook, time_warning, timeout_warning)
 CANCEL_TIMEOUT = 15
 SETUP_ERROR = (
     "Could not start the isolated runtime. Check that the runtime CLI, "
@@ -74,30 +66,6 @@ def _error_text(value):
                     return nested
         return ""
     return value if isinstance(value, str) else ""
-
-
-def timeout_warning(session):
-    """A recovery steer after the runtime turn timeout; keeps the model on its existing task."""
-    text = TIMEOUT_WARNING
-    sample = getattr(session, "context_sample", None)
-    if sample:
-        used, size, _ = sample
-        if type(used) is int and type(size) is int and size > 0 and used * 4 >= size * 3:
-            text += f" Context is at {used}/{size} tokens ({used * 100 // size}%): wrap up and checkpoint rather than starting new work."
-    return text
-
-
-def time_warning(session, remaining, level):
-    """A proactive steer before the runtime turn limit."""
-    minutes = "five minutes or less" if level >= 2 else "about fifteen minutes"
-    text = (f"Control Room time warning: {minutes} remain in this turn. Finish the current step and "
-            "checkpoint or report what remains; do not start new work or a long-running operation.")
-    sample = getattr(session, "context_sample", None)
-    if sample:
-        used, size, _ = sample
-        if type(used) is int and type(size) is int and size > 0 and used * 4 >= size * 3:
-            text += f" Context is also at {used}/{size} tokens ({used * 100 // size}%): preserve a handover now."
-    return text
 
 
 def _turn_error_message(turn, params):
@@ -470,6 +438,8 @@ class Runtime:
         self._plan = plan
         self._runtime_name = runtime_name
         self._runtime_id = runtime_id
+        self.hooks = HookBus()
+        self.hooks.on("turn.time", "time-budget", time_budget_hook)
 
     def _launch(self, session, command):
         profile = self._data_root / "native-profiles" / session.conversation
@@ -1147,6 +1117,7 @@ class Runtime:
                     session.plan_token = None
                     status = session.final_status or "cancelled"
                     self._finish_capture(session, status)
+                    self._clean_profile(session)
                     with self._lock:
                         session.plan_proxy = None
                         session.recall_url = None
@@ -1188,6 +1159,19 @@ class Runtime:
     def _delegation_records(self, session, state):
         """Subagent executions to record on this turn (ACP runtimes override)."""
         return []
+
+    _cleanup_kind = "native"
+
+    def _profile_path(self, session):
+        return self._data_root / "native-profiles" / session.conversation
+
+    def _clean_profile(self, session):
+        try:
+            from cleanup import clean_profile
+            clean_profile(self._profile_path(session), kind=self._cleanup_kind,
+                          keep_session=session.thread_id)
+        except OSError:
+            pass
 
     def _capture_delegations(self, session, records):
         """Capture subagent experiences into Mycelium (ACP runtimes override)."""
@@ -1302,34 +1286,35 @@ class Runtime:
             for rpc_id, decision in decisions:
                 server.send({"id": rpc_id, "result": {"decision": "accept" if decision == "approve" else "decline"}})
             now = time.monotonic()
-            if (session.interrupt_deadline is None and session.status == "running"
-                    and not session.closing and not session.ripcord_payload and not session.final_status
-                    and deadline > now):
-                remaining = deadline - now
-                level = (2 if remaining <= TIME_FINAL_WARNING_SECONDS else
-                         1 if remaining <= TIME_WARNING_SECONDS else 0)
-                if level > session.timeout_warned:
-                    session.timeout_warned = level
-                    warning = time_warning(session, remaining, level)
-                    session.emit("warning", message=warning, stage="time", remaining=round(max(0, remaining)))
+            actions = self.hooks.emit("turn.time", {
+                "session": session, "now": now, "deadline": deadline,
+                "warning_active": (session.interrupt_deadline is None and session.status == "running"
+                                   and not session.closing and not session.ripcord_payload
+                                   and not session.final_status),
+                "timed_out": (now > deadline or bool(session.interrupt_deadline
+                                                     and now > session.interrupt_deadline)),
+                "recoverable": (session.interrupt_deadline is None
+                                and session.timeout_recoveries < MAX_TIMEOUT_RECOVERIES
+                                and not session.closing and not session.ripcord_payload
+                                and not session.final_status),
+            })
+            for action in actions:
+                if action.kind == "warning":
+                    session.emit("warning", message=action.detail["message"], stage="time",
+                                 remaining=action.detail["remaining"])
                     rpc = server.request("turn/steer", {
                         "threadId": session.thread_id, "expectedTurnId": session.turn_id,
-                        "input": [{"type": "text", "text": warning}]})
-                    session.timeout_requests[rpc] = warning
-            if now > deadline or (session.interrupt_deadline and now > session.interrupt_deadline):
-                if (session.interrupt_deadline is None and session.timeout_recoveries < MAX_TIMEOUT_RECOVERIES
-                        and not session.closing and not session.ripcord_payload and not session.final_status):
-                    session.timeout_recoveries += 1
-                    warning = timeout_warning(session)
-                    session.emit("warning", message=warning, stage="timeout", recovery=session.timeout_recoveries)
+                        "input": [{"type": "text", "text": action.detail["message"]}]})
+                    session.timeout_requests[rpc] = action.detail["message"]
+                elif action.kind == "recover":
+                    session.emit("warning", message=action.detail["message"], stage="timeout",
+                                 recovery=action.detail["recovery"])
                     rpc = server.request("turn/steer", {
                         "threadId": session.thread_id, "expectedTurnId": session.turn_id,
-                        "input": [{"type": "text", "text": warning}]})
-                    session.timeout_requests[rpc] = warning
-                    deadline = now + TIMEOUT_EXTENSION
-                    session.turn_deadline = deadline
-                    session.timeout_warned = 0
-                else:
+                        "input": [{"type": "text", "text": action.detail["message"]}]})
+                    session.timeout_requests[rpc] = action.detail["message"]
+                    deadline = action.detail["deadline"]
+                elif action.kind == "timeout":
                     raise RuntimeError("The core turn timed out.")
             message = server.receive()
             if message is None:
