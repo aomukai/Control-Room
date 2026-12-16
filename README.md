@@ -105,6 +105,8 @@ To build a bundle from a development checkout, run:
 python3 tools/package.py --mycelium-source /path/to/Mycelium control-room.tar.gz
 ```
 
+The [Mycelium AI Memory Research](https://github.com/aomukai/Mycelium-AI-Memory-Research) repository documents the original research implementation. It is not a dependency of Control Room. Control Room ships with its own, newer Mycelium implementation. Do not install the research repository when setting up Control Room.
+
 Use Python 3.10+ (Linux or Windows), NumPy, local Monaco assets, and a compatible Mycelium CPU Store checkout as the storage dependency. Linux native agents additionally require Bubblewrap. The launcher discovers a sibling `Mycelium/`, `~/Ninereeds/Mycelium` or, on Windows, `%USERPROFILE%\Ninereeds\Mycelium`, and prefers its virtual environment. Use `--mycelium-source` or `CONTROL_ROOM_MYCELIUM_SOURCE` for a different checkout. `CONTROL_ROOM_PYTHON` selects an interpreter.
 
 From a fresh checkout, install the editor assets and the pinned Oh My Pi Workbench SDK. The SDK runs under Bun 1.4.4 or later. The standalone Linux `omp` executable also supplies Bun.
