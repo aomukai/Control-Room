@@ -22,6 +22,20 @@
     missing: "Registered mind, but its memory file is missing",
     invalid: "File could not be opened as a memory store",
   };
+  const createdFormat = new Intl.DateTimeFormat(undefined, { month: "long", year: "numeric" });
+
+  function mindMeta(mind) {
+    const parts = [];
+    if (Number.isFinite(mind.memoryCount)) {
+      const count = mind.memoryCount.toLocaleString();
+      parts.push(`${count} ${mind.memoryCount === 1 ? "memory" : "memories"}`);
+    }
+    if (mind.createdAt) {
+      const date = new Date(mind.createdAt);
+      if (Number.isFinite(date.getTime())) parts.push(`Created ${createdFormat.format(date)}`);
+    }
+    return parts.join(" · ");
+  }
 
   function itemInfo(name, meta) {
     const info = document.createElement("div");
@@ -62,7 +76,9 @@
       } else {
         actions.append(actionButton("Switch", () => requestSwitch(mind)));
       }
-      item.append(itemInfo(name, mind.id), actions);
+      const info = itemInfo(name, mindMeta(mind));
+      info.querySelector(".mind-item-meta").title = `Mind ID: ${mind.id}`;
+      item.append(info, actions);
       list.append(item);
     }
   }

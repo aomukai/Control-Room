@@ -38,6 +38,9 @@ class MindsTest(unittest.TestCase):
         self.assertEqual(self.library.personal_ai()["id"], self.scope)
         names = [item["identity"]["name"] for item in self.library.minds()]
         self.assertEqual(names, ["Alpha", "Work"])
+        work_row = next(item for item in self.library.minds() if item["id"] == work["id"])
+        self.assertEqual(work_row["memoryCount"], 0)
+        self.assertTrue(work_row["createdAt"])
         self.assertTrue((self.root / f"{work['id']}.sqlite3").is_file())
         with closing(sqlite3.connect(self.library.catalog)) as db:
             self.assertIsNotNone(db.execute(

@@ -368,11 +368,29 @@ class Library:
         active_id = active["id"] if active else None
         result = []
         for scope, _store_name, identity_id, identity_name in rows:
-            if not checked_database(self.root / f"{scope}.sqlite3").is_file():
+            path = checked_database(self.root / f"{scope}.sqlite3")
+            if not path.is_file():
                 continue
+            memory_count = 0
+            created_at = None
+            try:
+                with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as store:
+                    memory_count, earliest = store.execute(
+                        "SELECT COUNT(DISTINCT cluster), MIN(added_time) FROM memories"
+                    ).fetchone()
+                    memory_count = int(memory_count or 0)
+                    created_at = earliest
+            except sqlite3.Error:
+                pass
+            if created_at is None:
+                info = path.stat()
+                born = getattr(info, "st_birthtime", None) or info.st_ctime
+                created_at = datetime.fromtimestamp(born, timezone.utc).isoformat()
             result.append({
                 **self._scope_row(scope, identity_name, {"id": identity_id, "name": identity_name}),
                 "active": scope == active_id,
+                "memoryCount": memory_count,
+                "createdAt": created_at,
             })
         return result
 
