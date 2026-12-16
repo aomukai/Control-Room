@@ -68,7 +68,6 @@ function selectMycelium(mycelium) {
   applyWidgets();
   renderMode();
   window.setConversationMycelium?.(mycelium);
-  window.setWidgetMind?.(mycelium);
   document.dispatchEvent(new CustomEvent("mycelium-change", { detail: mycelium }));
   recall(view, draft.appliedQuery || "");
 }

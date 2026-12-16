@@ -4,7 +4,6 @@ const workspaceSelect = element("workspace-select");
 const workspaceStates = new Map();
 const workspaceSelectionKey = "control-room.selected-workspace";
 let workspaceView;
-let widgetSourceWorkspaceId;
 let monacoEditor;
 let changingEditor = false;
 let monacoLoading = false;
@@ -40,8 +39,6 @@ function setWorkspace() {
 }
 
 function fillWorkspaceOptions(workspaces) {
-  const sourceWorkspaces = workspaces.filter(({ controlRoomSource }) => controlRoomSource === true);
-  widgetSourceWorkspaceId = sourceWorkspaces.length === 1 ? sourceWorkspaces[0].id : undefined;
   const current = workspaceSelect.value;
   const none = document.createElement("option");
   none.value = "";

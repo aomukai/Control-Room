@@ -197,9 +197,8 @@ class Workspaces:
         return {"workspace": entry, "workspaces": self.list()}
 
     def list(self):
-        source = Path(__file__).resolve().parents[1]
         return [
-            {"id": key, "name": path.name, "controlRoomSource": path == source}
+            {"id": key, "name": path.name}
             for key, (path, _, _) in self.roots.items()
         ]
 

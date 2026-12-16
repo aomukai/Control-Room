@@ -1,7 +1,6 @@
 "use strict";
 
-// Shared markdown renderer for Control Room chat turns, widget notes and
-// previews. Supports headings, nested lists (including task items), tables,
+// Shared markdown renderer for Control Room chat turns and previews. Supports headings, nested lists (including task items), tables,
 // blockquotes, fenced code blocks, inline code, bold/italic/strikethrough,
 // links, images, horizontal rules and $…$ / $$…$$ math.
 //

@@ -277,7 +277,6 @@ dialog.sent-image-preview { max-width: 96vw; width: fit-content; padding: .5rem;
 @media (max-width: 60rem) { #explorer-panel { width: var(--explorer-pane-width, 185px); } }
 @media (max-width: 43rem) { #chat-resize { display: none; } #ide-native-slot #chat-panel { width: 100%; } }
 
-#workbench-chat-content > #workbench-widgets { flex: 1; min-width: 0; min-height: 0; overflow: auto; }
 #workbench-view { overflow: hidden; }
 @media (max-width: 43rem) {
   #workbench-view { overflow: auto; }

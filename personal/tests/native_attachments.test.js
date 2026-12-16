@@ -19,7 +19,7 @@ test("attachment-only follow-up keeps its upload through queue dispatch", async 
   };
   const dispatch = require("node:vm").runInNewContext(
     section("function turnRunning(", "async function steerNativeTurn") +
-    section('element("native-form").addEventListener("submit"', "async function startWidgetChat") +
+    section('element("native-form").addEventListener("submit"', "async function startNativeTurn") +
     "dispatchQueuedTurn", {
       nativeView: view, currentConversation: () => state, nativeMode: "chat-workbench",
       terminalStatuses: new Set(["completed"]), element: () => input, TextEncoder,
