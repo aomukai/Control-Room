@@ -25,6 +25,12 @@ class YoloSettingsTest(unittest.TestCase):
             self.assertFalse(sandbox_enabled(root))
             self.assertEqual(read_settings(root), {"yolo": False, "sandbox": False})
 
+    def test_toggling_yolo_preserves_existing_sandbox_setting(self):
+        with tempfile.TemporaryDirectory() as root:
+            write_settings(root, yolo=False, sandbox=False)
+            self.assertEqual(write_settings(root, yolo=True), {"yolo": True, "sandbox": False})
+            self.assertEqual(write_settings(root, yolo=False), {"yolo": False, "sandbox": False})
+
     def test_file_is_0600(self):
         with tempfile.TemporaryDirectory() as root:
             write_settings(root, yolo=True)

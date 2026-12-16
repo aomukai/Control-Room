@@ -62,8 +62,11 @@ def sandbox_enabled(data_root):
     return read_settings(data_root)["sandbox"] is True
 
 
-def write_settings(data_root, *, yolo, sandbox=True):
+def write_settings(data_root, *, yolo, sandbox=None):
     path = _path(data_root)
+    if sandbox is None:
+        # Preserve the operator's sandbox choice when a caller only toggles YOLO.
+        sandbox = read_settings(data_root)["sandbox"]
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = mkstemp(prefix=".agent-settings-", dir=path.parent)
     try:
