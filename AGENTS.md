@@ -1,5 +1,94 @@
 # Control Room
 
+## Agent setup runbook
+
+When a user asks you to install or set up Control Room, use this runbook. `README.md` is the product reference; this is the agent checklist. Prefer doing the commands yourself over handing the user a list of steps. Do not edit existing memory stores, rewrite the user's model configs, or write credentials into this repository.
+
+### 1. Check prerequisites
+
+- Linux is recommended; Windows supports chat, memory and the IDE interface, but native agent runtimes are Linux-only.
+- Python 3.10+ with `venv`, Node.js/npm, git, and network access for the first install.
+- For native agents in the IDE (Codex, Oh My Pi, OpenCode): Linux with Bubblewrap (`bwrap --version`). Install it if missing (`sudo apt install bubblewrap` on Debian/Ubuntu).
+- Oh My Pi Workbench also needs Bun 1.4.4+ or the standalone `omp` executable. OpenCode/Codex need their own CLI installed.
+
+### 2. Install the checkout
+
+```sh
+./setup.sh
+```
+
+This creates `.venv`, installs Python dependencies, and runs both `npm ci --ignore-scripts` commands. On Windows use `setup.bat` instead.
+
+Release bundles include the memory store at `dependencies/mycelium/`. A git clone does not; check for a sibling `../Mycelium` or `~/Ninereeds/Mycelium`, or pass `--mycelium-source /abs/path/to/Mycelium` to the launcher/service command (test with `test -f /path/Mycelium/mycelium/store.py`).
+
+### 3. Connect the user's model
+
+Choose the route that matches what the user already has.
+
+**Existing coding CLI (OpenCode, Oh My Pi, Codex, or another ACP v1 agent):** make sure its executable is on `PATH` so Control Room can discover it, or pass a runtime registry file with `--agent-runtimes /abs/path/agents.json`:
+
+```json
+[{"id":"opencode","name":"OpenCode","command":"opencode","args":["acp"]}]
+```
+
+If the CLI needs its own config file in the isolated profile, add a `settings` map to that entry using an absolute host path and a destination under `/profile/`:
+
+```json
+[{"id":"opencode","name":"OpenCode","command":"opencode","args":["acp"],
+  "settings":{"/profile/.config/opencode/opencode.json":"/home/me/.config/opencode/opencode.json"}}]
+```
+
+Each CLI runs with an isolated home per conversation; keep the original config file outside Control Room data.
+
+**Local or remote OpenAI-compatible server:** Control Room allows plain `http://` only for loopback (`127.0.0.1`, `localhost`, `::1`); remote endpoints must use `https://`. If the model server is on another machine and only speaks HTTP, create an SSH tunnel instead of exposing it:
+
+```sh
+ssh -fN -L 18081:127.0.0.1:8080 user@model-box
+```
+
+Then register `http://127.0.0.1:18081/v1` in **Settings → OpenAI-compatible providers**, with the key and model IDs. If using Oh My Pi and you want Control Room to start the tunnel on demand, map the same URL to a systemd user service in `~/.config/control-room/omp-tunnels.json`:
+
+```json
+{"http://127.0.0.1:18081/v1":"model-box-tunnel.service"}
+```
+
+**ChatGPT plan:** connect the account in the UI and choose a plan model on the core card.
+
+### 4. Start the service and pair the browser
+
+```sh
+./service.py install --workspace "$PWD" [--agent-runtimes /abs/path/agents.json] [--omp-model provider/model]
+./service.py open
+```
+
+- `--workspace` is repeatable; grant only folders the user wants editable. Never grant the Control Room data root.
+- `service.py` is the Linux systemd **user** service. For a one-off foreground session use `./run.sh --workspace "$PWD"`; on Windows use `./run.bat`.
+- `./service.py open` launches the paired browser; `./service.py open --print` prints the private pairing link if the browser is on another machine or you need to hand it to the user. After opening the link, bookmark `http://127.0.0.1:8765/`.
+- The server binds to loopback only. For a remote machine, reach it over an SSH tunnel rather than changing it to listen publicly.
+
+### 5. Create the mind and a core card
+
+Open the paired URL. Choose **Start a mind**, name the AI and select its first core. In the Workbench sidebar, **+ New core** creates a core card for another runtime/provider/model; conversation and coding can use separate cards. A core card is a frozen configuration: changing model settings requires a new card, and only its name can be renamed. Archive is a soft hide with provenance; never hard-delete cards.
+
+For an existing OpenCode/Oh My Pi/Codex CLI, select its CLI runtime when creating the card. For an OpenAI-compatible endpoint, select the saved provider and model. If the user's browser is unavailable to you, stop after pairing and give them the URL plus the exact UI choices; do not invent model IDs or paste secrets into a file.
+
+### 6. Verify and hand over
+
+- `./service.py status` shows the user service is active.
+- The paired browser loads `http://127.0.0.1:8765/` and can send a short test message that gets a reply.
+- Memory access is the one consent step that matters: when selecting a card whose memory lookups leave the machine, choose **OK** (and **Remember my choice** if the user wants it kept).
+- Tell the user: the bookmarkable URL, which core card was created, which workspace was granted, and where the private data root is (default `~/.local/share/control-room/personal`). Do not put the data root or credentials in a granted workspace or commit them.
+
+### Common failures
+
+- **“Use https for a remote endpoint, or a loopback http URL.”** The provider is not loopback. Use the SSH tunnel above and register the `127.0.0.1` URL.
+- **“Choose an available CLI runtime.”** The executable was not found or the runtime ID is wrong. Check `command -v opencode`, use an absolute `command` in `agents.json`, restart the service, or rescan **Settings → CLI runtimes**.
+- **“A turn is still active in this workspace.”** Control Room allows one native turn per workspace. Wait for it to finish; do not start a parallel turn in the same checkout.
+- **No memory lookups or repeated consent prompt.** Open the core card settings, check the memory-access decision, and remember it for that card/destination.
+- **Service inactive.** Run `journalctl --user -u control-room -n 100` and check port 8765 is free. Re-run `./service.py open` after clearing browser cookies or changing browser profiles.
+
+## Working on this repository
+
 The active application is in `personal/`. Start it with `./run.sh`. Keep the original Control Room Workbench, chat panes, core cards and Monaco shell as the frontend. Its shared stylesheet and icons come from `personal/public/original/`; the personal host supplies the active APIs.
 
 To create a Workbench widget, use the existing widget registry and lifecycle in `personal/public/widgets.js`. Register the widget alongside the built-ins so it appears in the picker. Put instance-specific state in its settings so the user's layout restores it when the site reopens. The running site serves frontend changes on refresh.
