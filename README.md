@@ -25,6 +25,8 @@ run.bat
 
 Choose **Start a mind**, give it a name, and choose its conversation core. You can enable background memory writing during setup or later in Settings. The IDE can use the conversation core when it supports coding, or you can choose a separate coding card. If you’re upgrading an installation that already has saved memory stores, choose which one to keep using, or explicitly start with empty memory. Setup runs once. Other historical stores stay on disk and outside the running mind. The Laboratory is a separate project.
 
+Click the mind-name pill to switch between minds; the **+** button beside it adds a new mind without switching. Each mind has its own memory store, conversations and receipts. Core cards, workspaces and provider connections are shared. Switching checks for leftover or broken memory stores on disk and offers Restore, Delete or Cancel before changing the active mind.
+
 To use the IDE, grant a workspace at launch. To use Trainbox Qwen4 through Oh My Pi, select the configured model on the same command line.
 
 ```sh

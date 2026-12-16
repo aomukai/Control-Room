@@ -15,6 +15,7 @@
     <script src="/vendor/highlight/highlight.min.js" defer></script>
     <script src="/markdown.js" defer></script>
     <script src="/app.js" defer></script>
+    <script src="/minds.js" defer></script>
     <script src="/attachments.js" defer></script>
     <script src="/memory-access.js" defer></script>
     <script src="/workspace.js" defer></script>
@@ -135,7 +136,12 @@
       <div class="pane-resize" id="explorer-resize" role="separator" aria-label="Resize Explorer" aria-orientation="vertical" tabindex="0" hidden></div>
       <main id="main-container">
         <header id="mind-titlebar" class="project-context-bar" hidden>
-          <h1 id="mind-brand" class="project-context-badge"></h1>
+          <div class="mind-titlebar-row">
+            <h1><button type="button" id="mind-brand" class="project-context-badge mind-switch" aria-haspopup="dialog" aria-controls="minds-dialog" title="Switch mind"></button></h1>
+            <button type="button" id="btn-new-mind" class="mind-add-button" title="New mind" aria-label="New mind">
+              <img src="/original/assets/icons/heroicons_outline/plus-circle.svg" alt="">
+            </button>
+          </div>
         </header>
         <div id="workspace" tabindex="-1">
           <div id="view-container">
@@ -744,6 +750,49 @@
         <button type="button" id="cli-browse-add" class="primary">Add CLI</button>
         <button type="button" id="cli-browse-cancel">Cancel</button>
       </div>
+    </dialog>
+    <dialog id="minds-dialog" aria-labelledby="minds-title">
+      <div class="minds-head">
+        <h2 id="minds-title">Minds</h2>
+        <button type="button" id="minds-close" class="minds-close" aria-label="Close">×</button>
+      </div>
+      <p class="status" id="minds-status" role="status"></p>
+      <p class="error" id="minds-error" role="alert"></p>
+      <ul id="minds-list" class="minds-list"></ul>
+    </dialog>
+    <dialog id="mind-add-dialog" aria-labelledby="mind-add-title">
+      <form id="mind-add-form">
+        <h2 id="mind-add-title">New mind</h2>
+        <label for="mind-add-name">Name</label>
+        <input id="mind-add-name" autocomplete="off" required>
+        <p class="error" id="mind-add-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button type="button" id="mind-add-cancel">Cancel</button>
+          <button type="submit" class="primary" id="mind-add-submit">Add mind</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="mind-anomalies-dialog" aria-labelledby="mind-anomalies-title">
+      <h2 id="mind-anomalies-title">Leftover memory stores found</h2>
+      <p id="mind-anomalies-description">Control Room found memory stores on disk that are not registered as minds. Resolve them before switching minds.</p>
+      <p class="error" id="mind-anomalies-error" role="alert"></p>
+      <ul id="mind-anomalies-list" class="minds-list"></ul>
+      <div class="dialog-actions">
+        <button type="button" id="mind-anomalies-cancel">Cancel</button>
+      </div>
+    </dialog>
+    <dialog id="mind-restore-dialog" aria-labelledby="mind-restore-title">
+      <form id="mind-restore-form">
+        <h2 id="mind-restore-title">Restore memory store</h2>
+        <p id="mind-restore-description"></p>
+        <label for="mind-restore-name">Name this mind</label>
+        <input id="mind-restore-name" autocomplete="off" required>
+        <p class="error" id="mind-restore-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button type="button" id="mind-restore-cancel">Cancel</button>
+          <button type="submit" class="primary" id="mind-restore-submit">Restore</button>
+        </div>
+      </form>
     </dialog>
   </body>
 </html>

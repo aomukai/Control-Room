@@ -33,6 +33,7 @@ async function request(path, { body, signal, method = body ? "POST" : "GET" } = 
     const error = new Error(detail.replace(/\bmycelium\b/gi, "mind").replace(/\bmycelia\b/gi, "minds"));
     error.serverMessage = detail;
     error.status = response.status;
+    error.data = data;
     throw error;
   }
   return data;

@@ -131,7 +131,29 @@ summary { cursor: pointer; }
 #app { height: 100dvh; }
 #workspace { display: flex; flex: 1; flex-direction: column; min-height: 0; }
 #mind-titlebar { padding: .55rem .9rem; background: var(--bg-medium); border-bottom: 1px solid var(--border-color); }
+#mind-titlebar h1 { margin: 0; }
+.mind-titlebar-row { display: flex; align-items: center; gap: .45rem; min-width: 0; }
 #mind-brand { font-size: 1rem; max-width: 100%; white-space: normal; }
+.mind-switch { cursor: pointer; font: inherit; }
+.mind-switch:hover, .mind-switch:focus-visible { border-color: var(--accent-color); color: var(--text-primary); }
+.mind-switch::after { content: "▾"; font-size: .8em; opacity: .85; }
+.mind-add-button { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; width: 1.7rem; height: 1.7rem; padding: 0; border: 0; border-radius: 50%; background: transparent; cursor: pointer; }
+.mind-add-button img { width: 1.15rem; height: 1.15rem; filter: invert(82%); }
+.mind-add-button:hover, .mind-add-button:focus-visible { background: rgba(255, 255, 255, .06); }
+.mind-add-button:hover img, .mind-add-button:focus-visible img { filter: invert(100%); }
+#minds-dialog, #mind-anomalies-dialog, #mind-restore-dialog, #mind-add-dialog { width: min(34rem, calc(100% - 2rem)); padding: 1.25rem; color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: .6rem; }
+#minds-dialog::backdrop, #mind-anomalies-dialog::backdrop, #mind-restore-dialog::backdrop, #mind-add-dialog::backdrop { background: rgba(0, 0, 0, .65); }
+.minds-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.minds-close { min-width: 2rem; }
+.minds-list { list-style: none; margin: .75rem 0; padding: 0; display: grid; gap: .5rem; max-height: 50vh; overflow: auto; }
+.mind-item { display: flex; align-items: center; justify-content: space-between; gap: .75rem; padding: .55rem .7rem; border: 1px solid var(--border); border-radius: .4rem; }
+.mind-item.current { border-color: var(--accent-color); }
+.mind-item-info { min-width: 0; display: grid; gap: .1rem; }
+.mind-item-name { overflow-wrap: anywhere; }
+.mind-item-meta { color: var(--muted); font-size: .8rem; overflow-wrap: anywhere; }
+.mind-item-actions { display: flex; gap: .5rem; flex-wrap: wrap; justify-content: end; }
+#mind-restore-dialog label, #mind-add-dialog label { display: block; margin-top: .75rem; }
+#mind-restore-dialog input, #mind-add-dialog input { width: 100%; margin-top: .25rem; }
 #btn-new-core.is-attention { animation: new-core-pulse 2.4s ease-in-out infinite; border-color: var(--accent-hover); }
 @keyframes new-core-pulse {
   0%, 100% { box-shadow: 0 0 0 0 rgba(14, 99, 156, 0), 0 0 0 rgba(14, 99, 156, 0); }
