@@ -137,9 +137,10 @@ summary { cursor: pointer; }
 .mind-switch { cursor: pointer; font: inherit; }
 .mind-switch:hover, .mind-switch:focus-visible { border-color: var(--accent-color); color: var(--text-primary); }
 .mind-switch::after { content: "▾"; font-size: .8em; opacity: .85; }
-.mind-add-button { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; width: 1.9rem; height: 1.9rem; padding: 0; border: 1px solid var(--border); border-radius: 999px; background: var(--bg-medium); cursor: pointer; }
-.mind-add-button img { width: 1rem; height: 1rem; }
-.mind-add-button:hover, .mind-add-button:focus-visible { border-color: var(--accent-color); }
+.mind-add-button { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; width: 1.7rem; height: 1.7rem; padding: 0; border: 0; border-radius: 50%; background: transparent; cursor: pointer; }
+.mind-add-button img { width: 1.15rem; height: 1.15rem; filter: invert(82%); }
+.mind-add-button:hover, .mind-add-button:focus-visible { background: rgba(255, 255, 255, .06); }
+.mind-add-button:hover img, .mind-add-button:focus-visible img { filter: invert(100%); }
 #minds-dialog, #mind-anomalies-dialog, #mind-restore-dialog, #mind-add-dialog { width: min(34rem, calc(100% - 2rem)); padding: 1.25rem; color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: .6rem; }
 #minds-dialog::backdrop, #mind-anomalies-dialog::backdrop, #mind-restore-dialog::backdrop, #mind-add-dialog::backdrop { background: rgba(0, 0, 0, .65); }
 .minds-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
