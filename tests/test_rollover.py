@@ -1,11 +1,13 @@
 """Run with PYTHONPATH=personal python -m unittest discover -s tests."""
 
 from collections import deque
+from pathlib import Path
 from threading import RLock
 import unittest
 from unittest.mock import Mock, patch
 
 from acp_runtime import ACPRuntime, OmpWorkbenchRuntime, SESSION_STEERING_METHOD
+from hooks import HookBus, time_budget_hook
 from native_runtime import _Session
 from rollover import MARKER, MAX_CHECKPOINT_BYTES, checkpoint
 
@@ -32,6 +34,12 @@ class AdaptiveTest(unittest.TestCase):
         cls = OmpWorkbenchRuntime if workbench else ACPRuntime
         runtime = cls.__new__(cls)
         runtime._lock = RLock()
+        runtime._data_root = Path('/nonexistent/control-room-rollover-test')
+        runtime._runtime_id = 'card'
+        runtime._runtime_name = 'Oh My Pi'
+        runtime._plan = None
+        runtime.hooks = HookBus()
+        runtime.hooks.on('turn.time', 'time-budget', time_budget_hook)
         runtime.config = {'id': 'card', 'family': 'oh-my-pi' if omp else 'other', 'args': ['acp']}
         session = _Session('turn', 'mind', 'workspace', '/project', 'chat', 'sid')
         session.rollover_enabled = enabled
