@@ -91,7 +91,7 @@ Under **CLI runtimes**, rescan for supported installations or register a custom 
 [{"id":"opencode","name":"OpenCode","command":"opencode","args":["acp"]}]
 ```
 
-Each CLI runs with an isolated home and a profile for that conversation. Optional `settings` map specific config files into paths under `/profile/`. A resumable ACP conversation requires the runtime’s session-load capability. Native agents receive turn-limited read-only memory tools; their availability also depends on the selected runtime’s MCP support. [OpenCode ACP](https://opencode.ai/docs/acp/) · [ACP session setup](https://agentclientprotocol.com/protocol/v1/session-setup)
+Each CLI runs with an isolated home and a profile for that conversation. Optional `settings` map specific config files into paths under `/profile/`. A resumable ACP conversation requires the runtime’s session-load capability. Native agents receive turn-limited read-only memory tools; their availability also depends on the selected runtime’s MCP support. Skills are disclosed progressively: the model sees a compact skill catalogue and reads a skill’s full instructions only when it needs them. Long IDE turns can check `time_left`, receive warnings before the runtime limit, and are steered back to their existing work with a 30-minute extension instead of failing at the timeout (up to two recoveries). [OpenCode ACP](https://opencode.ai/docs/acp/) · [ACP session setup](https://agentclientprotocol.com/protocol/v1/session-setup)
 
 To import a ChatGPT.com conversation, use **Import a ChatGPT conversation** in Workbench, choose an extracted export file and select the conversation. The app reads the active branch locally and accepts up to 2 MiB per imported conversation. A later export can append new messages. [ChatGPT exports](https://help.openai.com/en/articles/7260999-exporting-your-chatgpt-history-and-data)
 
@@ -114,7 +114,7 @@ npm ci --ignore-scripts
 npm ci --prefix personal/omp-sdk --ignore-scripts
 ```
 
-By default the private data root is `${XDG_DATA_HOME:-~/.local/share}/control-room/personal`. A full backup includes memory, transcripts, receipts, core cards, native profiles and account credentials. Stop Control Room before copying it. Restore into a separate owner-private directory and open it via `--data-root`. Ordinary workspace files and the separate Lab have their own backups.
+By default the private data root is `${XDG_DATA_HOME:-~/.local/share}/control-room/personal`. A full backup includes memory, conversation transcripts, receipts, core cards, resumable native profiles and account credentials. Stop Control Room before copying it. Runtime caches, extracted native binaries, logs and superseded session journals are disposable and are cleaned after each turn and at startup; the mind’s memory is the only long-term store that grows. Restore into a separate owner-private directory and open it via `--data-root`. Ordinary workspace files and the separate Lab have their own backups.
 
 The [architecture decision](docs/architecture/CONTINUITY.md) describes the current boundary between the working product and the research questions. The [original audit](docs/study/ASSESSMENT.md) documents the earlier design. The Workbench, widget dashboard, core cards, chat panels and IDE adapt the original Control Room interface to the personal backend. The live application is in `personal/` and loads its stylesheet and icon assets from `personal/public/original/`.
 
