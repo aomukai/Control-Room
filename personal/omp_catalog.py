@@ -25,6 +25,11 @@ PROFILE_FIELDS = ("baseUrl", "api", "auth")
 # OMP model roles a delegation binding may target (see core_presets.DELEGATION_ROLES).
 MODEL_ROLES = ("default", "smol", "slow", "plan", "commit", "task", "advisor", "tiny", "memory")
 DELEGATE_KEY_PREFIX = "OMP_DELEGATE_KEY_"
+# Subagent budgets written into every generated profile. OMP releases its own
+# execution slots when a task settles; a finite runtime cap and a small
+# concurrency ceiling keep a stuck or runaway delegation from holding one.
+TASK_MAX_CONCURRENCY = 4
+TASK_MAX_RUNTIME_MS = 30 * 60 * 1000
 
 
 # Oh My Pi keys its DeepSeek in-band ("DSML") recovery — the streaming markup
@@ -254,7 +259,9 @@ class OmpCatalog:
                     entry["auth"] = "none"
                 providers[pid] = entry
         serialized = json.dumps({"providers": providers}, sort_keys=True)
-        document = {"modelRoles": roles}
+        document = {"modelRoles": roles,
+                    "task": {"maxConcurrency": TASK_MAX_CONCURRENCY,
+                             "maxRuntimeMs": TASK_MAX_RUNTIME_MS}}
         profile_key = (selector, serialized, json.dumps(document, sort_keys=True))
         location = self.profiles.get(profile_key)
         if location is None:

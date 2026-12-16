@@ -28,6 +28,7 @@ from native_runtime import (Runtime, _AppServer, DISPLAY_MESSAGE_CHARS, MAX_EVEN
                             TIME_FINAL_WARNING_SECONDS, timeout_warning, time_warning,
                             CANCEL_TIMEOUT, TERMINAL)
 from runtime_discovery import RUNTIME_ID, RuntimeSettings, custom_row, discovered, executable
+from transcript import render_records, transcript_records
 
 # Mid-turn steering extension (claude-agent-acp / codex-acp; ACP spec proposal
 # `session/inject`, still open). Advertised via top-level `_meta.steering.supported`
@@ -399,7 +400,7 @@ class _OmpDelegations:
         raw = self._read_regular(artfd, jid + ".jsonl", 16 * 1024 * 1024)
         observed_session = None
         if raw is not None:
-            rows, text = [], []
+            rows = []
             for line in raw.split(b"\n"):
                 if not line.strip():
                     continue
@@ -408,35 +409,10 @@ class _OmpDelegations:
                 except ValueError:
                     continue
                 if isinstance(row, dict):
-                    if row.get("type") == "session" and isinstance(row.get("id"), str) and observed_session is None:
-                        observed_session = row["id"]
                     rows.append(row)
-            for row in rows:
-                if row.get("type") != "message":
-                    continue
-                msg = row.get("message")
-                if not isinstance(msg, dict):
-                    continue
-                content = msg.get("content")
-                pieces = []
-                if isinstance(content, list):
-                    for part in content:
-                        if not isinstance(part, dict):
-                            continue
-                        if part.get("type") == "text" and isinstance(part.get("text"), str):
-                            pieces.append(part["text"])
-                        elif part.get("type") == "toolCall":
-                            pieces.append(f"[tool call] {part.get('name') or 'tool'}")
-                joined = re.sub(r"\s+", " ", " ".join(pieces)).strip()
-                if not joined:
-                    continue
-                role = str(msg.get("role") or "")
-                label = {"assistant": "Assistant", "user": "User", "toolResult": "Tool result"}.get(role, role or "Message")
-                limit = 200 if role == "toolResult" else 600
-                if len(joined) > limit:
-                    joined = joined[:limit] + " …"
-                text.append(f"{label}: {joined}")
-            rendered = "\n".join(text)[: self.TRANSCRIPT_LIMIT]
+            observed_session, records = transcript_records(rows)
+            rendered = render_records(records, limit=self.TRANSCRIPT_LIMIT,
+                                      tool_limit=200, message_limit=600)
             if rendered:
                 return rendered, True, observed_session
         report = self._read_regular(artfd, jid + ".md", 1024 * 1024)
@@ -606,6 +582,11 @@ class ACPRuntime(Runtime):
     def _execution_metadata(self, provider, model, effort):
         return {"model": self.config.get("model"), "modelProvider": self.config.get("modelProvider"),
                 "effort": None}
+
+    _cleanup_kind = "acp"
+
+    def _profile_path(self, session):
+        return self._data_root / "acp-profiles" / self.config["id"] / session.conversation
 
     def _delegation_records(self, session, state):
         """Finalise this turn's subagent executions into delegation records.
@@ -1007,33 +988,38 @@ class ACPRuntime(Runtime):
                 meter = _OmpUsage(self._data_root, self.config["id"], session.conversation, session.thread_id)
             sample_at = 0
             while True:
-                if time.monotonic() >= deadline:
-                    if (session.interrupt_deadline is None and session.steering_supported
-                            and session.timeout_recoveries < MAX_TIMEOUT_RECOVERIES
-                            and not session.closing and not session.ripcord_payload and not session.final_status):
-                        session.timeout_recoveries += 1
-                        warning = timeout_warning(session)
-                        session.emit("warning", message=warning, stage="timeout",
-                                     recovery=session.timeout_recoveries)
-                        session.steers.append(warning)
-                        deadline = time.monotonic() + TIMEOUT_EXTENSION
-                        session.turn_deadline = deadline
-                        session.timeout_warned = 0
-                        continue
+                now = time.monotonic()
+                actions = self.hooks.emit("turn.time", {
+                    "session": session, "now": now, "deadline": deadline,
+                    "warning_active": (session.interrupt_deadline is None and session.steering_supported
+                                       and session.status == "running" and not session.closing
+                                       and not session.ripcord_payload and not session.final_status),
+                    "timed_out": now >= deadline,
+                    "recoverable": (session.interrupt_deadline is None and session.steering_supported
+                                    and session.timeout_recoveries < MAX_TIMEOUT_RECOVERIES
+                                    and not session.closing and not session.ripcord_payload
+                                    and not session.final_status),
+                })
+                recovered = timed_out = False
+                for action in actions:
+                    if action.kind == "warning":
+                        session.emit("warning", message=action.detail["message"], stage="time",
+                                     remaining=action.detail["remaining"])
+                        session.steers.append(action.detail["message"])
+                    elif action.kind == "recover":
+                        session.emit("warning", message=action.detail["message"], stage="timeout",
+                                     recovery=action.detail["recovery"])
+                        session.steers.append(action.detail["message"])
+                        deadline = action.detail["deadline"]
+                        recovered = True
+                    elif action.kind == "timeout":
+                        timed_out = True
+                if recovered:
+                    continue
+                if timed_out:
                     if session.interrupt_deadline is not None:
                         break
                     raise ValueError("The agent turn timed out.")
-                if (session.interrupt_deadline is None and session.steering_supported
-                        and session.status == "running" and not session.closing
-                        and not session.ripcord_payload and not session.final_status):
-                    remaining = deadline - time.monotonic()
-                    level = (2 if remaining <= TIME_FINAL_WARNING_SECONDS else
-                             1 if remaining <= TIME_WARNING_SECONDS else 0)
-                    if level > session.timeout_warned:
-                        session.timeout_warned = level
-                        warning = time_warning(session, remaining, level)
-                        session.emit("warning", message=warning, stage="time", remaining=round(max(0, remaining)))
-                        session.steers.append(warning)
                 if meter and time.monotonic() >= sample_at:
                     sample_at = time.monotonic() + 1
                     used = meter.sample()
@@ -1132,6 +1118,7 @@ class ACPRuntime(Runtime):
                     self._close_recall(session)
                 finally:
                     self._finish_capture(session, status)
+                    self._clean_profile(session)
                     session.plan_proxy = None
                     with self._lock:
                         session.recall_url = None
@@ -1185,6 +1172,10 @@ class OmpWorkbenchRuntime(ACPRuntime):
 
     _approval_supported = False
     _turn_error = "The core could not complete this chat turn. Check that the selected model and its endpoint are available."
+    _cleanup_kind = "workbench"
+
+    def _profile_path(self, session):
+        return self._data_root / "omp-sdk-profiles" / self._runtime_id / session.conversation
 
     def __init__(self, legacy):
         super().__init__(legacy._data_root, legacy._conversations, legacy.config)
@@ -1358,6 +1349,11 @@ class AgentRuntimes:
         }}
         self.lock = threading.RLock()
         self.temporary = TemporaryDirectory(prefix="control-room-agent-settings-")
+        try:
+            from cleanup import sweep_profiles
+            sweep_profiles(self.root)
+        except OSError:
+            pass
         self.custom = RuntimeSettings(self.root)
         self.delegations = delegates
         configs = json.loads(config_file.read_text()) if config_file else []

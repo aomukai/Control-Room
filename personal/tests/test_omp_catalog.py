@@ -76,6 +76,8 @@ class ConfiguredAgentRuntimeTest(unittest.TestCase):
         self.assertEqual(entry["models"][0]["id"], MODEL)
         config = json.loads(Path(row["settings"]["/profile/.omp/agent/config.yml"]).read_text())
         self.assertEqual(config["modelRoles"]["default"], f"{provider_id}/{MODEL}")
+        self.assertEqual(config["task"]["maxConcurrency"], 4)
+        self.assertEqual(config["task"]["maxRuntimeMs"], 30 * 60 * 1000)
 
     def test_keyless_provider_uses_auth_none(self):
         provider_id = self.providers.configure(

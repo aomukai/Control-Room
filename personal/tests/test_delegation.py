@@ -235,9 +235,14 @@ class OmpDelegationParserTest(unittest.TestCase):
         self._jsonl(self.dir / (self.stem + ".jsonl"), rows)
         self._jsonl(self.art / "Alpha.jsonl", [
             {"type": "session", "id": "aaaaaaaa-0000-0000-0000-000000000001"},
-            {"type": "message", "message": {"role": "user", "content": [{"type": "text", "text": "assignment"}]}},
-            {"type": "message", "message": {"role": "assistant", "content": [
+            {"type": "message", "id": "sys", "message": {"role": "system", "content": [
+                {"type": "text", "text": "SECRET SYSTEM PROMPT"}]}},
+            {"type": "message", "id": "u1", "message": {"role": "user", "content": [
+                {"type": "text", "text": "<system-reminder>hidden reminder</system-reminder> assignment"}]}},
+            {"type": "message", "id": "a1", "message": {"role": "assistant", "content": [
                 {"type": "text", "text": "found it"}, {"type": "toolCall", "name": "grep"}]}},
+            {"type": "message", "id": "a1", "message": {"role": "assistant", "content": [
+                {"type": "text", "text": "found it"}]}},
         ])
         (self.art / "Beta.md").write_text("final report text", encoding="utf-8")
 
@@ -259,6 +264,10 @@ class OmpDelegationParserTest(unittest.TestCase):
         self.assertTrue(alpha["transcript"])
         self.assertEqual(alpha["observedSessionId"], "aaaaaaaa-0000-0000-0000-000000000001")
         self.assertIn("Assistant: found it [tool call] grep", alpha["answer"])
+        self.assertIn("User: assignment", alpha["answer"])
+        self.assertNotIn("SECRET SYSTEM PROMPT", alpha["answer"])
+        self.assertNotIn("hidden reminder", alpha["answer"])
+        self.assertEqual(alpha["answer"].count("Assistant: found it"), 1)
         # Beta completed; its transcript is missing, so its final report is kept.
         self.assertEqual(beta["job"]["status"], "completed")
         self.assertFalse(beta["transcript"])
