@@ -6,7 +6,7 @@ import json
 import secrets
 import sqlite3
 import threading
-from typing import Callable, Optional, cast
+from typing import Any, Callable, Optional, cast
 
 from assistant_provider import memory_excerpts
 from memories import clean_text
@@ -113,6 +113,7 @@ class _TurnHTTPServer(ThreadingHTTPServer):
     ripcord: Optional[Callable[[dict], str]]
     context_status: Optional[Callable[[], dict]]
     time_left: Optional[Callable[[], dict]]
+    skills: Optional[Any]
     capability: bytes
 
 
@@ -190,9 +191,15 @@ class _MCPHandler(BaseHTTPRequestHandler):
                 catalogue += ({"name": "time_left", "description":
                                "Read time remaining in this turn before the runtime limit. No handoff.",
                                "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},)
+            if server.skills is not None:
+                catalogue += ({"name": "read_skill", "description": server.skills.tool_description(),
+                               "inputSchema": {"type": "object",
+                                               "properties": {"name": {"type": "string", "minLength": 1}},
+                                               "required": ["name"], "additionalProperties": False}},)
             result = {"tools": catalogue}
         elif method == "tools/call":
             handoff = params.get("name") == "ripcord"
+            skill_call = params.get("name") == "read_skill"
             try:
                 arguments = params.get("arguments", {})
                 if params.get("name") == "context_status":
@@ -203,6 +210,10 @@ class _MCPHandler(BaseHTTPRequestHandler):
                     if arguments != {} or server.time_left is None:
                         raise ValueError("Time remaining unavailable.")
                     text = json.dumps(server.time_left())
+                elif skill_call and server.skills is not None:
+                    if not isinstance(arguments, dict) or set(arguments) != {"name"}:
+                        raise ValueError("A skill name is required.")
+                    text = json.dumps(server.skills.read(arguments["name"]), ensure_ascii=False)
                 elif handoff and server.ripcord is not None:
                     text = server.ripcord(_handoff(arguments))
                 elif not handoff and server.tools is not None:
@@ -212,6 +223,7 @@ class _MCPHandler(BaseHTTPRequestHandler):
                 result = {"content": [{"type": "text", "text": text}]}
             except (ValueError, KeyError, RuntimeError, OSError, sqlite3.Error):
                 message = ("Ripcord unavailable or handoff rejected." if handoff else
+                           "The requested skill was unavailable." if skill_call else
                            "The requested memory lookup was unavailable.")
                 result = {"content": [{"type": "text", "text": message}],
                           "isError": True}
@@ -222,12 +234,13 @@ class _MCPHandler(BaseHTTPRequestHandler):
 
 
 class TurnRecallServer:
-    def __init__(self, tools, *, ripcord=None, context_status=None, time_left=None):
+    def __init__(self, tools, *, ripcord=None, context_status=None, time_left=None, skills=None):
         self._server = _TurnHTTPServer(("127.0.0.1", 0), _MCPHandler)
         self._server.tools = tools
         self._server.ripcord = ripcord
         self._server.context_status = context_status
         self._server.time_left = time_left
+        self._server.skills = skills
         path = "/" + secrets.token_urlsafe(32)
         self._server.capability = path.encode("ascii")
         self.url = f"http://127.0.0.1:{self._server.server_port}{path}"

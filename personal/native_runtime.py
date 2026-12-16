@@ -1156,6 +1156,7 @@ class Runtime:
     def _start_recall(self, session):
         if session.recall_enabled:
             from recall_tools import RecallTools, TurnRecallServer
+            from skills import SkillCatalog
 
             conversations = self._conversations
             permission = session.recall_permission
@@ -1168,12 +1169,14 @@ class Runtime:
                 ),
                 **({"permitted": permission} if permission else {}),
             )
+            skills = SkillCatalog.builtin(rollover=session.rollover_enabled)
             if session.rollover_enabled:
                 session.recall_server = TurnRecallServer(
                     tools, ripcord=lambda data: self._accept_ripcord(session, data),
-                    context_status=session.context_status, time_left=session.time_left)
+                    context_status=session.context_status, time_left=session.time_left, skills=skills)
             else:
-                session.recall_server = TurnRecallServer(tools, time_left=session.time_left)
+                session.recall_server = TurnRecallServer(
+                    tools, time_left=session.time_left, skills=skills)
             session.recall_url = session.recall_server.url
 
     @staticmethod
