@@ -2,7 +2,7 @@
 
 Name your personal AI and grow its memory through conversation. That name becomes the name of the interface and the speaker in chat. Control Room is the project name. A core card selects the model or coding CLI it uses. Changing cards preserves the mind and its memory. The IDE uses a separately granted workspace.
 
-Already using Codex, Claude Code, OpenCode or Pi? Give your coding agent this repository and ask it to set up Control Room. Try it with your existing models.
+Already using Codex, Claude Code, OpenCode or Pi? You can set up Control Room with the coding agent you already have: give it this repository, point it at [**AGENTS.md**](AGENTS.md), and ask it to set up Control Room. `AGENTS.md` is the agent setup runbook — prerequisites, installation, connecting your CLI or local endpoint, service setup, creating the mind and core cards, and verification. A plain instruction such as “Read AGENTS.md and set up Control Room for me” is enough.
 
 ## Start your mind
 
