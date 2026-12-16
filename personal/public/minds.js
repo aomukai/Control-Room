@@ -83,7 +83,7 @@
       actions.className = "mind-item-actions";
       if (mind.active) {
         const current = document.createElement("span");
-        current.className = "mind-item-meta";
+        current.className = "mind-item-current";
         current.textContent = "Current";
         actions.append(current);
       } else {
