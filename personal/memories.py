@@ -372,13 +372,22 @@ class Library:
             if not path.is_file():
                 continue
             memory_count = 0
+            generated_count = 0
+            conversation_count = 0
             created_at = None
             try:
                 with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as store:
-                    memory_count, earliest = store.execute(
-                        "SELECT COUNT(DISTINCT cluster), MIN(added_time) FROM memories"
-                    ).fetchone()
+                    memory_count, earliest, generated, conversation = store.execute("""
+                        SELECT COUNT(DISTINCT cluster), MIN(added_time),
+                               COUNT(DISTINCT CASE WHEN source='memory-processing'
+                                       OR source LIKE 'memory-processing/%' THEN cluster END),
+                               COUNT(DISTINCT CASE WHEN source='conversation'
+                                       OR source LIKE 'conversation/%' THEN cluster END)
+                        FROM memories
+                    """).fetchone()
                     memory_count = int(memory_count or 0)
+                    generated_count = int(generated or 0)
+                    conversation_count = int(conversation or 0)
                     created_at = earliest
             except sqlite3.Error:
                 pass
@@ -390,6 +399,11 @@ class Library:
                 **self._scope_row(scope, identity_name, {"id": identity_id, "name": identity_name}),
                 "active": scope == active_id,
                 "memoryCount": memory_count,
+                "memoryBreakdown": {
+                    "generated": generated_count,
+                    "conversation": conversation_count,
+                    "other": max(0, memory_count - generated_count - conversation_count),
+                },
                 "createdAt": created_at,
             })
         return result

@@ -22,13 +22,26 @@
     missing: "Registered mind, but its memory file is missing",
     invalid: "File could not be opened as a memory store",
   };
-  const createdFormat = new Intl.DateTimeFormat(undefined, { month: "long", year: "numeric" });
+  const createdFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "long" });
 
   function mindMeta(mind) {
     const parts = [];
     if (Number.isFinite(mind.memoryCount)) {
       const count = mind.memoryCount.toLocaleString();
-      parts.push(`${count} ${mind.memoryCount === 1 ? "memory" : "memories"}`);
+      let summary = `${count} ${mind.memoryCount === 1 ? "memory" : "memories"}`;
+      const breakdown = mind.memoryBreakdown || {};
+      const detail = [];
+      if (Number.isFinite(breakdown.generated) && breakdown.generated > 0) {
+        detail.push(`${breakdown.generated.toLocaleString()} generated`);
+      }
+      if (Number.isFinite(breakdown.conversation) && breakdown.conversation > 0) {
+        detail.push(`${breakdown.conversation.toLocaleString()} conversation`);
+      }
+      if (Number.isFinite(breakdown.other) && breakdown.other > 0) {
+        detail.push(`${breakdown.other.toLocaleString()} other`);
+      }
+      if (detail.length) summary += ` (${detail.join(" · ")})`;
+      parts.push(summary);
     }
     if (mind.createdAt) {
       const date = new Date(mind.createdAt);
