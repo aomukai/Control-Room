@@ -26,6 +26,11 @@
       "baseUrl": "https://opencode.ai/zen/go/v1"
     },
     {
+      "name": "OpenCode API",
+      "baseUrl": "https://opencode.ai/inference/openai/v1",
+      "note": "OpenCode Console pay-as-you-go inference. Needs an oc_sk_... Console API key; free-tier models work only inside OpenCode, so choose paid models here."
+    },
+    {
       "name": "Mistral AI",
       "baseUrl": "https://api.mistral.ai/openai/v1",
       "note": "Mistral's OpenAI-compatible endpoint. Some hosted models are available on the standard Mistral API instead."
