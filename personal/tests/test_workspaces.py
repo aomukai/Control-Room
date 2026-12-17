@@ -6,6 +6,7 @@ import unittest
 
 from memories import InputError
 from workspaces import Workspaces, browse
+from tests.support import symlinks_available
 
 
 class WorkspaceAddTest(unittest.TestCase):
@@ -50,6 +51,7 @@ class WorkspaceAddTest(unittest.TestCase):
             with self.assertRaises(InputError):
                 spaces.add(str(inside))
 
+    @unittest.skipUnless(symlinks_available(), "creating symlinks is not permitted")
     def test_add_rejects_non_canonical_path(self):
         with TemporaryDirectory() as directory:
             real = Path(directory) / "real"
@@ -62,6 +64,7 @@ class WorkspaceAddTest(unittest.TestCase):
 
 
 class BrowseTest(unittest.TestCase):
+    @unittest.skipUnless(symlinks_available(), "creating symlinks is not permitted")
     def test_browse_lists_visible_subfolders_only(self):
         with TemporaryDirectory() as directory:
             base = Path(directory)

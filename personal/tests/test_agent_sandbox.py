@@ -12,6 +12,7 @@ import unittest
 from agent_sandbox import (
     load_extra_mounts, resolve_mounts, sandbox_command, workspace_id_for,
 )
+from tests.support import symlinks_available
 
 
 class ExtraMountsConfigTest(unittest.TestCase):
@@ -25,6 +26,7 @@ class ExtraMountsConfigTest(unittest.TestCase):
         path.write_text(json.dumps(document))
         return path
 
+    @unittest.skipUnless(symlinks_available(), "creating symlinks is not permitted")
     def test_conversation_scratch_survives_fresh_sandboxes(self):
         import subprocess
         from unittest.mock import patch

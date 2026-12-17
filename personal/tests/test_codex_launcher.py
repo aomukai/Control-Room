@@ -1,12 +1,14 @@
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest import TestCase
+from unittest import TestCase, skipUnless
 from unittest.mock import patch
 from native_runtime import Runtime
+from tests.support import symlinks_available
 
 
 class Launcher(TestCase):
+    @skipUnless(symlinks_available(), "creating symlinks is not permitted")
     @patch('platform.machine', return_value='x86_64')
     def test_npm_and_explicit_binary(self, _):
         with TemporaryDirectory() as tmp:

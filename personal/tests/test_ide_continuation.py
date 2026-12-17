@@ -4,6 +4,7 @@ from unittest import TestCase, skipUnless
 from unittest.mock import Mock
 from time import monotonic, sleep
 from tests.test_native_workbench import SOURCE
+from tests.support import symlinks_available
 from conversations import Conversations
 from memories import Library
 from native_runtime import Runtime
@@ -11,6 +12,7 @@ from native_runtime import Runtime
 
 @skipUnless((SOURCE/'mycelium/store.py').is_file(), 'requires Mycelium')
 class IdeContinuation(TestCase):
+    @skipUnless(symlinks_available(), "creating symlinks is not permitted")
     def test_live_usage(self):
         from acp_runtime import _OmpUsage
         with TemporaryDirectory() as tmp:
