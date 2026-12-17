@@ -21,7 +21,7 @@ setup.bat
 run.bat
 ```
 
-`setup.bat` creates a Python virtual environment and installs the Python and npm dependencies (it needs Python 3.10+ and Node.js on `PATH`). `run.bat` starts the server the same way `run.sh` does. Native agent runtimes use Linux Bubblewrap and are Linux-only; the chat, memory and IDE surfaces work on Windows.
+`setup.bat` creates a Python virtual environment and installs the Python and npm dependencies (it needs Python 3.10+ and Node.js on `PATH`). `run.bat` starts the server the same way `run.sh` does. Sandboxed native agents require Linux Bubblewrap and are Linux-only. On Windows, or on Linux without Bubblewrap, the sandbox refuses to start; an operator can explicitly turn the sandbox off in **Settings → Agent execution** to run supported runtimes directly on the host. OpenCode is the initially supported direct runtime; other agent runtimes remain unavailable without Bubblewrap. Chat, memory and IDE surfaces work normally.
 
 Choose **Start a mind**, give it a name, and choose its conversation core. You can enable background memory writing during setup or later in Settings. The IDE can use the conversation core when it supports coding, or you can choose a separate coding card. If you’re upgrading an installation that already has saved memory stores, choose which one to keep using, or explicitly start with empty memory. Setup runs once. Other historical stores stay on disk and outside the running mind. The Laboratory is a separate project.
 
@@ -99,7 +99,7 @@ To import a ChatGPT.com conversation, use **Import a ChatGPT conversation** in W
 
 ## Installation and recovery
 
-For the Linux source bundle, download the [latest release](https://github.com/aomukai/Control-Room/releases/latest), unpack the archive and run `./setup.sh`, then `./run.sh`. For Windows, download the `-windows.zip` bundle and run `setup.bat` once (installs the Python and npm dependencies), then `run.bat`. Setup needs Python 3.10+ with venv, Node.js and npm, and network access to install the Python and JavaScript dependencies. The bundle includes the website, web server, remote worker and Mycelium CPU reader/writer. Install your chosen model runtime separately. Native agents on Linux require Bubblewrap. Use the service command above to keep the site running after login.
+For the Linux source bundle, download the [latest release](https://github.com/aomukai/Control-Room/releases/latest), unpack the archive and run `./setup.sh`, then `./run.sh`. For Windows, download the `-windows.zip` bundle and run `setup.bat` once (installs the Python and npm dependencies), then `run.bat`. Setup needs Python 3.10+ with venv, Node.js and npm, and network access to install the Python and JavaScript dependencies. The bundle includes the website, web server, remote worker and Mycelium CPU reader/writer. Install your chosen model runtime separately. Native agents on Linux require Bubblewrap; without it, sandboxed launch is refused unless the operator explicitly disables the sandbox for a supported direct runtime (OpenCode). Use the service command above to keep the site running after login.
 
 To build a bundle from a development checkout, run:
 

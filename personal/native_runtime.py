@@ -168,17 +168,40 @@ def _capture_text(text, *, token=None):
 class _AppServer:
     """One Codex connection with a bounded inbox and a single protocol owner."""
 
-    def __init__(self, argv, env):
+    def __init__(self, argv, env, *, cwd=None):
         self.inbox = queue.Queue(maxsize=16)
         self.stopped = threading.Event()
         self.next_id = 0
         self.process = subprocess.Popen(
-            argv, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            argv, env=env, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
         )
-        os.set_blocking(self.process.stdin.fileno(), False)
+        self._windows = sys.platform == "win32"
+        if self._windows:
+            # Windows select() only supports sockets, not stdio pipes. Keep the
+            # reader thread and write through a dedicated thread instead; the
+            # Linux nonblocking/select path below remains unchanged.
+            self._writes = queue.Queue()
+            self._writer = threading.Thread(target=self._write_windows, daemon=True)
+            self._writer.start()
+        else:
+            os.set_blocking(self.process.stdin.fileno(), False)
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
+
+    def _write_windows(self):
+        while True:
+            item = self._writes.get()
+            if item is None:
+                return
+            data, done, failure = item
+            try:
+                self.process.stdin.write(data)
+                self.process.stdin.flush()
+            except (OSError, ValueError) as error:
+                failure.append(error)
+            finally:
+                done.set()
 
     def _read(self):
         with self.process.stdout:
@@ -202,6 +225,15 @@ class _AppServer:
 
     def send(self, message):
         pending = memoryview(json.dumps(message, ensure_ascii=True).encode("ascii") + b"\n")
+        if self._windows:
+            done = threading.Event()
+            failure = []
+            self._writes.put((bytes(pending), done, failure))
+            if not done.wait(RPC_TIMEOUT):
+                raise RuntimeError("Writing to the runtime timed out.")
+            if failure:
+                raise RuntimeError("The runtime connection closed.") from failure[0]
+            return
         fd = self.process.stdin.fileno()
         deadline = time.monotonic() + RPC_TIMEOUT
         while pending:
@@ -258,6 +290,8 @@ class _AppServer:
                 self.process.wait()
         finally:
             self.stopped.set()
+            if self._windows:
+                self._writes.put(None)
 
 
 @dataclass

@@ -675,8 +675,13 @@ class Handler(BaseHTTPRequestHandler):
                 if self.command == "GET":
                     self.json(200, read_settings(root))
                 else:
-                    data = self.body((), ("yolo",))
-                    self.json(200, write_settings(root, yolo=bool(data.get("yolo"))))
+                    current = read_settings(root)
+                    data = self.body((), ("yolo", "sandbox"))
+                    self.json(200, write_settings(
+                        root,
+                        yolo=bool(data.get("yolo", current["yolo"])),
+                        sandbox=bool(data.get("sandbox", current["sandbox"])),
+                    ))
                 return
             progress = re.fullmatch(r"/api/simple-chat/activity/([a-f0-9-]{36})", target.path)
             if progress and self.command == "GET":

@@ -1627,7 +1627,34 @@ element("native-yolo").addEventListener("click", () => {
   window.setYolo(element("native-yolo").getAttribute("aria-pressed") !== "true").catch(() => {});
 });
 
-request("/api/agent-settings").then((settings) => renderYolo(settings.yolo)).catch(() => {});
+function renderSandbox(enabled) {
+  const box = element("agent-sandbox");
+  if (box) box.checked = enabled;
+}
+
+window.setSandbox = async (enabled) => {
+  try {
+    const settings = await request("/api/agent-settings", { body: { sandbox: enabled } });
+    renderSandbox(settings.sandbox);
+    show("agent-sandbox-error", "");
+    return settings.sandbox;
+  } catch (error) {
+    show("agent-sandbox-error", "Could not save the agent execution setting.");
+    throw error;
+  }
+};
+
+const sandboxBox = element("agent-sandbox");
+if (sandboxBox) {
+  sandboxBox.addEventListener("change", () => {
+    window.setSandbox(sandboxBox.checked).catch(() => {});
+  });
+}
+
+request("/api/agent-settings").then((settings) => {
+  renderYolo(settings.yolo);
+  renderSandbox(settings.sandbox !== false);
+}).catch(() => {});
 
 const activityExpandKey = "control-room.activity-expand";
 function applyActivityExpand(on) {

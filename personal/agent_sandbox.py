@@ -18,7 +18,7 @@ workspace would let a sandboxed agent grant itself mounts on a later turn.
 import json
 import os
 from hashlib import sha256
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shutil
 import sys
 
@@ -169,6 +169,146 @@ def resolve_mounts(workspace_id=None, *, data_root=None, path=None):
     if entry is None:
         return default
     return _entry(entry, config)
+
+
+DIRECT_HOST_RUNTIMES = frozenset({"opencode"})
+
+
+def execution_mode(data_root=None, runtime_id=None, *, platform=None, bwrap=None):
+    """Return how this host can launch an agent core.
+
+    ``"confined"`` and ``"trusted"`` are the existing Linux Bubblewrap paths:
+    trusted mode is the operator's explicit ``sandbox: false`` choice, still
+    using Bubblewrap for filesystem mapping. ``"direct"`` is the no-Bubblewrap
+    fallback, available only when the operator explicitly disabled the sandbox
+    and the runtime is supported (:data:`DIRECT_HOST_RUNTIMES`). A sandboxed
+    launch without Bubblewrap raises a platform-specific explanation instead.
+    """
+    from yolo import sandbox_enabled
+
+    platform = sys.platform if platform is None else platform
+    if platform == "linux":
+        bwrap = shutil.which("bwrap") if bwrap is None else bwrap
+    else:
+        # Bubblewrap is a Linux tool; other platforms cannot use it even if a
+        # similarly named executable happens to be present.
+        bwrap = None
+    confined = sandbox_enabled(data_root)
+    if bwrap:
+        return "confined" if confined else "trusted"
+    if confined:
+        if platform == "linux":
+            raise RuntimeError(
+                "Sandboxed agent runtimes require Linux Bubblewrap. Install Bubblewrap, "
+                "or explicitly disable the sandbox in Settings to run a supported runtime directly on the host."
+            )
+        raise RuntimeError(
+            "Sandboxed agent runtimes require Linux Bubblewrap and cannot run on this platform. "
+            "Explicitly disable the sandbox in Settings to run a supported runtime directly on the host."
+        )
+    if not runtime_id or runtime_id not in DIRECT_HOST_RUNTIMES:
+        raise RuntimeError(
+            "Direct host execution without Bubblewrap is supported only for OpenCode. "
+            "This runtime is unavailable on this platform."
+        )
+    return "direct"
+
+
+def direct_launch(profile, workspace, command, *, settings=(), env=None, platform=None):
+    """Prepare a direct host launch without Bubblewrap.
+
+    Used only for an explicitly sandbox-disabled, supported runtime. Copies
+    declared settings into the private conversation profile instead of binding
+    them, maps the profile/runtime/workspace paths for the host, and returns::
+
+        {"argv": [...], "env": {...}, "cwd": "...", "paths": {...}}
+
+    ``paths`` maps sandbox path names (``/profile/...``, ``/runtime/...`` and
+    ``/workspace``) to their host paths so callers can rewrite protocol values
+    such as an MCP stdio command or the ACP session working directory. The
+    returned environment is inherited from the host so Windows system settings
+    remain available, but HOME/USERPROFILE are private to the conversation and
+    temporary files stay under the profile.
+    """
+    platform = sys.platform if platform is None else platform
+    profile = Path(profile).resolve()
+    profile.mkdir(parents=True, exist_ok=True)
+    runtime = profile / ".control-room-runtime"
+    paths = {"/profile": str(profile)}
+
+    for source, target in settings:
+        if not isinstance(target, str):
+            raise RuntimeError("Unsupported sandbox path for direct execution.")
+        if target.startswith("/profile/"):
+            relative = target[len("/profile/"):]
+            destination = profile / relative
+        elif target.startswith("/runtime/"):
+            relative = target[len("/runtime/"):]
+            destination = runtime / relative
+        else:
+            raise RuntimeError(f"Unsupported sandbox path for direct execution: {target}")
+        parts = PurePosixPath(relative).parts
+        if not parts or any(part in ("", ".", "..") for part in parts):
+            raise RuntimeError(f"Unsafe direct execution settings path: {target}")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if destination.is_symlink():
+            raise RuntimeError("Unsafe direct execution settings path.")
+        shutil.copyfile(source, destination)
+        paths[target] = str(destination)
+
+    if workspace:
+        cwd = Path(workspace).resolve()
+        if not cwd.is_dir():
+            raise RuntimeError("The granted workspace is not available.")
+    else:
+        cwd = profile / "workspace"
+        cwd.mkdir(parents=True, exist_ok=True)
+    paths["/workspace"] = str(cwd)
+
+    binary = Path(command).resolve(strict=True)
+    argv = [str(binary)]
+    if platform == "win32" and binary.suffix.lower() in {".cmd", ".bat"}:
+        # npm installs a .cmd shim on Windows; Popen cannot execute it directly.
+        argv = [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", str(binary)]
+
+    environment = os.environ.copy()
+    if env:
+        environment.update({str(key): str(value) for key, value in env.items()})
+
+    def rewrite(value):
+        if value == "/profile":
+            return paths["/profile"]
+        if value == "/runtime":
+            return str(runtime)
+        if value in paths:
+            return paths[value]
+        if value.startswith("/profile/"):
+            return str(profile / value[len("/profile/"):])
+        if value.startswith("/runtime/"):
+            return str(runtime / value[len("/runtime/"):])
+        return value
+
+    for key, value in list(environment.items()):
+        if isinstance(value, str):
+            environment[key] = rewrite(value)
+
+    environment["HOME"] = str(profile)
+    environment["USERPROFILE"] = str(profile)
+    environment["XDG_CONFIG_HOME"] = str(profile / ".config")
+    environment["XDG_DATA_HOME"] = str(profile / ".local" / "share")
+    environment["XDG_CACHE_HOME"] = str(profile / ".cache")
+    environment["XDG_STATE_HOME"] = str(profile / ".local" / "state")
+    environment["PATH"] = os.environ.get("PATH", "")
+    if platform == "win32":
+        drive, tail = os.path.splitdrive(str(profile))
+        environment["HOMEDRIVE"] = drive
+        environment["HOMEPATH"] = tail
+    scratch = profile / "ide-tmp"
+    scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if scratch.is_symlink():
+        raise RuntimeError("Unsafe IDE scratch directory.")
+    environment["TEMP"] = environment["TMP"] = environment["TMPDIR"] = str(scratch)
+    return {"argv": argv, "env": environment, "cwd": str(cwd), "paths": paths}
 
 
 def sandbox_command(profile, workspace, command, target, *, settings=(),
