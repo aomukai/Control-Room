@@ -7,7 +7,7 @@ Run with PYTHONPATH=personal python3 -B -m pytest personal/tests -q.
 
 import unittest
 
-from acp_runtime import ACPRuntime, _split_inline_images, MAX_INLINE_IMAGE_BASE64
+from acp_runtime import ACPRuntime, OmpWorkbenchRuntime, _split_inline_images, MAX_INLINE_IMAGE_BASE64
 from native_runtime import _Session
 
 
@@ -62,7 +62,9 @@ class SplitInlineImagesTest(unittest.TestCase):
 
 class PromptPartsTest(unittest.TestCase):
     def _runtime(self):
-        return ACPRuntime.__new__(ACPRuntime)  # skip __init__ (no data root/db)
+        runtime = ACPRuntime.__new__(ACPRuntime)  # skip __init__ (no data root/db)
+        runtime.config = {}
+        return runtime
 
     def _session(self):
         session = _Session(
@@ -87,6 +89,46 @@ class PromptPartsTest(unittest.TestCase):
     def test_question_without_image_stays_text_only(self):
         parts = self._runtime()._prompt_parts(self._session(), "hello there", [])
         self.assertTrue(all(p["type"] == "text" for p in parts))
+
+
+class AttachmentGateTest(unittest.TestCase):
+    """``vision`` decides whether the image block is sent; a text-only model keeps
+    only the ``[attached image: …]`` note, so the attachment is announced, not lost."""
+
+    def _session(self):
+        session = _Session(
+            id="s1", mycelium="m1", workspace="w", path="/w",
+            conversation="c", thread_id="t1", status="running", started_turn=True,
+        )
+        session.identity_text = ""
+        session.editor_context = ""
+        return session
+
+    def _parts(self, runtime_class, config, question="see ![s](data:image/png;base64,ZZZZ)"):
+        runtime = runtime_class.__new__(runtime_class)  # skip __init__ (no data root/db)
+        runtime.config = config
+        return runtime._prompt_parts(self._session(), question, [])
+
+    def _assert_text_only(self, parts):
+        self.assertEqual([p["type"] for p in parts], ["text"])
+        self.assertIn("[attached image: image/png]", parts[0]["text"])
+        self.assertNotIn("ZZZZ", parts[0]["text"])
+
+    def _assert_image_sent(self, parts):
+        self.assertEqual([p["type"] for p in parts], ["text", "image"])
+        self.assertEqual(parts[1]["data"], "ZZZZ")
+        self.assertEqual(parts[1]["mimeType"], "image/png")
+
+    def test_each_prompt_builder_honors_the_gate(self):
+        for runtime_class in (ACPRuntime, OmpWorkbenchRuntime):
+            for config, check in (
+                ({"vision": False}, self._assert_text_only),
+                ({"vision": True}, self._assert_image_sent),
+                ({}, self._assert_image_sent),                # a plain custom CLI never declares vision
+                ({"vision": None}, self._assert_image_sent),  # an undecided model keeps the pixels
+            ):
+                with self.subTest(runtime=runtime_class.__name__, config=config):
+                    check(self._parts(runtime_class, config))
 
 
 if __name__ == "__main__":

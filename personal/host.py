@@ -375,9 +375,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "GET" and key is None:
                 self.json(200, store.status())
             elif self.command == "POST" and key is None:
-                self.json(201, store.configure(self.body(("name", "baseUrl"), ("apiKey", "models"))))
+                self.json(201, store.configure(self.body(("name", "baseUrl"), ("apiKey", "models", "vision"))))
             elif self.command == "PUT" and key is not None:
-                self.json(200, store.configure({**self.body(("name", "baseUrl"), ("apiKey", "models")), "id": key}))
+                self.json(200, store.configure({**self.body(("name", "baseUrl"), ("apiKey", "models", "vision")), "id": key}))
             elif self.command == "DELETE" and key is not None:
                 self.json(200, store.remove(key))
             else:

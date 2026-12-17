@@ -362,5 +362,36 @@ class DelegationBindingsTest(unittest.TestCase):
         self.assertEqual(self.presets.delegation_bindings(self.parent["id"]), {})
 
 
+class CardVisionTest(unittest.TestCase):
+    """A card reports whether its model reads images; a route the store does not own stays
+    undecided, so no warning is raised for a decision this store cannot make."""
+
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.store = OpenAICompatible(self.root)
+        self.presets = CorePresets(self.root, None, None, self.store)
+
+    def test_endpoint_card_reports_the_store_decision(self):
+        provider = self.store.configure(
+            {"name": "Local", "baseUrl": "http://127.0.0.1:18081/v1", "apiKey": "sk-local",
+             "models": ["qwen4-35b", "lfm3-1.7b"], "vision": {"lfm3-1.7b": True}})["id"]
+        sees = self.presets.create({"name": "Sees", "endpoint": provider, "model": "lfm3-1.7b"})
+        blind = self.presets.create({"name": "Blind", "endpoint": provider, "model": "qwen4-35b"})
+        self.assertIs(self.presets.lookup(sees["id"])["vision"], True)
+        self.assertIs(self.presets.lookup(blind["id"])["vision"], False)
+
+    def test_undecided_routes_report_no_vision_decision(self):
+        cli_only = self.presets.create({"name": "CLI Only", "cli": "oh-my-pi"})
+        self.assertIsNone(self.presets.lookup(cli_only["id"])["vision"])
+        provider = self.store.configure(
+            {"name": "Local", "baseUrl": "http://127.0.0.1:18081/v1", "apiKey": "sk-local",
+             "models": ["qwen4-35b"]})["id"]
+        card = self.presets.create({"name": "Removed Endpoint", "endpoint": provider, "model": "qwen4-35b"})
+        self.store.remove(provider)
+        self.assertIsNone(self.presets.lookup(card["id"])["vision"])
+
+
 if __name__ == "__main__":
     unittest.main()

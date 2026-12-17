@@ -83,6 +83,31 @@ function renderNativeProviderControls() {
   model.value = "";  // plan models are disabled; Codex uses its own config
   model.title = "Select your model — unavailable with Codex: set your model configuration inside Codex.";
   element("native-plan-control").hidden = runtime.value !== "codex" || !planModels.length;
+  renderAttachmentWarning();
+}
+
+// The runtime this turn will actually route through: a card route in the IDE uses
+// the card's CLI, everything else the runtime picker.
+function nativeTurnRuntimeId() {
+  const preset = window.activeCorePreset?.(nativeMode);
+  return nativeMode === "files-view" && workspaceView && preset
+    ? preset.cli
+    : element("native-runtime").value;
+}
+
+// Announce an attached image the routed model cannot read, so it is sent as a note
+// instead of pixels and never silently dropped. A card with a stored endpoint owns
+// the decision; the runtime row speaks for the CLI/plan routes the store does not
+// model.
+function renderAttachmentWarning() {
+  const preset = window.activeCorePreset?.(nativeMode);
+  const runtime = runtimeOptions.find(({ id }) => id === nativeTurnRuntimeId());
+  const vision = typeof preset?.vision === "boolean" ? preset.vision : runtime?.vision;
+  const warning = vision === false && nativeAttachments.items.some((item) => item.kind === "image")
+    ? "This model is set to text only, so the attached image is described as a note, not sent as pixels. Set image support under Settings → OpenAI-compatible providers."
+    : "";
+  show("native-attachment-warning", warning);
+  element("native-attachment-warning").hidden = !warning;
 }
 
 function renderRuntimeRegistry() {
@@ -431,6 +456,7 @@ function changeNativeScope() {
     show("native-status");
     show("native-error");
     show("native-capture");
+    renderAttachmentWarning();
     return;
   }
 
@@ -477,6 +503,7 @@ function changeNativeScope() {
   element("native-panel").hidden = false;
   if (!isWorkbenchChat) layoutNativeFields(true);
   renderNativeScope();
+  renderAttachmentWarning();
   nativeView.historyTask = loadNativeHistory(nativeView);
   if (!currentConversation().needsTranscript) pollNative(nativeView);
 }
@@ -765,6 +792,7 @@ function syncNativeElapsedTimer() {
 }
 
 new MutationObserver(() => {
+  renderAttachmentWarning();
   const state = nativeView && currentConversation();
   if (state && turnRunning(state)) refreshNativeControls(state);
 }).observe(element("native-chips"), { childList: true });

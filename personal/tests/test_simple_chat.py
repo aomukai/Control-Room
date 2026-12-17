@@ -142,7 +142,8 @@ class SimpleChatTest(unittest.TestCase):
         self.provider = EchoProvider()
         self.addCleanup(self.provider.close)
         self.provider_id = self.store.configure(
-            {"name": "Local", "baseUrl": self.provider.base_url, "apiKey": "sk-test"})["id"]
+            {"name": "Local", "baseUrl": self.provider.base_url, "apiKey": "sk-test",
+             "models": [MODEL], "vision": {MODEL: True}})["id"]
         self.card = {"id": CARD, "name": "Chatty", "endpoint": self.provider_id,
                      "model": MODEL, "cli": None, "runtimeId": self.provider_id,
                      "provider": "openai-compatible", "internet": False, "effort": None}
@@ -248,6 +249,23 @@ class SimpleChatTest(unittest.TestCase):
         url = user["content"][1]["image_url"]["url"]
         self.assertTrue(url.startswith("data:image/png;base64,"))
         self.assertTrue(url.endswith(png))
+
+    def test_text_only_model_withholds_the_image_and_announces_it(self):
+        import base64
+        png = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 48).decode()
+        self.store.configure({"id": self.provider_id, "name": "Local", "baseUrl": self.provider.base_url,
+                              "models": [MODEL], "vision": {MODEL: False}})
+        result = self.service.turn(SCOPE, {
+            "presetId": CARD, "question": "what is this?",
+            "files": [{"name": "shot.png", "mime": "image/png", "data": png}],
+        })
+        body = self.provider.requests[-1][2]
+        # The base64 never reaches a model that cannot read it; the message stays text.
+        self.assertNotIn(png, json.dumps(body))
+        self.assertNotIn("image_url", json.dumps(body))
+        user = [m for m in body["messages"] if m["role"] == "user"][-1]
+        self.assertEqual(user["content"], "what is this?")
+        self.assertIn("text only", result["attachmentNotice"])
 
     def test_text_attachment_still_injected_as_text(self):
         self.service.turn(SCOPE, {

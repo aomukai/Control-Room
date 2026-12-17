@@ -12,6 +12,11 @@ model then becomes a selectable Oh My Pi **agent runtime** (see ``omp_catalog.py
 runtime is launched against the provider's base URL, and the stored key is injected into
 the sandboxed process environment under ``OMP_PROVIDER_KEY`` (never written to a profile
 file). A provider without ``models`` is used only for memory processing.
+
+Whether a declared model reads images is recorded per model: ``vision`` holds the
+operator's explicit override from Settings, ``detected_vision`` the last value read from
+the endpoint's own catalogue. ``vision_for`` resolves the two, defaulting to text-only so
+a dropped attachment is never invisible (see ``omp_catalog.py``).
 """
 
 import json
@@ -35,6 +40,47 @@ MAX_MODELS = 64
 ID = re.compile(r"[a-f0-9]{32}")
 MODEL = re.compile(r"[A-Za-z0-9._:/-]{1,128}")
 LOOPBACK = ("localhost", "127.0.0.1", "::1")
+# Per-provider entry keys: the operator's vision override and the catalogue-detected one.
+ENTRY_FIELDS = ("name", "base_url", "api_key", "models", "vision", "detected_vision")
+
+
+def vision_for(entry, model_id):
+    """Whether a declared model reads images: override, else detected, else text-only.
+
+    An unlisted or unknown model is treated as text-only. Assuming vision would send an
+    image block a text-only endpoint cannot accept; assuming text-only merely omits the
+    pixels, and the caller warns the user instead of silently discarding them.
+    """
+    if not isinstance(entry, dict) or not isinstance(model_id, str):
+        return False
+    override = (entry.get("vision") or {}).get(model_id)
+    if isinstance(override, bool):
+        return override
+    return (entry.get("detected_vision") or {}).get(model_id) is True
+
+
+def _valid_vision_map(value, models):
+    if not isinstance(value, dict) or len(value) > MAX_MODELS:
+        return False
+    return all(isinstance(key, str) and MODEL.fullmatch(key) is not None and key in models
+               and isinstance(flag, bool) for key, flag in value.items())
+
+
+def _row_vision(row):
+    """Image support from one catalogue row, or None when the row does not say.
+
+    OpenRouter reports ``architecture.input_modalities`` / ``architecture.modality``;
+    some OpenAI-compatible servers report a top-level ``input_modalities`` / ``modality``.
+    """
+    architecture = row.get("architecture")
+    modalities = architecture.get("input_modalities") if isinstance(architecture, dict) else None
+    modalities = row.get("input_modalities", modalities)
+    if isinstance(modalities, list):
+        return "image" in modalities
+    modality = row.get("modality") or (architecture.get("modality") if isinstance(architecture, dict) else None)
+    if isinstance(modality, str):
+        return "image" in modality
+    return None
 
 
 class OpenAICompatible:
@@ -81,13 +127,17 @@ class OpenAICompatible:
         for provider_id, entry in providers.items():
             if not isinstance(provider_id, str) or ID.fullmatch(provider_id) is None:
                 return False
-            if not isinstance(entry, dict) or set(entry) - {"name", "base_url", "api_key", "models"}:
+            if not isinstance(entry, dict) or set(entry) - set(ENTRY_FIELDS):
                 return False
             if not all(isinstance(entry.get(field), str) for field in ("name", "base_url", "api_key")):
                 return False
             models = entry.get("models", [])
             if (not isinstance(models, list) or len(models) > MAX_MODELS
                     or not all(isinstance(model, str) and MODEL.fullmatch(model) for model in models)):
+                return False
+            if not _valid_vision_map(entry.get("vision", {}), models):
+                return False
+            if not _valid_vision_map(entry.get("detected_vision", {}), models):
                 return False
         return True
 
@@ -168,6 +218,18 @@ class OpenAICompatible:
         return result
 
     @staticmethod
+    def check_vision(value, models):
+        """Validate an operator's per-model vision override against the declared models."""
+        if not isinstance(value, dict) or len(value) > MAX_MODELS:
+            raise InputError("Model vision overrides must be a map of declared model IDs to true or false.")
+        result = {}
+        for model, flag in value.items():
+            if not isinstance(model, str) or model not in models or not isinstance(flag, bool):
+                raise InputError("A vision override must name a declared model ID and be true or false.")
+            result[model] = flag
+        return result
+
+    @staticmethod
     def _key(provider_id):
         if not isinstance(provider_id, str) or ID.fullmatch(provider_id) is None:
             raise InputError("Choose a saved OpenAI-compatible provider.")
@@ -183,7 +245,9 @@ class OpenAICompatible:
     @staticmethod
     def _public(provider_id, entry):
         return {"id": provider_id, "name": entry["name"], "baseUrl": entry["base_url"],
-                "hasKey": bool(entry["api_key"]), "models": list(entry.get("models", []))}
+                "hasKey": bool(entry["api_key"]), "models": list(entry.get("models", [])),
+                "vision": dict(entry.get("vision") or {}),
+                "detected_vision": dict(entry.get("detected_vision") or {})}
 
     def list(self):
         with self._lock:
@@ -200,9 +264,27 @@ class OpenAICompatible:
         return self._public(provider_id, entry)
 
     def discover_models(self, provider_id):
-        """Read a saved endpoint's catalog without saving models or exposing its key."""
-        entry = self._entry(self._key(provider_id))
-        return self._discover_catalog(entry["base_url"], entry["api_key"], saved=True)
+        """Read a saved endpoint's catalog and record what it reports about image input.
+
+        The catalogue is the source of ``detected_vision`` for this provider's declared
+        models; the rows are returned unchanged for the Settings picker. The key is never
+        exposed and the model list is never overwritten.
+        """
+        provider_id = self._key(provider_id)
+        entry = self._entry(provider_id)
+        rows = self._discover_catalog(entry["base_url"], entry["api_key"], saved=True)
+        models = entry.get("models", [])
+        detected = {row["id"]: row["vision"] for row in rows
+                    if isinstance(row.get("vision"), bool) and row["id"] in models}
+        current = {model: flag for model, flag in (entry.get("detected_vision") or {}).items() if model in models}
+        if detected != current:
+            with self._lock:
+                providers = dict(self._data["providers"])
+                stored = dict(providers[provider_id])
+                stored["detected_vision"] = detected
+                providers[provider_id] = stored
+                self._save({"version": 2, "providers": providers})
+        return rows
 
     def preview_models(self, base_url, api_key=None):
         """Discover a draft URL using only the explicitly supplied credential."""
@@ -242,14 +324,29 @@ class OpenAICompatible:
         rows = payload.get("data", payload.get("models")) if isinstance(payload, dict) else None
         if not isinstance(rows, list):
             raise InputError("The endpoint did not return a model list.")
-        models = (row.get("id") if isinstance(row, dict) else row for row in rows)
-        return list(dict.fromkeys(model for model in models if isinstance(model, str) and MODEL.fullmatch(model)))
+        catalog = {}
+        for row in rows:
+            if isinstance(row, dict):
+                model_id, name, vision = row.get("id"), row.get("name"), _row_vision(row)
+            else:
+                model_id, name, vision = row, None, None
+            if not isinstance(model_id, str) or MODEL.fullmatch(model_id) is None:
+                continue
+            known = catalog.get(model_id)
+            if known is None:
+                catalog[model_id] = {"id": model_id, "name": name if isinstance(name, str) and name else model_id,
+                                     "vision": vision}
+            elif known["vision"] is None and vision is not None:
+                known["vision"] = vision
+                if isinstance(name, str) and name and known["name"] == model_id:
+                    known["name"] = name
+        return list(catalog.values())
 
     def label(self, provider_id):
         return self._entry(self._key(provider_id))["name"]
 
     def configure(self, body):
-        if not isinstance(body, dict) or body.keys() - {"id", "name", "baseUrl", "apiKey", "models"}:
+        if not isinstance(body, dict) or body.keys() - {"id", "name", "baseUrl", "apiKey", "models", "vision"}:
             raise InputError("Provide a provider name and base URL.")
         if "name" not in body or "baseUrl" not in body:
             raise InputError("Provide a provider name and base URL.")
@@ -268,7 +365,15 @@ class OpenAICompatible:
             models = list(existing["models"]) if existing is not None else []
         else:
             models = self.check_models(body["models"])
-        entry = {"name": name, "base_url": base_url, "api_key": api_key, "models": models}
+        if body.get("vision") is None:
+            vision = ({model: flag for model, flag in (existing.get("vision") or {}).items() if model in models}
+                      if existing is not None else {})
+        else:
+            vision = self.check_vision(body["vision"], models)
+        detected = ({model: flag for model, flag in (existing.get("detected_vision") or {}).items() if model in models}
+                    if existing is not None else {})
+        entry = {"name": name, "base_url": base_url, "api_key": api_key, "models": models,
+                 "vision": vision, "detected_vision": detected}
         with self._lock:
             providers = dict(self._data["providers"])
             if existing is None:
@@ -317,7 +422,11 @@ class OpenAICompatible:
                 models = [model for model in entry.get("models", []) if MODEL.fullmatch(model)]
                 if models:
                     rows.append({"id": provider_id, "name": entry["name"],
-                                 "baseUrl": entry["base_url"], "models": models})
+                                 "baseUrl": entry["base_url"], "models": models,
+                                 "vision": {model: flag for model, flag in (entry.get("vision") or {}).items()
+                                            if model in models},
+                                 "detected_vision": {model: flag for model, flag in (entry.get("detected_vision") or {}).items()
+                                                     if model in models}})
             return rows
 
     def key_for(self, provider_id):

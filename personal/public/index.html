@@ -424,6 +424,11 @@
                     <textarea id="openai-provider-models" rows="2" autocomplete="off" spellcheck="false"
                               placeholder="deepseek/deepseek-v4.1-flash"></textarea>
                     <p class="status">One model ID per line. Each becomes a selectable Oh My Pi agent runtime. Leave empty to use this provider only for memory.</p>
+                    <div id="openai-provider-vision" hidden>
+                      <p class="status">Image support per model. Auto follows what the endpoint reports; Always and Never override it. A text-only model is sent text only, and an attached image is announced rather than silently dropped.</p>
+                      <ul id="openai-provider-vision-list" class="runtime-list"></ul>
+                      <button type="button" id="openai-provider-detect" class="link-button" hidden>Detect image support</button>
+                    </div>
                     <div class="actions">
                       <button type="submit" id="openai-provider-save">Add provider</button>
                       <button type="button" id="openai-provider-cancel" hidden>Cancel</button>
@@ -639,6 +644,7 @@
                     <label class="sr-only" id="native-question-label" for="native-question">Message</label>
                     <textarea id="native-question" aria-describedby="native-capture" placeholder="Write a message…" name="question" rows="3"></textarea>
                     <div class="attachment-chips" id="native-chips" aria-live="polite"></div>
+                    <p class="status" id="native-attachment-warning" role="status" hidden></p>
                     <div class="chat-input-actions">
                       <button type="button" class="attach-btn" id="native-attach" title="Attach files" aria-label="Attach files">
                         <img src="/original/assets/icons/heroicons_outline/paper-clip.svg" alt="">
@@ -690,6 +696,7 @@
                 <label class="sr-only" id="simple-chat-question-label" for="simple-chat-question">Message</label>
                 <textarea id="simple-chat-question" placeholder="Write a message…" name="question" rows="3" aria-describedby="simple-chat-status"></textarea>
                 <div class="attachment-chips" id="simple-chat-chips" aria-live="polite" hidden></div>
+                <p class="status" id="simple-chat-attachment-warning" role="status" hidden></p>
                 <div class="chat-input-actions">
                   <button type="button" class="attach-btn" id="simple-chat-attach" title="Attach files" aria-label="Attach files">
                     <img src="/original/assets/icons/heroicons_outline/paper-clip.svg" alt="">

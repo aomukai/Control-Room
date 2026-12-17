@@ -205,5 +205,42 @@ class ConfiguredAgentRuntimeTest(unittest.TestCase):
         self.assertEqual(metadata["delegations"]["task"]["delegateId"], second)
 
 
+    def test_image_input_follows_the_store_never_assumed(self):
+        provider_id = self.providers.configure(
+            {"name": "OpenRouter", "baseUrl": "https://openrouter.ai/api/v1", "apiKey": "sk-or-secret",
+             "models": [MODEL, "z-ai/glm-4.6"], "vision": {MODEL: True}})["id"]
+        catalog = OmpCatalog([], str(self.tmp), self.providers)
+        rows = catalog.read()
+        self.assertEqual(len(rows), 2)
+        by_id = {}
+        for row, metadata in rows:
+            document = json.loads(Path(row["settings"]["/profile/.omp/agent/models.yml"]).read_text())
+            for model in document["providers"][provider_id]["models"]:
+                by_id[model["id"]] = (model, metadata)
+        # The overridden model gets images; an untouched model stays text-only, and the
+        # runtime metadata reports the same answer so a dropped image can be announced.
+        self.assertEqual(by_id[MODEL][0]["input"], ["text", "image"])
+        self.assertTrue(by_id[MODEL][1]["vision"])
+        self.assertEqual(by_id["z-ai/glm-4.6"][0]["input"], ["text"])
+        self.assertFalse(by_id["z-ai/glm-4.6"][1]["vision"])
+
+    def test_delegate_model_image_input_follows_its_own_provider(self):
+        main_id = self.providers.configure(
+            {"name": "Local Qwen", "baseUrl": "http://127.0.0.1:18081/v1",
+             "models": ["qwen4-35b"]})["id"]
+        sub_id = self.providers.configure(
+            {"name": "Local LFM3", "baseUrl": "http://127.0.0.1:18090/v1", "apiKey": "sk-lfm-secret",
+             "models": ["lfm3-1.7b"], "vision": {"lfm3-1.7b": True}})["id"]
+        delegate_id = "d" * 32
+        bindings = {"smol": {"endpoint": sub_id, "model": "lfm3-1.7b",
+                             "delegateId": delegate_id, "delegateName": "LFM3"}}
+        catalog = OmpCatalog([], str(self.tmp), self.providers,
+                             delegations=lambda card_id: bindings if card_id == "c" * 32 else {})
+        row, _metadata = catalog.card_profile(main_id, "qwen4-35b", card_id="c" * 32)
+        document = json.loads(Path(row["settings"]["/profile/.omp/agent/models.yml"]).read_text())
+        self.assertEqual(document["providers"][main_id]["models"][0]["input"], ["text"])
+        self.assertEqual(document["providers"]["card-" + delegate_id]["models"][0]["input"], ["text", "image"])
+
+
 if __name__ == "__main__":
     unittest.main()

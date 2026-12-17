@@ -194,6 +194,21 @@ class WorkspaceCards(TestCase):
         handler.dispatch()
         handler.native.assert_called_once()
 
+    def test_card_vision_follows_the_provider_store(self):
+        provider = self.endpoint['id']
+        self.providers.configure({'id': provider, 'name': 'Synthetic', 'baseUrl': 'https://example.invalid/v1',
+                                  'models': ['vendor/exact', 'vendor/text'],
+                                  'vision': {'vendor/exact': True, 'vendor/text': False}})
+        sees = self.cards.create({'name': 'Sees', 'endpoint': provider, 'model': 'vendor/exact', 'cli': 'oh-my-pi'})
+        blind = self.cards.create({'name': 'Blind', 'endpoint': provider, 'model': 'vendor/text', 'cli': 'oh-my-pi'})
+        for card, expected in ((sees, True), (blind, False)):
+            self.assertIs(self.cards.lookup(card['id'])['vision'], expected)
+            self.assertIs(self.agents.card_runtime(card).config['vision'], expected)
+        rows = {row['model']: row for row in self.agents.choices(refresh=True)
+                if row['id'].startswith('omp-model-')}
+        self.assertIs(rows['vendor/exact']['vision'], True)
+        self.assertIs(rows['vendor/text']['vision'], False)
+
     def test_fail_closed(self):
         card = self.card()
         for changes in ({'runtimeId': 'oh-my-pi'}, {'model': 'other'}, {'workspaceId': None}, {'provider': 'configured'}):

@@ -41,6 +41,7 @@ import sqlite3
 from uuid import uuid4
 
 from memory_models import chat_completion, chat_completion_message
+from openai_provider import vision_for
 
 logger = logging.getLogger(__name__)
 from core_presets import identity_anchor
@@ -836,6 +837,10 @@ class SimpleChat:
             base_url = None
         else:
             base_url, model, api_key = self._card_endpoint(preset)
+        # A ChatGPT-plan card is always multimodal; an endpoint card follows the
+        # provider store's per-model decision, defaulting to text-only so an image
+        # is withheld with a warning rather than sent to a model that cannot read it.
+        reads_images = plan_card or vision_for(self.providers.get(preset["endpoint"]), model)
         if api_key and api_key in question:
             raise InputError("The message contains credential material.")
 
@@ -853,6 +858,11 @@ class SimpleChat:
 
         files = data.get("files")
         text_files, images = self._split_attachments(files)
+        # A text-only model gets no vision parts; the withheld image is announced in
+        # the response, so an attachment is never silently discarded.
+        withheld = bool(images) and not reads_images
+        if withheld:
+            images = []
 
         injected = []
         recalled = []
@@ -1088,6 +1098,10 @@ class SimpleChat:
                                        model=model, memory_events=recalled) if remember else None
         response = {"memoryWarning": bool(native and not captured), "reply": answer, "turns": turns,
                     "sources": sources, "webActivity": events, "conversationId": thread}
+        if withheld:
+            response["attachmentNotice"] = (
+                "The attached image was not sent to this model, which is set to text only. "
+                "Set image support for it under Settings → OpenAI-compatible providers.")
         if using_uid:
             response["conversationUid"] = thread
         return response
