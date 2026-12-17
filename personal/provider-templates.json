@@ -26,6 +26,11 @@
       "baseUrl": "https://opencode.ai/zen/go/v1"
     },
     {
+      "name": "OpenCode Go API",
+      "baseUrl": "https://opencode.ai/inference/go/openai/v1",
+      "note": "The OpenCode Go subscription through its documented Console inference base URL; the OpenCode Go entry above is the same catalog via the /zen alias."
+    },
+    {
       "name": "OpenCode API",
       "baseUrl": "https://opencode.ai/inference/openai/v1",
       "note": "OpenCode Console pay-as-you-go inference. Needs an oc_sk_... Console API key; free-tier models work only inside OpenCode, so choose paid models here."
