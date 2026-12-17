@@ -267,6 +267,26 @@ class SimpleChatTest(unittest.TestCase):
         self.assertEqual(user["content"], "what is this?")
         self.assertIn("text only", result["attachmentNotice"])
 
+    def test_card_model_absent_from_the_provider_still_reads_images_by_override(self):
+        import base64
+        png = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 48).decode()
+        # The operator grants image support to a conversation-only card model the provider
+        # never declares as an agent runtime.
+        self.store.configure({"id": self.provider_id, "name": "Local", "baseUrl": self.provider.base_url,
+                              "models": [], "vision": {"card/chat": True}})
+        self.service.presets = FakePresets({CARD: {**self.card, "model": "card/chat"}})
+        result = self.service.turn(SCOPE, {
+            "presetId": CARD, "question": "what is this?",
+            "files": [{"name": "shot.png", "mime": "image/png", "data": png}],
+        })
+        self.assertEqual(result["reply"], "canned reply")
+        self.assertNotIn("attachmentNotice", result)
+        body = self.provider.requests[-1][2]
+        self.assertEqual(body["model"], "card/chat")
+        user = [m for m in body["messages"] if m["role"] == "user"][-1]
+        self.assertEqual([p["type"] for p in user["content"]], ["text", "image_url"])
+        self.assertTrue(user["content"][1]["image_url"]["url"].endswith(png))
+
     def test_text_attachment_still_injected_as_text(self):
         self.service.turn(SCOPE, {
             "presetId": CARD, "question": "summarize",

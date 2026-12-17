@@ -236,6 +236,18 @@ class CorePresets:
             return None
         return vision_for(entry, model)
 
+    def models_for_endpoint(self, provider_id):
+        """Sorted unique models the active cards name for one OpenAI-compatible endpoint.
+
+        A card's model is a conversation model, not necessarily one the provider declares
+        as an agent runtime, so the provider Settings picker lists these alongside the
+        declared models.
+        """
+        with self._db() as db:
+            rows = db.execute("SELECT DISTINCT model FROM presets WHERE archived=0 AND endpoint=?",
+                              (provider_id,))
+            return sorted({row["model"] for row in rows if row["model"]})
+
     def _preset(self, row):
         if row is None:
             raise KeyError("Unknown core preset.")

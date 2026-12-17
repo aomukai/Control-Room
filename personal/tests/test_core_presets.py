@@ -392,6 +392,20 @@ class CardVisionTest(unittest.TestCase):
         self.store.remove(provider)
         self.assertIsNone(self.presets.lookup(card["id"])["vision"])
 
+    def test_models_for_endpoint_lists_active_card_models_sorted_and_unique(self):
+        provider = self.store.configure(
+            {"name": "Local", "baseUrl": "http://127.0.0.1:18081/v1", "apiKey": "sk-local"})["id"]
+        other = self.store.configure(
+            {"name": "Other", "baseUrl": "http://127.0.0.1:18082/v1", "apiKey": "sk-other"})["id"]
+        self.presets.create({"name": "B", "endpoint": provider, "model": "vendor/b"})
+        self.presets.create({"name": "A", "endpoint": provider, "model": "vendor/a"})
+        self.presets.create({"name": "Twice", "endpoint": provider, "model": "vendor/a"})
+        self.presets.create({"name": "Elsewhere", "endpoint": other, "model": "vendor/c"})
+        archived = self.presets.create({"name": "Gone", "endpoint": provider, "model": "vendor/z"})
+        self.presets.archive(archived["id"])
+        self.assertEqual(self.presets.models_for_endpoint(provider), ["vendor/a", "vendor/b"])
+        self.assertEqual(self.presets.models_for_endpoint(other), ["vendor/c"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,10 +13,12 @@ runtime is launched against the provider's base URL, and the stored key is injec
 the sandboxed process environment under ``OMP_PROVIDER_KEY`` (never written to a profile
 file). A provider without ``models`` is used only for memory processing.
 
-Whether a declared model reads images is recorded per model: ``vision`` holds the
-operator's explicit override from Settings, ``detected_vision`` the last value read from
-the endpoint's own catalogue. ``vision_for`` resolves the two, defaulting to text-only so
-a dropped attachment is never invisible (see ``omp_catalog.py``).
+Whether a model reads images is recorded per model: ``vision`` holds the operator's
+explicit override from Settings, ``detected_vision`` the last value read from the
+endpoint's own catalogue. Both maps may name a conversation-only model that a core card
+uses but that this provider does not declare, so the operator can set image support for
+it too. ``vision_for`` resolves the two, defaulting to text-only so a dropped attachment
+is never invisible (see ``omp_catalog.py``).
 """
 
 import json
@@ -59,11 +61,11 @@ def vision_for(entry, model_id):
     return (entry.get("detected_vision") or {}).get(model_id) is True
 
 
-def _valid_vision_map(value, models):
+def _valid_vision_map(value):
     if not isinstance(value, dict) or len(value) > MAX_MODELS:
         return False
-    return all(isinstance(key, str) and MODEL.fullmatch(key) is not None and key in models
-               and isinstance(flag, bool) for key, flag in value.items())
+    return all(isinstance(key, str) and MODEL.fullmatch(key) is not None and isinstance(flag, bool)
+               for key, flag in value.items())
 
 
 def _row_vision(row):
@@ -135,9 +137,11 @@ class OpenAICompatible:
             if (not isinstance(models, list) or len(models) > MAX_MODELS
                     or not all(isinstance(model, str) and MODEL.fullmatch(model) for model in models)):
                 return False
-            if not _valid_vision_map(entry.get("vision", {}), models):
+            # Vision maps may name a chat-only card model as well as a declared
+            # agent-runtime model; declaring a model is what creates the runtime.
+            if not _valid_vision_map(entry.get("vision", {})):
                 return False
-            if not _valid_vision_map(entry.get("detected_vision", {}), models):
+            if not _valid_vision_map(entry.get("detected_vision", {})):
                 return False
         return True
 
@@ -218,16 +222,32 @@ class OpenAICompatible:
         return result
 
     @staticmethod
-    def check_vision(value, models):
-        """Validate an operator's per-model vision override against the declared models."""
+    def check_vision(value):
+        """Validate an operator's per-model vision override.
+
+        A key may name any valid model ID, not only one this provider declares: a core card
+        can run a conversation-only model, and the operator still decides whether it reads
+        images.
+        """
         if not isinstance(value, dict) or len(value) > MAX_MODELS:
-            raise InputError("Model vision overrides must be a map of declared model IDs to true or false.")
+            raise InputError("Model vision overrides must be a map of model IDs to true or false.")
         result = {}
         for model, flag in value.items():
-            if not isinstance(model, str) or model not in models or not isinstance(flag, bool):
-                raise InputError("A vision override must name a declared model ID and be true or false.")
+            if not isinstance(model, str) or MODEL.fullmatch(model) is None or not isinstance(flag, bool):
+                raise InputError("A vision override must name a valid model ID and be true or false.")
             result[model] = flag
         return result
+
+    @staticmethod
+    def _prune_vision(value, old_models, new_models):
+        """Drop overrides for declared models this provider no longer declares.
+
+        An entry that names a model never declared for this provider belongs to a
+        conversation-only card and is preserved; an entry for a model this provider
+        declared and the operator has now removed is stale.
+        """
+        stale = set(old_models) - set(new_models)
+        return {model: flag for model, flag in (value or {}).items() if model not in stale}
 
     @staticmethod
     def _key(provider_id):
@@ -263,25 +283,32 @@ class OpenAICompatible:
         entry = self._entry(provider_id)
         return self._public(provider_id, entry)
 
-    def discover_models(self, provider_id):
+    def discover_models(self, provider_id, extra_models=()):
         """Read a saved endpoint's catalog and record what it reports about image input.
 
         The catalogue is the source of ``detected_vision`` for this provider's declared
-        models; the rows are returned unchanged for the Settings picker. The key is never
-        exposed and the model list is never overwritten.
+        models plus any ``extra_models`` (a card's conversation-only model, which is not a
+        declared agent runtime). Entries for other models are preserved; the rows are
+        returned unchanged for the Settings picker. The key is never exposed and the model
+        list is never overwritten.
         """
         provider_id = self._key(provider_id)
         entry = self._entry(provider_id)
         rows = self._discover_catalog(entry["base_url"], entry["api_key"], saved=True)
-        models = entry.get("models", [])
+        wanted = set(entry.get("models", []))
+        wanted.update(model for model in extra_models
+                      if isinstance(model, str) and MODEL.fullmatch(model) is not None)
         detected = {row["id"]: row["vision"] for row in rows
-                    if isinstance(row.get("vision"), bool) and row["id"] in models}
-        current = {model: flag for model, flag in (entry.get("detected_vision") or {}).items() if model in models}
-        if detected != current:
+                    if isinstance(row.get("vision"), bool) and row["id"] in wanted}
+        # Keep entries for models outside this pass (a card model not in the catalogue
+        # now); recompute the wanted ones so a dropped row stops claiming image support.
+        existing = entry.get("detected_vision") or {}
+        merged = {**{model: flag for model, flag in existing.items() if model not in wanted}, **detected}
+        if merged != existing:
             with self._lock:
                 providers = dict(self._data["providers"])
                 stored = dict(providers[provider_id])
-                stored["detected_vision"] = detected
+                stored["detected_vision"] = merged
                 providers[provider_id] = stored
                 self._save({"version": 2, "providers": providers})
         return rows
@@ -365,12 +392,13 @@ class OpenAICompatible:
             models = list(existing["models"]) if existing is not None else []
         else:
             models = self.check_models(body["models"])
+        old_models = list(existing.get("models", [])) if existing is not None else []
         if body.get("vision") is None:
-            vision = ({model: flag for model, flag in (existing.get("vision") or {}).items() if model in models}
+            vision = (self._prune_vision(existing.get("vision"), old_models, models)
                       if existing is not None else {})
         else:
-            vision = self.check_vision(body["vision"], models)
-        detected = ({model: flag for model, flag in (existing.get("detected_vision") or {}).items() if model in models}
+            vision = self.check_vision(body["vision"])
+        detected = (self._prune_vision(existing.get("detected_vision"), old_models, models)
                     if existing is not None else {})
         entry = {"name": name, "base_url": base_url, "api_key": api_key, "models": models,
                  "vision": vision, "detected_vision": detected}

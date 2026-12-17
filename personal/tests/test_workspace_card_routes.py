@@ -209,6 +209,32 @@ class WorkspaceCards(TestCase):
         self.assertIs(rows['vendor/exact']['vision'], True)
         self.assertIs(rows['vendor/text']['vision'], False)
 
+    def test_provider_routes_expose_card_models_for_a_conversation_only_chat(self):
+        provider = self.endpoint['id']
+        self.cards.create({'name': 'Chat only', 'endpoint': provider, 'model': 'vendor/chat'})
+        self.handler.command = 'GET'
+        self.handler.json = Mock()
+        self.handler.configuration('/api/openai-providers')
+        status = self.handler.json.call_args.args[1]
+        self.assertEqual(status['providers'][0]['chatModels'], ['vendor/chat'])
+        # The card reads images once the operator says so, though the provider declares no
+        # agent-runtime model for it.
+        self.providers.configure({'id': provider, 'name': 'Synthetic', 'baseUrl': 'https://example.invalid/v1',
+                                  'models': [], 'vision': {'vendor/chat': True}})
+        self.assertIs(self.cards.list()[0]['vision'], True)
+
+    def test_detection_route_records_a_card_model_the_provider_never_declared(self):
+        provider = self.endpoint['id']
+        self.cards.create({'name': 'Chat only', 'endpoint': provider, 'model': 'vendor/chat'})
+        rows = [{'id': 'vendor/chat', 'name': 'Chat', 'vision': True}]
+        with patch.object(self.providers, '_discover_catalog', return_value=rows):
+            self.handler.command = 'GET'
+            self.handler.json = Mock()
+            self.handler.configuration(f'/api/openai-providers/{provider}/models')
+        self.assertEqual(self.handler.json.call_args.args[1], {'models': rows})
+        self.assertEqual(self.providers.get(provider)['detected_vision'], {'vendor/chat': True})
+        self.assertIs(self.cards.list()[0]['vision'], True)
+
     def test_fail_closed(self):
         card = self.card()
         for changes in ({'runtimeId': 'oh-my-pi'}, {'model': 'other'}, {'workspaceId': None}, {'provider': 'configured'}):

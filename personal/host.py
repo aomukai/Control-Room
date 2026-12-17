@@ -366,14 +366,18 @@ class Handler(BaseHTTPRequestHandler):
             return True
         catalog = re.fullmatch(r"/api/openai-providers/([a-f0-9]{32})/models", path)
         if catalog and self.command == "GET":
-            self.json(200, {"models": self.server.openai_providers.discover_models(catalog[1])})
+            self.json(200, {"models": self.server.openai_providers.discover_models(
+                catalog[1], self.server.presets.models_for_endpoint(catalog[1]))})
             return True
         providers = OPENAI_ROUTE.fullmatch(path)
         if providers:
             store = self.server.openai_providers
             key = providers[1]
             if self.command == "GET" and key is None:
-                self.json(200, store.status())
+                status = store.status()
+                for item in status["providers"]:
+                    item["chatModels"] = self.server.presets.models_for_endpoint(item["id"])
+                self.json(200, status)
             elif self.command == "POST" and key is None:
                 self.json(201, store.configure(self.body(("name", "baseUrl"), ("apiKey", "models", "vision"))))
             elif self.command == "PUT" and key is not None:

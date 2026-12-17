@@ -19,7 +19,7 @@ from core_presets import CorePresets
 from memory_models import MemoryModels
 from memory_processing import MemoryProcessing
 from memories import InputError
-from openai_provider import OpenAICompatible
+from openai_provider import OpenAICompatible, vision_for
 
 MODEL = "deepseek/deepseek-v4.1-flash"
 
@@ -186,7 +186,6 @@ class VisionStoreTest(unittest.TestCase):
         entry = self.store.get(provider_id)
         # A silent row is never recorded as detected: it stays text-only by default.
         self.assertEqual(entry["detected_vision"], {"a/vision": True, "b/text": False})
-        from openai_provider import vision_for
         self.assertTrue(vision_for(entry, "a/vision"))
         self.assertFalse(vision_for(entry, "b/text"))
         self.assertFalse(vision_for(entry, "c/silent"))
@@ -201,7 +200,6 @@ class VisionStoreTest(unittest.TestCase):
         updated = self.store.configure({"id": provider_id, "name": "Endpoint", "baseUrl": catalog.base_url,
                                         "vision": {"a/vision": False, "b/text": True},
                                         "models": ["a/vision", "b/text"]})
-        from openai_provider import vision_for
         self.assertFalse(vision_for(updated, "a/vision"))  # override beats detection
         self.assertTrue(vision_for(updated, "b/text"))
         self.assertEqual(updated["detected_vision"], {"a/vision": True, "b/text": False})
@@ -212,15 +210,33 @@ class VisionStoreTest(unittest.TestCase):
         self.assertTrue(vision_for(cleared, "a/vision"))
         self.assertFalse(vision_for(cleared, "b/text"))
 
-    def test_override_must_name_a_declared_model_and_be_boolean(self):
+    def test_override_may_name_a_conversation_only_model_and_must_be_boolean(self):
         provider_id = self.store.configure(
             {"name": "Endpoint", "baseUrl": "https://openrouter.ai/api/v1",
              "models": ["a/vision"]})["id"]
         base = {"id": provider_id, "name": "Endpoint", "baseUrl": "https://openrouter.ai/api/v1",
                 "models": ["a/vision"]}
-        for bad in ({"other/model": True}, {"a/vision": "yes"}, {"a/vision": 1}, ["a/vision"]):
+        # A card model this provider never declares is a valid override key: the card is
+        # not an agent runtime, but the operator still decides whether it reads images.
+        saved = self.store.configure({**base, "vision": {"card/chat": True}})
+        self.assertEqual(saved["vision"], {"card/chat": True})
+        self.assertTrue(vision_for(saved, "card/chat"))
+        for bad in ({"a vision": True}, {"a/vision": "yes"}, {"a/vision": 1}, ["a/vision"]):
             with self.assertRaises(InputError):
                 self.store.configure({**base, "vision": bad})
+
+    def test_detection_records_a_card_model_alongside_declared_ones(self):
+        catalog = CatalogServer({"data": [
+            {"id": "a/vision", "architecture": {"input_modalities": ["text", "image"]}},
+            {"id": "card/chat", "architecture": {"input_modalities": ["text", "image"]}},
+        ]})
+        self.addCleanup(catalog.close)
+        provider_id = self.store.configure(
+            {"name": "Endpoint", "baseUrl": catalog.base_url, "models": ["a/vision"]})["id"]
+        self.store.discover_models(provider_id, extra_models=["card/chat"])
+        entry = self.store.get(provider_id)
+        self.assertEqual(entry["detected_vision"], {"a/vision": True, "card/chat": True})
+        self.assertTrue(vision_for(entry, "card/chat"))
 
     def test_declaring_a_new_model_drops_stale_vision_records(self):
         catalog = CatalogServer(CATALOG)
@@ -228,9 +244,13 @@ class VisionStoreTest(unittest.TestCase):
         provider_id = self.store.configure(
             {"name": "Endpoint", "baseUrl": catalog.base_url, "models": ["a/vision", "b/text"]})["id"]
         self.store.discover_models(provider_id)
+        self.store.configure({"id": provider_id, "name": "Endpoint", "baseUrl": catalog.base_url,
+                              "models": ["a/vision", "b/text"], "vision": {"card/chat": True}})
         entry = self.store.configure({"id": provider_id, "name": "Endpoint", "baseUrl": catalog.base_url,
                                       "models": ["a/vision"]})
+        # A declared model the operator removed is stale; a card-only entry is preserved.
         self.assertEqual(entry["detected_vision"], {"a/vision": True})
+        self.assertEqual(entry["vision"], {"card/chat": True})
 
     def test_store_round_trips_vision_maps_through_the_file(self):
         provider_id = self.store.configure(

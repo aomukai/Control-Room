@@ -17,11 +17,21 @@
   let busy = false;
   let detected = {};   // model -> bool, last value the endpoint reported
   let overrides = {};  // model -> "auto" | "always" | "never", the pending operator choice
+  let chatModels = []; // models active cards name for this endpoint, not declared runtimes
 
   window.openAICompatibleProviders = () => providers.map((item) => ({ ...item }));
 
   function parseModels() {
     return (modelsField.value || "").split(/[\s,]+/).map((item) => item.trim()).filter(Boolean);
+  }
+
+  function visionModels() {
+    const seen = new Set();
+    const models = [];
+    for (const model of [...parseModels(), ...chatModels]) {
+      if (model && !seen.has(model)) { seen.add(model); models.push(model); }
+    }
+    return models;
   }
 
   function option(value, label) {
@@ -37,12 +47,14 @@
   }
 
   function renderVision() {
-    const models = parseModels();
+    const declared = new Set(parseModels());
+    const models = visionModels();
     visionField.hidden = models.length === 0;
     visionList.replaceChildren(...models.map((model) => {
       const li = document.createElement("li");
       const label = document.createElement("span");
-      label.textContent = `${model} · ${detectedLabel(model)}`;
+      const note = declared.has(model) ? "" : " · card model (not a runtime)";
+      label.textContent = `${model} · ${detectedLabel(model)}${note}`;
       const select = document.createElement("select");
       select.setAttribute("aria-label", `Image support for ${model}`);
       select.append(option("auto", "Auto"), option("always", "Always images"), option("never", "Never images"));
@@ -82,6 +94,7 @@
     editing = null;
     detected = {};
     overrides = {};
+    chatModels = [];
     form.reset();
     saveButton.textContent = "Add provider";
     cancelButton.hidden = true;
@@ -98,6 +111,7 @@
     modelsField.value = (item.models || []).join("\n");
     detected = { ...(item.detected_vision || {}) };
     overrides = {};
+    chatModels = [...(item.chatModels || [])];
     for (const [model, flag] of Object.entries(item.vision || {})) overrides[model] = flag ? "always" : "never";
     saveButton.textContent = "Save provider";
     cancelButton.hidden = false;
@@ -176,7 +190,7 @@
     if (!name || !baseUrl) return;
     const models = parseModels();
     const vision = {};
-    for (const model of models) {
+    for (const model of visionModels()) {
       if (overrides[model] === "always" || overrides[model] === "never") vision[model] = overrides[model] === "always";
     }
     const body = { name, baseUrl, models, vision };
