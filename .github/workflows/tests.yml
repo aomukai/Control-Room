@@ -29,6 +29,12 @@ jobs:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
         run: python -B -m unittest discover -s personal/tests
+      - name: Root tests
+        env:
+          PYTHONPATH: personal
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: python -B -m unittest discover -s tests
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
