@@ -8,6 +8,7 @@ outbox/processing pipeline, and is idempotent per execution id.
 Run with PYTHONPATH=personal python3 -B -m unittest discover -s personal/tests.
 """
 
+from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
@@ -87,7 +88,7 @@ class DelegationCaptureTest(unittest.TestCase):
             SCOPE, "c" * 32, "b" * 32, record, question="find things", answer="Assistant: I found them.")
         chat, expected_turn = delegation_ids("ExecAlpha")
         self.assertEqual(turn, expected_turn)
-        with sqlite3.connect(self.root / f"chat-{SCOPE}.sqlite3") as db:
+        with closing(sqlite3.connect(self.root / f"chat-{SCOPE}.sqlite3")) as db, db:
             db.row_factory = sqlite3.Row
             row = db.execute("SELECT * FROM turns WHERE id=?", (expected_turn,)).fetchone()
             prov = db.execute("SELECT snapshot FROM turn_provenance WHERE turn=?", (expected_turn,)).fetchone()
@@ -122,7 +123,7 @@ class DelegationCaptureTest(unittest.TestCase):
         second = self.conversations.record_delegation(
             SCOPE, "c" * 32, "b" * 32, record, question="q", answer="a")
         self.assertEqual(first, second)
-        with sqlite3.connect(self.root / f"chat-{SCOPE}.sqlite3") as db:
+        with closing(sqlite3.connect(self.root / f"chat-{SCOPE}.sqlite3")) as db, db:
             turns = db.execute("SELECT COUNT(*) FROM turns WHERE core='delegation'").fetchone()[0]
             outbox = db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
         self.assertEqual(turns, 1)
@@ -134,7 +135,7 @@ class DelegationCaptureTest(unittest.TestCase):
                                              question="q1", answer="a1")
         self.conversations.record_delegation(SCOPE, "c" * 32, "b" * 32, _record("ExecTwo"),
                                              question="q2", answer="a2")
-        with sqlite3.connect(self.root / f"chat-{SCOPE}.sqlite3") as db:
+        with closing(sqlite3.connect(self.root / f"chat-{SCOPE}.sqlite3")) as db, db:
             turns = db.execute("SELECT COUNT(*) FROM turns WHERE core='delegation'").fetchone()[0]
             chats = db.execute("SELECT COUNT(*) FROM chats").fetchone()[0]
         self.assertEqual(turns, 2)
@@ -160,7 +161,7 @@ class DelegationCaptureTest(unittest.TestCase):
         record = _record("ExecGamma")
         self.conversations.finish_native(SCOPE, chat, turn, "complete", "done",
                                          delegations=[record])
-        with sqlite3.connect(self.root / f"chat-{SCOPE}.sqlite3") as db:
+        with closing(sqlite3.connect(self.root / f"chat-{SCOPE}.sqlite3")) as db, db:
             snapshot = json.loads(db.execute(
                 "SELECT snapshot FROM turn_provenance WHERE turn=?", (turn,)).fetchone()[0])
         self.assertEqual([item["executionId"] for item in snapshot["delegations"]], ["ExecGamma"])
