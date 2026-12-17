@@ -17,7 +17,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import rollover
-from agent_sandbox import sandbox_command
+from agent_sandbox import direct_launch, execution_mode, sandbox_command
 from yolo import yolo_enabled
 from assistant_provider import _split_inline_images, MAX_INLINE_IMAGE_BASE64
 from memories import InputError, checked_path, clean_text, MAX_MESSAGE_BYTES
@@ -39,6 +39,8 @@ SESSION_STEERING_METHOD = "_session/steering"
 MAX_STEERS = 16
 
 class ACPConnection(_AppServer):
+    host_paths = None
+
     def send(self, message):
         super().send({"jsonrpc": "2.0", **message})
 
@@ -793,12 +795,19 @@ class ACPRuntime(Runtime):
                     env["CONTROL_ROOM_RECALL_DENIED"] = json.dumps(denied)
             else:
                 settings.append((Path(__file__).with_name("recall_stdio.py"), "/runtime/recall_stdio.py"))
-        bun_launch = _bun_script_launch(command)
+        mode = execution_mode(self._data_root, self.config["id"])
+        bun_launch = None if mode == "direct" else _bun_script_launch(command)
         if bun_launch:
             command, mounts, argv_prefix = bun_launch
             settings.extend(mounts)
         else:
             argv_prefix = []
+        if mode == "direct":
+            launch = direct_launch(profile, session.path, command, settings=settings, env=env)
+            connection = ACPConnection([*launch["argv"], *self.config["args"], *self._approval_args()],
+                                       launch["env"], cwd=launch["cwd"])
+            connection.host_paths = launch["paths"]
+            return connection
         args = sandbox_command(profile, session.path, command, "/agent", settings=settings,
                                workspace_id=session.workspace or None, data_root=self._data_root)
         return ACPConnection([*args, *argv_prefix, *self.config["args"], *self._approval_args()], env)
@@ -880,6 +889,7 @@ class ACPRuntime(Runtime):
             if self.config.get("subscription"):
                 session.plan_profile = TemporaryDirectory(prefix="omp-plan-")
             server = self._launch(session, command)
+            host_paths = getattr(server, "host_paths", None)
             with self._lock:
                 session.server = server
 
@@ -938,16 +948,25 @@ class ACPRuntime(Runtime):
                 capabilities = (init.get("agentCapabilities") or {}).get("mcpCapabilities") or {}
                 if capabilities.get("http") is True:
                     mcp.append({"type": "http", "name": "mind_memory", "url": endpoint, "headers": []})
+                elif host_paths is not None:
+                    mcp.append({
+                        "name": "mind_memory",
+                        "command": sys.executable,
+                        "args": [host_paths["/runtime/recall_stdio.py"]],
+                        "env": [{"name": "CONTROL_ROOM_RECALL_URL", "value": endpoint}],
+                    })
                 else:
                     mcp.append({
-                        "name": "mind_memory", "command": "/usr/bin/python3",
+                        "name": "mind_memory",
+                        "command": "/usr/bin/python3",
                         "args": ["/runtime/recall_stdio.py"],
                         "env": [{"name": "CONTROL_ROOM_RECALL_URL", "value": endpoint}],
                     })
             zvec = _zvec_grep_mcp()
             if zvec is not None:
                 mcp.append(zvec)
-            setup = {"cwd": "/workspace", "mcpServers": mcp, **self._session_options(session)}
+            cwd = host_paths["/workspace"] if host_paths is not None else "/workspace"
+            setup = {"cwd": cwd, "mcpServers": mcp, **self._session_options(session)}
             if session.thread_id:
                 if not (init.get("agentCapabilities") or {}).get("loadSession"):
                     raise ValueError("This ACP agent cannot reload a previous conversation. Start a new chat.")

@@ -458,6 +458,12 @@
                     <output id="appearance-font-scale-value" for="appearance-font-scale">100%</output>
                   </div>
                 </section>
+                <section class="scope-panel" id="agent-execution-settings" aria-labelledby="agent-execution-heading">
+                  <h2 id="agent-execution-heading">Agent execution</h2>
+                  <label class="settings-checkbox"><input type="checkbox" id="agent-sandbox"> Run agent runtimes with the Linux Bubblewrap sandbox</label>
+                  <p class="modal-hint">Linux uses Bubblewrap whenever it is installed. Without Bubblewrap, sandboxed runtimes refuse to start. Turning this off is an explicit operator opt-in for direct host execution: currently only OpenCode is supported, and it runs with full access to your user account. Other runtimes remain unavailable.</p>
+                  <p class="error" id="agent-sandbox-error" role="alert"></p>
+                </section>
                 <details id="runtime-settings">
                   <summary>CLI runtimes</summary>
                   <ul id="runtime-list" class="runtime-list"></ul>
