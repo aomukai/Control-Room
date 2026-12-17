@@ -112,6 +112,7 @@ def _chat_request(base_url, api_key, payload):
     from assistant_provider import _NoRedirect
 
     headers = {"Content-Type": "application/json", "Accept": "application/json",
+               "User-Agent": "Control-Room/1.0",
                "Authorization": f"Bearer {api_key}"}
     try:
         response = build_opener(ProxyHandler({}), _NoRedirect()).open(
