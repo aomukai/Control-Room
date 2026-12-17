@@ -762,6 +762,104 @@ class CardMemoryWriteTest(unittest.TestCase):
         self.assertEqual(result["reply"], "canned reply")
 
 
+class CrossCardConversationUidTest(unittest.TestCase):
+    """A conversation UID moves across cards with UID-based continuation.
+
+    The new card sees the same captured conversation's latest exchange,
+    regardless of which card's local branch was active before; existing
+    per-card isolation remains when conversationUid is absent.
+    """
+
+    def _service(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        provider = EchoProvider()
+        self.addCleanup(provider.close)
+        store = OpenAICompatible(root)
+        pid = store.configure({"name": "Local", "baseUrl": provider.base_url, "apiKey": "sk-test"})["id"]
+        card_a = {"id": CARD, "name": "Card A", "endpoint": pid, "model": MODEL, "cli": None,
+                  "runtimeId": pid, "provider": "openai-compatible", "internet": False, "effort": None}
+        card_b = {**card_a, "id": "d" * 32, "name": "Card B"}
+        from conversations import Conversations
+
+        class IdentityLibrary(ConversationsLibrary):
+            def identity(self, scope):
+                return {"id": "e" * 32, "name": "Mercury"}
+
+            def personal_ai(self, scope=None):
+                return {"id": scope, "name": "Mercury"}
+
+        library = IdentityLibrary(root)
+        conversations = Conversations(library, root)
+        self.addCleanup(conversations.close)
+        processing = FakeProcessing()
+        conversations.memory_processing = processing
+        service = SimpleChat(root, library, FakePresets({CARD: card_a, "d" * 32: card_b}), store,
+                             conversations=conversations)
+        return root, service, provider, CARD, "d" * 32, conversations
+
+    @staticmethod
+    def _seal(root, scope, uid):
+        chat_id = SimpleChat._card_chat_id(uid)
+        with sqlite3.connect(root / f"chat-{scope}.sqlite3") as db:
+            turn = db.execute("SELECT id FROM turns WHERE chat=? ORDER BY rowid DESC LIMIT 1", (chat_id,)).fetchone()
+            self_turn = turn["id"] if isinstance(turn, sqlite3.Row) else turn[0]
+            db.execute("UPDATE outbox SET state='sealed', receipt='rcpt-'||role||'-'||part WHERE turn=?",
+                       (self_turn,))
+            db.commit()
+        return chat_id
+
+    def test_uid_continuation_moves_to_new_card_and_does_not_revive_old_branch(self):
+        root, service, provider, card_a, card_b, conversations = self._service()
+        # An older per-card branch with its own thread exists on card A.
+        old = service.turn(SCOPE, {"presetId": card_a, "conversationId": None, "question": "old branch"})
+        old_uid = old["conversationId"]
+        self._seal(root, SCOPE, old_uid)
+        # Current conversation branch on card A.
+        first = service.turn(SCOPE, {"presetId": card_a, "conversationId": None, "question": "current topic"})
+        uid = first["conversationId"]
+        self.assertNotEqual(uid, old_uid)
+        old_chat = self._seal(root, SCOPE, uid)
+        # Switch core/card while keeping the same conversation UID.
+        second = service.turn(SCOPE, {"presetId": card_b, "conversationId": uid,
+                                      "conversationUid": uid, "question": "follow on new core"})
+        self.assertEqual(second["conversationId"], uid)
+        self.assertEqual(second["conversationUid"], uid)
+        system = provider.requests[-1][2]["messages"][0]["content"]
+        self.assertIn("[Continuation]", system)
+        self.assertNotIn("[New session]", system)
+        # The captured exchange continued in the same UID chat, not a card branch.
+        with sqlite3.connect(root / f"chat-{SCOPE}.sqlite3") as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM chats WHERE id=?", (old_chat,)).fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM turns WHERE chat=?", (old_chat,)).fetchone()[0], 2)
+            rows = db.execute("SELECT question,answer FROM turns WHERE chat=? ORDER BY rowid", (old_chat,)).fetchall()
+            self.assertEqual([r[0] for r in rows], ["current topic", "follow on new core"])
+        # Switching back to card A continues the same current UID/latest exchange.
+        self._seal(root, SCOPE, uid)
+        third = service.turn(SCOPE, {"presetId": card_a, "conversationId": uid,
+                                     "conversationUid": uid, "question": "back on first card"})
+        self.assertEqual(third["conversationId"], uid)
+        system = provider.requests[-1][2]["messages"][0]["content"]
+        self.assertIn("[Continuation]", system)
+        self._seal(root, SCOPE, uid)
+        # Old per-card branch never got new turns or became the continuation branch.
+        with sqlite3.connect(root / f"chat-{SCOPE}.sqlite3") as db:
+            old_turns = db.execute("SELECT COUNT(*) FROM turns WHERE chat=?",
+                                   (SimpleChat._card_chat_id(old_uid),)).fetchone()[0]
+            self.assertEqual(old_turns, 1)
+            uid_turns = db.execute("SELECT COUNT(*) FROM turns WHERE chat=?", (old_chat,)).fetchone()[0]
+            self.assertEqual(uid_turns, 3)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM chats").fetchone()[0], 2)
+
+    def test_without_conversation_uid_cross_card_thread_is_still_rejected(self):
+        root, service, provider, card_a, card_b, conversations = self._service()
+        first = service.turn(SCOPE, {"presetId": card_a, "conversationId": None, "question": "isolated"})
+        with self.assertRaises(InputError):
+            service.turn(SCOPE, {"presetId": card_b, "conversationId": first["conversationId"],
+                                 "question": "must reject"})
+
+
 class _StubModels:
     """Reports every card's binding as requiring consent (like an external core)."""
 

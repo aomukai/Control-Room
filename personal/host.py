@@ -579,7 +579,7 @@ class Handler(BaseHTTPRequestHandler):
             # Old cached tabs used DELETE for New conversation. Do not erase their history.
             raise InputError("Refresh Control Room to start a new conversation without erasing this one.")
         if self.command == "POST" and preset_id is None:
-            data = self.body(("presetId", "question"), ("conversationId", "files", "remember", "memoryGrant", "requestId"))
+            data = self.body(("presetId", "question"), ("conversationId", "conversationUid", "files", "remember", "memoryGrant", "requestId"))
             def allowed(preset):
                 destination = self._memory_destination(preset, preset["id"])
                 return destination is None or self.server.library.memory_access.allowed(
