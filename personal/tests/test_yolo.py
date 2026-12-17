@@ -1,3 +1,4 @@
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -31,12 +32,14 @@ class YoloSettingsTest(unittest.TestCase):
             self.assertEqual(write_settings(root, yolo=True), {"yolo": True, "sandbox": False})
             self.assertEqual(write_settings(root, yolo=False), {"yolo": False, "sandbox": False})
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX permission bits")
     def test_file_is_0600(self):
         with tempfile.TemporaryDirectory() as root:
             write_settings(root, yolo=True)
             mode = (Path(root) / "agent-settings.json").stat().st_mode & 0o777
             self.assertEqual(mode, 0o600)
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX permission bits")
     def test_refuses_lax_permissions(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "agent-settings.json"

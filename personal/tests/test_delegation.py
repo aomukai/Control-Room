@@ -10,6 +10,7 @@ Run with PYTHONPATH=personal python3 -B -m unittest discover -s personal/tests.
 
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
@@ -175,6 +176,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
+@unittest.skipUnless(os.name == "posix", "OMP session traversal uses POSIX dir_fd and O_NOFOLLOW")
 class OmpDelegationParserTest(unittest.TestCase):
     """Subagent executions are read from the OMP session store, per turn."""
 

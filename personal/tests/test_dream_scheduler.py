@@ -1,5 +1,6 @@
 import datetime as dt
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 from threading import Event
 import time
@@ -63,7 +64,8 @@ class DreamTests(unittest.TestCase):
         status = self.s.status()
         self.assertEqual(status['lastRun'], '2026-07-09T03:00:00+09:00')
         self.s.close()
-        self.assertEqual(next(self.root.iterdir()).stat().st_mode & 0o777, 0o600)
+        if sys.platform != 'win32':
+            self.assertEqual(next(self.root.iterdir()).stat().st_mode & 0o777, 0o600)
         self.open()
         self.assertEqual(self.s.settings(), settings)
         self.assertEqual(self.s.status(), status)

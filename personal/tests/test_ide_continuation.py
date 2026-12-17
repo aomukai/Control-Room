@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase, skipUnless
@@ -12,6 +13,7 @@ from native_runtime import Runtime
 
 @skipUnless((SOURCE/'mycelium/store.py').is_file(), 'requires Mycelium')
 class IdeContinuation(TestCase):
+    @skipUnless(os.name == "posix", "OMP usage sampling uses POSIX dir_fd and O_NOFOLLOW")
     @skipUnless(symlinks_available(), "creating symlinks is not permitted")
     def test_live_usage(self):
         from acp_runtime import _OmpUsage

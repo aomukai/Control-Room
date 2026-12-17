@@ -1,4 +1,5 @@
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -150,7 +151,8 @@ class DreamTests(unittest.TestCase):
             self.assertEqual(len(entries), 1)
             self.assertEqual((entries[0]['used'], entries[0]['confirmed']), (2, 2))
         self.assertNotIn('example memory',self.plan.read_text())
-        self.assertEqual(self.plan.stat().st_mode & 0o777,0o600)
+        if sys.platform != 'win32':
+            self.assertEqual(self.plan.stat().st_mode & 0o777,0o600)
         with self.lib.open(self.scope) as store:
             self.assertEqual(before,store.hashes())
         self.work.run(self.settings,lambda:True)

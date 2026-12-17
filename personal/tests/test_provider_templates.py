@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -45,7 +46,8 @@ class ProviderTemplatesTest(unittest.TestCase):
     def test_saved_templates_are_private(self):
         self.store.create({"name": "Example", "baseUrl": "https://api.example.com/v1"})
         path = self.root / "provider-templates.local.json"
-        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        if sys.platform != "win32":
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
         document = json.loads(path.read_text())
         self.assertNotIn("apiKey", json.dumps(document))
 
