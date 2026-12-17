@@ -34,7 +34,7 @@ class WorkspaceAddTest(unittest.TestCase):
             spaces = Workspaces([])
             file_path = Path(directory) / "file.txt"
             file_path.write_text("x")
-            for bad in (str(Path.home()), "/", str(file_path), str(Path(directory) / "nope"), ""):
+            for bad in (str(Path.home()), "/", str(Path(directory).anchor or "/"), str(file_path), str(Path(directory) / "nope"), ""):
                 with self.assertRaises(InputError):
                     spaces.add(bad)
 

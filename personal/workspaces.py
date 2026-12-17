@@ -70,7 +70,7 @@ def resolve_root(raw, protected_roots=()):
     """Validate one operator-granted directory and return its canonical path and identity."""
     given = Path(raw).expanduser().absolute()
     path = given.resolve(strict=True)
-    if path != given or not path.is_dir() or path in (Path.home(), Path("/")):
+    if path != given or not path.is_dir() or path == Path.home() or path.parent == path:
         raise ValueError("Grant a specific directory using its canonical path.")
     for protected in protected_roots:
         protected = Path(protected).resolve()
