@@ -217,7 +217,7 @@ class OpenAICompatible:
                 return None
 
         base = self.check_url(base_url)
-        headers = {"Accept": "application/json"}
+        headers = {"Accept": "application/json", "User-Agent": "Control-Room/1.0"}
         if key:
             headers["Authorization"] = f"Bearer {key}"
         try:
