@@ -18,6 +18,7 @@ COMMAND_NAME = re.compile(r"[a-zA-Z0-9._+-]+")
 RESERVED = {"codex", "oh-my-pi", "omp-acp", "opencode", "gemini"}
 MAX_CUSTOM = 24
 MAX_REGISTRY_BYTES = 256 * 1024
+_WINDOWS = sys.platform == "win32"
 
 
 def executable(command):
@@ -34,21 +35,28 @@ def executable(command):
 def _binary(path):
     try:
         with path.open("rb") as file:
-            return file.read(4) == b"\x7fELF"
+            magic = file.read(4)
     except OSError:
         return False
+    if magic == b"\x7fELF":
+        return True
+    return _WINDOWS and (magic[:2] == b"MZ" or path.suffix.lower() in {".cmd", ".bat", ".com", ".exe"})
 
 
 def _opencode_binary(path):
     if _binary(path):
         return path
-    arch = {"x86_64": "x64", "aarch64": "arm64"}.get(platform.machine())
+    arch = {"x86_64": "x64", "AMD64": "x64", "aarch64": "arm64", "ARM64": "arm64"}.get(platform.machine())
     if not arch:
         return None
-    variants = ("", "-baseline", "-musl", "-baseline-musl") if arch == "x64" else ("", "-musl")
+    if _WINDOWS:
+        family, variants = "windows", ("",)
+    else:
+        family = "linux"
+        variants = ("", "-baseline", "-musl", "-baseline-musl") if arch == "x64" else ("", "-musl")
     for ancestor in path.parents[:6]:
         modules = ancestor / "node_modules"
-        for stem in (f"opencode-linux-{arch}", f"@opencode/cli-linux-{arch}"):
+        for stem in (f"opencode-{family}-{arch}", f"@opencode/cli-{family}-{arch}"):
             for variant in variants:
                 candidate = executable(str(modules / (stem + variant) / "bin/opencode"))
                 if candidate and _binary(candidate):
