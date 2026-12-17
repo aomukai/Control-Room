@@ -29,6 +29,7 @@ class NativeWorkbench(TestCase):
         presets, providers = Mock(), Mock()
         presets.get.return_value = self.card
         providers.credentials.return_value = ("http://localhost", "fake-key")
+        providers.label.return_value = "Local"
         self.plan = ChatGPTPlan(None)
         self.plan.credentials_for_model = Mock(return_value=("fake-key", "acct"))
         self.s = SimpleChat(root, self.library, presets, providers, self.conv, self.plan)
