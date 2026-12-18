@@ -416,6 +416,89 @@ class SimpleChatTest(unittest.TestCase):
         search.assert_not_called()
         self.assertEqual(result["webActivity"], [])
 
+    def test_executed_tool_receipts_survive_a_silent_model(self):
+        # A tool ran, then the model produced no closing answer twice: the
+        # receipt is disclosed and persisted instead of being discarded behind a
+        # "retry" error, and nothing is replayed.
+        from unittest.mock import patch
+        online = {**self.card, "internet": True}
+        service = SimpleChat(self.root, FakeLibrary(self.root), FakePresets({CARD: online}), self.store)
+        call = {"id": "x", "function": {"name": "web_search", "arguments": '{"query":"quantum"}'}}
+        hits = [{"url": "https://example.org/reactor", "title": "Reactor", "snippet": "snippet text"}]
+        with patch("simple_chat.chat_completion_message",
+                   side_effect=[{"tool_calls": [call]}, {"content": ""}, {"content": ""}]), \
+                patch("web_search.search_with_status", return_value=(hits, "ok")) as search:
+            result = service.turn(SCOPE, {"presetId": CARD, "question": "look it up"})
+            self.assertEqual(search.call_count, 1)
+            reply = result["reply"]
+            self.assertIn("web_search (ran)", reply)
+            self.assertIn("example.org/reactor", reply)
+            self.assertNotIn("Please retry", reply)
+            self.assertEqual([event["status"] for event in result["webActivity"]], ["ok"])
+            self.assertEqual(result["sources"][0]["url"], "https://example.org/reactor")
+            self.assertEqual([(turn["role"], turn["text"]) for turn in result["turns"]],
+                             [("user", "look it up"), ("assistant", reply)])
+            # The conversation stays usable: the next turn carries the disclosure.
+            with patch("simple_chat.chat_completion_message", return_value={"content": "after"}) as provider:
+                follow = service.turn(SCOPE, {"presetId": CARD, "question": "continue"})
+            self.assertEqual(follow["reply"], "after")
+            self.assertIn(reply, [m["content"] for m in provider.call_args.args[3]
+                                  if m.get("role") == "assistant"])
+            self.assertEqual(search.call_count, 1)
+
+    def test_unverified_tool_execution_is_disclosed_not_replayed(self):
+        from unittest.mock import patch
+        online = {**self.card, "internet": True}
+        service = SimpleChat(self.root, FakeLibrary(self.root), FakePresets({CARD: online}), self.store)
+        call = {"id": "x", "function": {"name": "web_fetch", "arguments": '{"url":"https://example.org/page"}'}}
+        with patch("simple_chat.chat_completion_message",
+                   side_effect=[{"tool_calls": [call]}, {"content": ""}, {"content": ""}]), \
+                patch("web_search.fetch_details", side_effect=RuntimeError("connection reset")) as fetch:
+            result = service.turn(SCOPE, {"presetId": CARD, "question": "fetch it"})
+        self.assertEqual(fetch.call_count, 1)
+        self.assertIn("web_fetch (may have run; no verified result)", result["reply"])
+        self.assertNotIn("Please retry", result["reply"])
+
+    def test_refused_tool_call_is_disclosed_without_executing(self):
+        from unittest.mock import patch
+        call = {"id": "x", "function": {"name": "web_search", "arguments": '{"query":"private"}'}}
+        with patch("simple_chat.chat_completion_message",
+                   side_effect=[{"tool_calls": [call]}, {"content": ""}, {"content": ""}]), \
+                patch("web_search.search_with_status") as search:
+            result = self.service.turn(SCOPE, {"presetId": CARD, "question": "search"})
+        search.assert_not_called()
+        self.assertIn("web_search (not run)", result["reply"])
+        self.assertIn("Web tool unavailable for this card.", result["reply"])
+        self.assertNotIn("Please retry", result["reply"])
+        self.assertEqual(result["webActivity"], [])
+
+    def test_tool_requested_after_tool_use_ended_is_never_replayed(self):
+        from unittest.mock import patch
+        online = {**self.card, "internet": True}
+        service = SimpleChat(self.root, FakeLibrary(self.root), FakePresets({CARD: online}), self.store)
+        call = {"id": "x", "function": {"name": "web_search", "arguments": '{"query":"once"}'}}
+        again = {"id": "y", "function": {"name": "web_search", "arguments": '{"query":"again"}'}}
+        hits = [{"url": "https://example.org/one", "title": "One", "snippet": "s"}]
+        with patch("simple_chat.chat_completion_message",
+                   side_effect=[{"tool_calls": [call]}, {"content": ""}, {"tool_calls": [again]}]), \
+                patch("web_search.search_with_status", return_value=(hits, "ok")) as search:
+            result = service.turn(SCOPE, {"presetId": CARD, "question": "search once"})
+        self.assertEqual(search.call_count, 1)
+        self.assertIn("that was not run", result["reply"])
+
+    def test_empty_reply_with_no_tool_call_reports_a_safe_retry(self):
+        from unittest.mock import patch
+        with patch("simple_chat.chat_completion_message",
+                   side_effect=[{"content": ""}, {"content": ""}]), \
+                patch("web_search.search_with_status") as search:
+            with self.assertRaises(InputError) as caught:
+                self.service.turn(SCOPE, {"presetId": CARD, "question": "hello"})
+        self.assertIn("final answer", str(caught.exception))
+        self.assertIn("Nothing was sent to a tool", str(caught.exception))
+        self.assertNotIn("after tool use", str(caught.exception))
+        search.assert_not_called()
+        self.assertEqual(self.service.conversation(SCOPE, CARD)["turns"], [])
+
     def test_unknown_scope_and_card(self):
         with self.assertRaises(KeyError):
             self.service.conversation("c" * 32, CARD)
