@@ -1660,6 +1660,42 @@ class AgentRuntimes:
                             return runtime
         return None
 
+    def answer_decision(self, scope, turn, decision_id, answer, *, memory_grant=None):
+        """Answer a paused checkpoint whether or not its turn still lives.
+
+        A live runtime answers from its own session. After a restart only the
+        durable decision and its continuation snapshot remain, so the runtime
+        that started the turn is resolved again and replays the start from that
+        snapshot's binding — no browser state is needed."""
+        runtime = self.owns(scope, turn)
+        if runtime is not None:
+            return runtime.answer_decision(scope, turn, decision_id, answer, memory_grant=memory_grant)
+        decision = self.conversations.decision(scope, turn)
+        if decision is None or decision["id"] != decision_id:
+            raise InputError("Unknown or stale decision for this checkpoint.")
+        if decision["state"] == "answered" and decision["successorId"]:
+            return {"status": "started", "sessionId": decision["successorId"],
+                    "turnId": decision["successorId"], "conversationId": decision["conversationId"],
+                    "decisionId": decision_id, "duplicate": True}
+        if decision["state"] != "pending":
+            raise InputError("This decision is no longer pending.")
+        snapshot = self.conversations.decision_snapshot(scope, turn)
+        if not isinstance(snapshot, dict):
+            raise InputError("The runtime session for this checkpoint did not survive the restart. "
+                             "Cancel the decision, or start a new turn.")
+        resume = snapshot.get("resume") if isinstance(snapshot.get("resume"), dict) else {}
+        runtime_id = resume.get("runtime_id")
+        workspace, path = snapshot.get("workspaceId"), snapshot.get("path")
+        with self.lock:
+            self._refresh()
+            agent = self._workspace_agent(runtime_id, workspace, path, resume.get("core_preset"))
+            if agent is None:
+                agent = self.items.get(runtime_id)
+                if agent is None or not self.catalog.get(runtime_id, {}).get("available"):
+                    raise InputError("Choose an available agent runtime.")
+            runtime = self._transport(agent, workspace, path)
+        return runtime.answer_decision(scope, turn, decision_id, answer, memory_grant=memory_grant)
+
     def for_turn(self, scope, session_id):
         runtime = self.owns(scope, session_id)
         if runtime is None:

@@ -102,7 +102,7 @@ CREATE INDEX IF NOT EXISTS lifecycle_events_turn ON lifecycle_events(turn, seq);
 CREATE TABLE IF NOT EXISTS pending_decisions(
  id TEXT PRIMARY KEY,scope TEXT NOT NULL,conversation TEXT NOT NULL,turn TEXT NOT NULL,
  question TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending',successor TEXT,reason TEXT,
- created TEXT NOT NULL,resolved TEXT);
+ created TEXT NOT NULL,resolved TEXT,continuation TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS pending_decision_turn ON pending_decisions(scope, turn);
 """ + PROCESSING_SCHEMA
 
@@ -178,6 +178,13 @@ def migrate_conversations(db):
     for name, declaration in added.items():
         if name not in columns:
             db.execute(f"ALTER TABLE turns ADD COLUMN {name} {declaration}")
+    # A decision recorded before continuation snapshots existed cannot recover
+    # its checkpoint after a restart; it stays visible and cancellable, and a
+    # reader is never asked to answer one the host cannot rebuild.
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_decisions'").fetchone():
+        decision_columns = {row["name"] for row in db.execute("PRAGMA table_info(pending_decisions)")}
+        if "continuation" not in decision_columns:
+            db.execute("ALTER TABLE pending_decisions ADD COLUMN continuation TEXT")
 
 
 class Conversations:
@@ -892,22 +899,29 @@ class Conversations:
                        "continuation_error=? WHERE id=?",
                        (state, session_id, transcript_text(error, 2000), turn_id))
 
-    def record_decision(self, scope, conversation, turn, question):
+    def record_decision(self, scope, conversation, turn, question, *, continuation=None):
         """Record the host-owned decision one paused checkpoint waits on.
 
         One row per turn, written once: the answer, the successor and the reason
         a decision was resolved all live on that row, and a reader finds it
         through the turn. The lifecycle event is written in the same
         transaction, so a decision is never announced twice or without the
-        question the user is answering."""
+        question the user is answering.
+
+        ``continuation`` is the bounded snapshot the runtime needs to rebuild the
+        paused turn after a restart. It holds no secret and nothing live: only
+        the checkpoint digest to verify the sealed handover, the turn's binding,
+        and the options it was started with."""
         question = clean_text(question, label="Decision question", max_bytes=4096, strip=False)
+        continuation = self._continuation_snapshot(continuation)
         key, at = decision_id(conversation, turn), now()
         with self.db(scope) as db:
             db.execute("BEGIN IMMEDIATE")
             self.native_turn(db, conversation, turn)
             cursor = db.execute(
-                "INSERT OR IGNORE INTO pending_decisions(id,scope,conversation,turn,question,state,created) "
-                "VALUES (?,?,?,?,?,'pending',?)", (key, scope, conversation, turn, question, at))
+                "INSERT OR IGNORE INTO pending_decisions"
+                "(id,scope,conversation,turn,question,state,created,continuation) "
+                "VALUES (?,?,?,?,?,'pending',?,?)", (key, scope, conversation, turn, question, at, continuation))
             if not cursor.rowcount:
                 return key  # already recorded for this turn: no second event
             db.execute("UPDATE turns SET continuation='awaiting_decision' WHERE id=?", (turn,))
@@ -928,6 +942,64 @@ class Conversations:
         return {"id": row["id"], "turnId": row["turn"], "conversationId": row["conversation"],
                 "question": row["question"], "state": row["state"], "successorId": row["successor"],
                 "message": row["reason"], "createdAt": row["created"]}
+
+    @staticmethod
+    def _continuation_snapshot(continuation):
+        """One decision's continuation snapshot as bounded stored JSON, or None.
+
+        A caller never reaches this with prose: the runtime supplies only the
+        fields it needs to replay, and an oversized or unencodable value is
+        refused rather than truncated into a misleading continuation."""
+        if continuation is None:
+            return None
+        if not isinstance(continuation, dict):
+            raise InputError("Invalid continuation snapshot.")
+        try:
+            snapshot = json.dumps(continuation, sort_keys=True, allow_nan=False, separators=(",", ":"))
+        except (TypeError, ValueError):
+            raise InputError("Invalid continuation snapshot.") from None
+        if len(snapshot.encode("utf-8")) > 16 * 1024:
+            raise InputError("The continuation snapshot is too large.")
+        return snapshot
+
+    def decision_snapshot(self, scope, turn):
+        """The continuation snapshot recorded with this turn's decision, or None
+        when it never had one (or a store row predates the snapshot)."""
+        with self.db(scope) as db:
+            row = db.execute("SELECT continuation FROM pending_decisions WHERE scope=? AND turn=?",
+                             (scope, turn)).fetchone()
+        if row is None or row["continuation"] is None:
+            return None
+        try:
+            snapshot = json.loads(row["continuation"])
+        except (TypeError, ValueError):
+            return None
+        return snapshot if isinstance(snapshot, dict) else None
+
+    def recoverable_decision(self, scope, conversation):
+        """The conversation's still-pending decision the host can rebuild, or None.
+
+        Recovery needs the decision's turn to be the conversation's newest and
+        already complete, so nothing superseded the pause, and a continuation
+        snapshot the runtime can replay. A claimed (``starting``) decision is
+        never recovered: an answer already in flight owns it."""
+        with self.db(scope) as db:
+            row = db.execute(
+                "SELECT pending_decisions.*, turns.state AS turn_state FROM pending_decisions "
+                "JOIN turns ON turns.id=pending_decisions.turn "
+                "WHERE pending_decisions.scope=? AND pending_decisions.conversation=? "
+                "AND pending_decisions.state='pending' "
+                "ORDER BY pending_decisions.rowid DESC LIMIT 1", (scope, conversation)).fetchone()
+            if row is None:
+                return None
+            latest = db.execute("SELECT id FROM turns WHERE chat=? ORDER BY rowid DESC LIMIT 1",
+                                (conversation,)).fetchone()
+            if latest is None or latest["id"] != row["turn"] or row["turn_state"] != "complete":
+                return None
+        snapshot = self.decision_snapshot(scope, row["turn"])
+        if snapshot is None:
+            return None
+        return {"decision": self._decision(row), "snapshot": snapshot}
 
     def claim_decision(self, scope, turn, id):
         """Atomically take an unresolved decision for answering.

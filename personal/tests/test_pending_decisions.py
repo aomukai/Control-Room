@@ -5,8 +5,8 @@ one durable decision for the turn, the turn's continuation reads
 ``awaiting_decision``, and a reader follows the pending question through the
 turn store. Answering the decision starts its single successor turn (the answer
 is that turn's own question), cancelling it resolves the pause with no successor,
-and after a restart the decision stays visible and cancellable even though its
-successor can no longer be started.
+and after a restart the decision is rebuilt from its continuation snapshot so it
+stays answerable as long as the sealed checkpoint still verifies.
 
 Run with PYTHONPATH=personal python3 -B -m unittest discover -s personal/tests.
 """
@@ -405,35 +405,113 @@ class AnswerRouteTest(RuntimeBase):
 
 
 class RestartResolutionTest(RuntimeBase):
-    """A decision that outlived its runtime session: visible, cancellable, not
-    answerable, because the checkpoint handover lived in the lost process."""
+    """A decision that outlived its runtime session: the durable decision and
+    its continuation snapshot rebuild the pause in a fresh runtime."""
 
     def setUp(self):
         super().setUp()
         self.paused = self.pause("b" * 32)
+        self.answer = "Change personal/host.py."
 
-    def handler(self):
+    def restarted(self):
+        """A fresh runtime on the same store and conversation database: no live
+        session for the paused turn, exactly what a host restart leaves."""
+        runtime = Runtime(self.tmp.name, conversations=self.store)
+        runtime._sealed_checkpoint = lambda session, workspace, read=False: "body"
+        runtime._run = lambda *args, **kwargs: None
+        runtime._recall_access = lambda *args: (True, None, None)
+        return runtime
+
+    def handler(self, runtime):
         handler = Handler.__new__(Handler)
         handler.server = SimpleNamespace(
             library=self.store.library, conversations=self.store,
-            agents=SimpleNamespace(owns=lambda scope, session_id: None))  # no live session
+            agents=SimpleNamespace(
+                owns=lambda scope, session_id: None,  # no live session survives
+                answer_decision=lambda scope, session_id, decision_id, answer, memory_grant=None:
+                    runtime.answer_decision(scope, session_id, decision_id, answer,
+                                            memory_grant=memory_grant)))
         handler.json = Mock()
         handler.command = "POST"
-        handler.body = lambda *args, **kwargs: {}
+        handler.body = lambda *args, **kwargs: {"decisionId": decision_id(self.chat, self.paused.id),
+                                                "answer": self.answer}
         return handler
 
     def route(self, handler, session_id, operation):
         path = f"/api/mycelia/{self.scope}/native/{session_id}/{operation}"
         handler.native(NATIVE_ROUTE.fullmatch(path), SimpleNamespace(path=path, query=""))
 
-    def test_answering_after_a_restart_is_refused_and_leaves_the_decision(self):
-        with self.assertRaisesRegex(InputError, "did not survive the restart"):
-            self.route(self.handler(), self.paused.id, "answer")
+    def test_answering_after_a_restart_starts_the_successor_from_the_snapshot(self):
+        runtime = self.restarted()
+        seen = []
+        runtime._sealed_checkpoint = (lambda session, workspace, read=False:
+                                      seen.append(session.ripcord_digest) or "body")
+        handler = self.handler(runtime)
+        self.route(handler, self.paused.id, "answer")
+        status, payload = handler.json.call_args.args
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["status"], "started")
+        successor = payload["sessionId"]
+        self.assertFalse(payload["duplicate"])
+        self.assertIn(successor, runtime._sessions)
+        self.assertEqual(self.turn(successor)["question"], self.answer)
+        decision = self.store.decision(self.scope, self.paused.id)
+        self.assertEqual((decision["state"], decision["successorId"]), ("answered", successor))
+        self.assertEqual(self.turn(self.paused.id)["continuation"],
+                         {"state": "started", "owner": "host", "sessionId": successor, "message": None})
+        self.assertEqual(self.kinds().count("decision.answered"), 1)
+        self.assertEqual(self.kinds().count("continuation.started"), 1)
+        self.assertEqual(seen, [self.paused.ripcord_digest])
+        # The same answer again reports the successor already started.
+        turns = len(self.store.read(self.scope, self.chat)["turns"])
+        self.route(handler, self.paused.id, "answer")
+        status, duplicate = handler.json.call_args.args
+        self.assertEqual(status, 200)
+        self.assertEqual((duplicate["duplicate"], duplicate["sessionId"]), (True, successor))
+        self.assertEqual(len(self.store.read(self.scope, self.chat)["turns"]), turns)
+
+    def test_a_browser_reply_after_a_restart_resolves_the_decision(self):
+        runtime = self.restarted()
+        seen = []
+        runtime._sealed_checkpoint = (lambda session, workspace, read=False:
+                                      seen.append(session.ripcord_digest) or "body")
+        report = runtime.start(self.scope, "ws", self.workspace_path, self.chat,
+                               self.answer, [], rollover=True)
+        successor = report["sessionId"]
+        self.assertEqual(self.turn(successor)["question"], self.answer)
+        decision = self.store.decision(self.scope, self.paused.id)
+        self.assertEqual((decision["state"], decision["successorId"]), ("answered", successor))
+        self.assertEqual(self.turn(self.paused.id)["continuation"],
+                         {"state": "started", "owner": "host", "sessionId": successor, "message": None})
+        self.assertEqual(self.kinds().count("decision.answered"), 1)
+        self.assertEqual(self.kinds().count("continuation.started"), 1)
+        self.assertEqual(seen, [self.paused.ripcord_digest])
+
+    def test_two_fresh_runtimes_rebuild_the_same_persisted_digest(self):
+        reference = decision_id(self.chat, self.paused.id)
+        for _ in range(2):
+            predecessor = self.restarted()._recovered_predecessor(self.scope, self.chat, reference)
+            self.assertIsNotNone(predecessor)
+            self.assertEqual(predecessor.id, self.paused.id)
+            self.assertEqual(predecessor.ripcord_digest, self.paused.ripcord_digest)
+            self.assertTrue(predecessor.ripcord_wait)
+            self.assertEqual(predecessor.continuation_owner, "host")
+        snapshot = self.store.decision_snapshot(self.scope, self.paused.id)
+        self.assertEqual(snapshot["digest"], self.paused.ripcord_digest)
+        self.assertEqual(snapshot["resume"]["runtime_id"], "codex")
+
+    def test_a_decision_without_a_continuation_snapshot_stays_unanswerable(self):
+        with self.store.db(self.scope) as db:
+            db.execute("UPDATE pending_decisions SET continuation=NULL WHERE scope=? AND turn=?",
+                       (self.scope, self.paused.id))
+        handler = self.handler(self.restarted())
+        with self.assertRaisesRegex(ValueError, "did not survive the restart"):
+            self.route(handler, self.paused.id, "answer")
         self.assertEqual(self.store.decision(self.scope, self.paused.id)["state"], "pending")
         self.assertEqual(self.turn(self.paused.id)["continuation"]["state"], "awaiting_decision")
 
     def test_cancelling_after_a_restart_resolves_the_durable_decision(self):
-        handler = self.handler()
+        handler = self.handler(self.restarted())
         self.route(handler, self.paused.id, "cancel")
         status, payload = handler.json.call_args.args
         self.assertEqual(status, 200)

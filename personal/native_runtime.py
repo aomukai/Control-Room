@@ -703,7 +703,7 @@ class Runtime:
     def start(self, mycelium_id, workspace_id, workspace_path, conversation_id, question, memories,
               *, provider="configured", model=None, editor_context=None, identity=None, core_preset=None,
               effort=None, memory_grant=None, rollover=False, resume_from=None, continuation_owner=None,
-              own_continuation=False, decision_id=None):
+              own_continuation=False, decision_id=None, _previous=None):
         if type(rollover) is not bool or (resume_from is not None and (
                 not rollover or not conversation_id or not isinstance(resume_from, str)
                 or question != CONTINUATION_QUESTION or editor_context)):
@@ -835,6 +835,14 @@ class Runtime:
                 last = owned[0] if owned else None
                 if last and last.ripcord_wait and last.rollover_saved:
                     previous = last
+                elif _previous is not None:
+                    # An answer already rebuilt the paused turn from its durable
+                    # decision; starting its successor uses that same rebuild.
+                    previous = _previous
+                elif not owned:
+                    # A pause outlives the process: a browser reply after a
+                    # restart rebuilds the paused turn from its durable decision.
+                    previous = self._recovered_predecessor(mycelium_id, conversation_id, decision_id)
             if previous is not None:
                 if (not path or not recall_enabled or previous.conversation != conversation_id
                         or previous.thread_id != thread_id or previous.path != path
@@ -924,6 +932,43 @@ class Runtime:
         session = self._sessions.get(session_id)
         if session is None or session.mycelium != mycelium:
             raise ValueError("Unknown turn for this conversation.")
+        return session
+
+    def _recovered_predecessor(self, mycelium_id, conversation_id, decision_id):
+        """Rebuild the paused turn a restart left without a live session.
+
+        Only the durable decision and its continuation snapshot survive, so the
+        result is a synthetic completed checkpoint: enough to replay the same
+        answer path (claim, start, settle), never a session that emits events.
+        ``decision_id`` may be None for a browser reply that names no decision."""
+        if self._conversations is None:
+            return None
+        try:
+            recovered = self._conversations.recoverable_decision(mycelium_id, conversation_id)
+        except (OSError, sqlite3.Error, ValueError, KeyError):
+            return None
+        if recovered is None:
+            return None
+        decision, snapshot = recovered["decision"], recovered["snapshot"]
+        if decision_id is not None and decision["id"] != decision_id:
+            return None
+        with self._conversation_db() as db:
+            self._initialize_db(db)
+            row = db.execute("SELECT mycelium, workspace, path, thread_id FROM conversations WHERE id=?",
+                             (conversation_id,)).fetchone()
+        if row is None or row[:3] != (mycelium_id, snapshot.get("workspaceId"), snapshot.get("path")):
+            return None
+        digest, resume = snapshot.get("digest"), snapshot.get("resume")
+        if (not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
+                or not isinstance(resume, dict) or not isinstance(resume.get("runtime_id"), str)):
+            return None
+        owner = snapshot.get("owner")
+        session = _Session(decision["turnId"], mycelium_id, row[1], row[2], conversation_id, row[3])
+        session.status, session.rollover_enabled, session.rollover_saved = "completed", True, True
+        session.ripcord_wait = True
+        session.ripcord_digest = digest
+        session.continuation_owner = owner if owner in ("host", "caller") else "host"
+        session.resume = dict(resume)
         return session
 
     def rollover_ready(self, scope, turn, workspace, *, resume=False, memory_grant=None):
@@ -1235,9 +1280,9 @@ class Runtime:
         The answer becomes the successor's own question: the pause is resolved by
         starting the continuation, exactly as a browser reply to the pause does,
         and a duplicate answer reports the successor already started instead of
-        starting a second one. The checkpoint handover lives only in this
-        process, so after a restart the decision stays visible but cannot be
-        answered (see ``Handler.orphan_decision``)."""
+        starting a second one. After a restart the turn is rebuilt from its
+        durable decision and continuation snapshot, so the pause stays
+        answerable as long as the sealed checkpoint still verifies."""
         if not isinstance(decision_id, str) or not re.fullmatch(r"[a-f0-9]{32}", decision_id):
             raise ValueError("Unknown or stale decision for this checkpoint.")
         if memory_grant is not None and not isinstance(memory_grant, str):
@@ -1248,12 +1293,35 @@ class Runtime:
         if not answer.strip():
             raise ValueError("Enter an answer.")
         with self._lock:
-            session = self._get(mycelium_id, session_id)
-            if session.continuation == "started" and session.continuation_session:
-                return self._successor_report(session, decision_id, session.continuation_session, True)
-            if (not session.ripcord_wait or not session.rollover_saved or session.status != "completed"
-                    or session.continuation is not None):
+            session = self._sessions.get(session_id)
+            recovered = session is None or session.mycelium != mycelium_id
+            if recovered:
+                session = None
+            if session is not None:
+                if session.continuation == "started" and session.continuation_session:
+                    return self._successor_report(session, decision_id, session.continuation_session, True)
+                if (not session.ripcord_wait or not session.rollover_saved or session.status != "completed"
+                        or session.continuation is not None):
+                    raise ValueError("This decision is no longer pending.")
+                resume = dict(session.resume)
+        if session is None:
+            # No live turn holds this pause: after a restart only the durable
+            # decision and the continuation snapshot recorded with it remain.
+            durable = self._conversations.decision(mycelium_id, session_id)
+            if durable is None:
+                raise ValueError("Unknown turn for this conversation.")
+            if durable["id"] != decision_id:
+                raise ValueError("Unknown or stale decision for this checkpoint.")
+            if durable["state"] == "answered" and durable["successorId"]:
+                return {"status": "started", "sessionId": durable["successorId"],
+                        "turnId": durable["successorId"], "conversationId": durable["conversationId"],
+                        "decisionId": decision_id, "duplicate": True}
+            if durable["state"] != "pending":
                 raise ValueError("This decision is no longer pending.")
+            session = self._recovered_predecessor(mycelium_id, durable["conversationId"], decision_id)
+            if session is None:
+                raise ValueError("The runtime session for this checkpoint did not survive the restart. "
+                                 "Cancel the decision, or start a new turn.")
             resume = dict(session.resume)
         decision = self._conversations.claim_decision(mycelium_id, session.id, decision_id)
         if decision["state"] == "answered":
@@ -1267,7 +1335,7 @@ class Runtime:
                 effort=resume.get("effort"), identity=resume.get("identity"),
                 core_preset=resume.get("core_preset"),
                 memory_grant=memory_grant if memory_grant is not None else resume.get("memory_grant"),
-                rollover=True, decision_id=decision_id,
+                rollover=True, decision_id=decision_id, _previous=session if recovered else None,
             )
         except (ValueError, RuntimeError, OSError, sqlite3.Error):
             # The start produced no successor, so the decision may be answered again.
@@ -1301,6 +1369,38 @@ class Runtime:
             previous.continuation_session = successor
             previous.continuation_error = None
 
+    def _continuation_snapshot(self, session):
+        """The minimum a restart needs to answer this paused turn again.
+
+        Only replay inputs: the checkpoint digest verifies the sealed handover
+        against Mycelium, the binding says which turn it belongs to, and the
+        options are exactly the ones this turn was started with. The per-request
+        memory grant is deliberately absent: it is ephemeral consent, required
+        again on a fresh start."""
+        resume = session.resume if isinstance(session.resume, dict) else {}
+        preset = resume.get("core_preset")
+        runtime_id = resume.get("runtime_id")
+        if (not isinstance(session.ripcord_digest, str)
+                or not re.fullmatch(r"[a-f0-9]{64}", session.ripcord_digest)
+                or not isinstance(runtime_id, str)):
+            return None
+        return {
+            "digest": session.ripcord_digest,
+            "owner": session.continuation_owner,
+            "workspaceId": session.workspace,
+            "path": session.path,
+            "resume": {
+                "runtime_id": runtime_id,
+                "provider": resume.get("provider", "configured"),
+                "model": resume.get("model"),
+                "effort": resume.get("effort"),
+                "identity": resume.get("identity"),
+                "core_preset": ({key: preset.get(key) for key in
+                                 ("id", "name", "runtimeId", "provider", "model", "effort")}
+                                if isinstance(preset, dict) else None),
+            },
+        }
+
     def _record_decision(self, session):
         """Durably record the decision a paused checkpoint waits on, once.
 
@@ -1310,7 +1410,8 @@ class Runtime:
             return
         try:
             self._conversations.record_decision(session.mycelium, session.conversation, session.id,
-                                                session.ripcord_question)
+                                                session.ripcord_question,
+                                                continuation=self._continuation_snapshot(session))
         except (OSError, sqlite3.Error, ValueError, KeyError):
             session.continuation = "failed"
             session.continuation_error = "The host could not record the pending decision."
