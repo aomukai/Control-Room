@@ -1396,7 +1396,8 @@ class Runtime:
                 "effort": resume.get("effort"),
                 "identity": resume.get("identity"),
                 "core_preset": ({key: preset.get(key) for key in
-                                 ("id", "name", "runtimeId", "provider", "model", "effort")}
+                                 ("id", "name", "endpoint", "model", "cli", "runtimeId",
+                                  "provider", "effort")}
                                 if isinstance(preset, dict) else None),
             },
         }

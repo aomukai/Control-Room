@@ -11,19 +11,25 @@ stays answerable as long as the sealed checkpoint still verifies.
 Run with PYTHONPATH=personal python3 -B -m unittest discover -s personal/tests.
 """
 
+import json
+import sqlite3
 import threading
 import unittest
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
+from acp_runtime import AgentRuntimes
 from conversations import Conversations, decision_id
+from core_presets import CorePresets
 from host import NATIVE_ROUTE, Handler
-from memories import InputError
+from memories import InputError, Library as MemoryLibrary
+from memory_access import MemoryAccess
 from native_runtime import CONTINUATION_QUESTION, Runtime, _Session
+from openai_provider import OpenAICompatible
 
 PAYLOAD = ("Objective: ship the durable decision pause\n"
            "Verified: the store round-trips it\n"
@@ -522,6 +528,216 @@ class RestartResolutionTest(RuntimeBase):
         self.assertTrue(recorded["terminal"])
         self.assertEqual(self.kinds().count("decision.cancelled"), 1)
         self.assertEqual(self.kinds().count("continuation.failed"), 1)
+
+
+class _InertRegistry(AgentRuntimes):
+    """A real runtime registry whose agents spawn no process.
+
+    Every card runtime is a real ACPRuntime with an inert transport, so the
+    resolution the registry performs — not the ACP wire — is what a test
+    exercises. ``started`` records the runtime that actually began a turn and
+    ``verified`` every sealed checkpoint read, so a test can prove both which
+    runtime resolved a rebuilt checkpoint and that its digest was re-checked."""
+
+    def __init__(self, root, conversations, codex, **options):
+        self.started, self.verified = [], []
+        super().__init__(root, conversations, codex, **options)
+        self._inert(codex)
+
+    def _inert(self, runtime):
+        runtime._run = (lambda session, command, question, excerpts:
+                        self.started.append((runtime._runtime_id, session.id)))
+        runtime._sealed_checkpoint = (lambda session, workspace, read=False:
+                                      self.verified.append((session.id, read, session.ripcord_digest))
+                                      or "body")
+        runtime._recall_access = lambda *args: (True, None, None)
+        return runtime
+
+    def _agent_runtime(self, config):
+        return self._inert(super()._agent_runtime(config))
+
+
+class HeadlessCardRestartTest(unittest.TestCase):
+    """A paused workspace-card checkpoint answered after a restart.
+
+    The answer arrives over the real headless route with a registry rebuilt from
+    scratch: no live session holds the turn, so the successor can only be the
+    recorded card runtime, rebuilt from the durable continuation snapshot —
+    never the current selection, never a first/any available runtime."""
+
+    scope = "a" * 32
+    question = "Should the final answer be cobalt or silver?"
+    reply = "Change personal/host.py."
+
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name).resolve()  # the store only accepts canonical paths
+        # The registry and the ACP profile catalog make their own temp dirs; the
+        # environment's temp dir may itself be a symlink, which the store refuses.
+        canonical = patch("tempfile.tempdir", str(base))
+        canonical.start()
+        self.addCleanup(canonical.stop)
+        self.root = base / "data"
+        self.root.mkdir()
+        self.path = base / "project"
+        self.path.mkdir()
+        library = MemoryLibrary.__new__(MemoryLibrary)
+        library.root, library.catalog, library.attachments = self.root, self.root / "catalog.sqlite3", {}
+        with closing(sqlite3.connect(library.catalog)) as db, db:
+            db.executescript("""
+                CREATE TABLE mycelia(id PRIMARY KEY,name,normalized_name);
+                CREATE TABLE identities(id PRIMARY KEY,name);
+                CREATE TABLE identity_bindings(scope PRIMARY KEY,identity);
+                CREATE TABLE personal_ai(singleton PRIMARY KEY,scope,source_scope);
+            """)
+            db.execute("INSERT INTO mycelia VALUES (?,?,?)", (self.scope, self.scope, self.scope))
+            with closing(sqlite3.connect(self.root / f"{self.scope}.sqlite3")) as store, store:
+                store.execute("CREATE TABLE legacy(value)")
+                store.execute("INSERT INTO legacy VALUES (?)", (self.scope,))
+        library.start_personal_ai("Test", source_id=self.scope)
+        library.memory_access = MemoryAccess(library.catalog)
+        # Sealing a finished turn queues its capture; nothing here writes memory.
+        library.capture = lambda *args, **kwargs: {"id": "test-receipt"}
+        self.library = library
+        self.chats = Conversations(library, self.root)
+        self.addCleanup(self.chats.close)
+        self.providers = OpenAICompatible(self.root)
+        self.endpoint = self.providers.configure({"name": "Synthetic", "baseUrl": "https://example.invalid/v1"})
+        self.cards = CorePresets(self.root, None, None, self.providers)
+        for target, value in [("acp_runtime.discovered", []), ("acp_runtime.executable", Path("/bin/false")),
+                              ("acp_runtime.shutil.which", "/bin/false")]:
+            mock = patch(target, return_value=value)
+            mock.start()
+            self.addCleanup(mock.stop)
+        self.registry = self.restarted()
+        self.addCleanup(lambda: self.registry.close())
+
+    def restarted(self):
+        """A registry built from scratch on the same data root: what a host
+        restart leaves, with the paused turn's live session gone."""
+        codex = Runtime(self.root, conversations=self.chats)
+        return _InertRegistry(self.root, self.chats, codex, providers=self.providers)
+
+    def card(self):
+        return self.cards.create({"name": "One", "endpoint": self.endpoint["id"],
+                                  "model": "vendor/exact", "cli": "oh-my-pi"})
+
+    def paused_turn(self):
+        """A real card turn that stopped for the user: no process, a real
+        conversation row and a real durable pending decision for it."""
+        card = self.card()
+        data = {key: card[key] for key in ("runtimeId", "provider", "model", "effort")}
+        data.update(presetId=card["id"], workspaceId="project")
+        router = Handler.__new__(Handler)
+        router.server = SimpleNamespace(library=self.library, presets=self.cards, agents=self.registry)
+        runtime_id, config = router.native_configuration(self.scope, data)
+        self.assertEqual(runtime_id, self.registry.card_runtime(card)._runtime_id)
+        result = self.registry.start(runtime_id, self.scope, "project", self.path, None, "test", [],
+                                     rollover=True, **config)
+        agent = self.registry.for_turn(self.scope, result["sessionId"])
+        turn = agent._sessions[result["sessionId"]]
+        turn.worker.join(5)
+        turn.started_turn, turn.recall_enabled = True, True
+        turn.set_status("running")
+        agent._accept_ripcord(turn, {"objective": "ship the durable card decision",
+                                    "verified": "the registry rebuilds the card",
+                                    "next_action": "answer after a restart",
+                                    "ask_user": self.question})
+        agent._finish_capture(turn, "completed")
+        with agent._lock:
+            turn.set_status("completed")
+        decision = decision_id(result["conversationId"], turn.id)
+        self.assertEqual(self.chats.decision(self.scope, turn.id)["state"], "pending")
+        return SimpleNamespace(card=card, runtime_id=runtime_id, agent=agent, turn=turn,
+                               chat=result["conversationId"], decision=decision)
+
+    def snapshot(self, turn):
+        return self.chats.decision_snapshot(self.scope, turn)
+
+    def turn_row(self, chat, turn):
+        return {row["id"]: row for row in self.chats.read(self.scope, chat)["turns"]}[turn]
+
+    def kinds(self):
+        return [event["kind"] for event in self.chats.lifecycle(self.scope)["events"]]
+
+    def post(self, registry, turn_id, decision, reply=None):
+        """POST the answer through the real headless route."""
+        handler = Handler.__new__(Handler)
+        handler.server = SimpleNamespace(library=self.library, conversations=self.chats, agents=registry)
+        handler.command = "POST"
+        handler.json = Mock()
+        handler.body = lambda required, optional=(): {
+            "decisionId": decision, "answer": self.reply if reply is None else reply}
+        path = f"/api/mycelia/{self.scope}/native/{turn_id}/answer"
+        handler.native(NATIVE_ROUTE.fullmatch(path), SimpleNamespace(path=path, query=""))
+        return handler.json.call_args.args
+
+    def test_a_restart_answers_the_recorded_card_and_never_another_runtime(self):
+        paused = self.paused_turn()
+        recorded = self.snapshot(paused.turn.id)
+        self.assertEqual((recorded["resume"]["runtime_id"],
+                          recorded["resume"]["core_preset"]["cli"],
+                          recorded["resume"]["core_preset"]["endpoint"]),
+                         (paused.runtime_id, "oh-my-pi", self.endpoint["id"]))
+        self.registry.close()
+        fresh = self.registry = self.restarted()
+        self.assertIsNone(fresh.owns(self.scope, paused.turn.id))
+
+        status, payload = self.post(fresh, paused.turn.id, paused.decision)
+        self.assertEqual(status, 200)
+        self.assertEqual((payload["status"], payload["duplicate"]), ("started", False))
+        successor = payload["sessionId"]
+        # The successor belongs to the recorded card runtime, rebuilt from the
+        # snapshot, and no other runtime was started.
+        self.assertTrue(paused.runtime_id.startswith("omp-card-"))
+        restored = fresh.card_items[paused.runtime_id]
+        self.assertEqual(restored._sessions[successor].resume["runtime_id"], paused.runtime_id)
+        self.assertEqual(fresh.started, [(paused.runtime_id, successor)])
+        self.assertEqual(self.kinds().count("decision.answered"), 1)
+        self.assertEqual(self.turn_row(paused.chat, successor)["question"], self.reply)
+        decision = self.chats.decision(self.scope, paused.turn.id)
+        self.assertEqual((decision["state"], decision["successorId"]), ("answered", successor))
+        # The sealed checkpoint was re-verified by its digest before the start.
+        self.assertIn((paused.turn.id, True, paused.turn.ripcord_digest), fresh.verified)
+        # The same answer again reports its successor and starts nothing.
+        status, again = self.post(fresh, paused.turn.id, paused.decision, "a second answer")
+        self.assertEqual(status, 200)
+        self.assertEqual((again["duplicate"], again["sessionId"]), (True, successor))
+        self.assertEqual(fresh.started, [(paused.runtime_id, successor)])
+        self.assertEqual(len(self.chats.read(self.scope, paused.chat)["turns"]), 2)
+        self.assertEqual(self.kinds().count("decision.answered"), 1)
+
+    def test_a_record_without_the_card_identity_is_refused_not_substituted(self):
+        """A decision written before the snapshot carried the card's cli and
+        endpoint cannot be rebuilt: it is refused, not answered elsewhere."""
+        paused = self.paused_turn()
+        recorded = self.snapshot(paused.turn.id)
+        for key in ("cli", "endpoint"):
+            recorded["resume"]["core_preset"].pop(key)
+        with self.chats.db(self.scope) as db:
+            db.execute("UPDATE pending_decisions SET continuation=? WHERE scope=? AND turn=?",
+                       (json.dumps(recorded), self.scope, paused.turn.id))
+        self.registry.close()
+        fresh = self.registry = self.restarted()
+        with self.assertRaisesRegex(InputError, "no longer available"):
+            self.post(fresh, paused.turn.id, paused.decision)
+        self.assertEqual(fresh.started, [])
+        self.assertEqual(self.chats.decision(self.scope, paused.turn.id)["state"], "pending")
+        self.assertEqual(len(self.chats.read(self.scope, paused.chat)["turns"]), 1)
+
+    def test_a_changed_endpoint_is_refused_rather_than_answered_on_a_new_runtime(self):
+        paused = self.paused_turn()
+        self.providers.configure({"id": self.endpoint["id"], "name": "Repointed",
+                                  "baseUrl": "https://other.invalid/v1"})
+        self.registry.close()
+        fresh = self.registry = self.restarted()
+        with self.assertRaises(InputError):
+            self.post(fresh, paused.turn.id, paused.decision)
+        self.assertEqual(fresh.started, [])
+        self.assertEqual(self.chats.decision(self.scope, paused.turn.id)["state"], "pending")
+        self.assertEqual(self.turn_row(paused.chat, paused.turn.id)["continuation"]["state"],
+                         "awaiting_decision")
 
 
 if __name__ == "__main__":

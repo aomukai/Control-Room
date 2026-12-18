@@ -1692,7 +1692,8 @@ class AgentRuntimes:
             if agent is None:
                 agent = self.items.get(runtime_id)
                 if agent is None or not self.catalog.get(runtime_id, {}).get("available"):
-                    raise InputError("Choose an available agent runtime.")
+                    raise InputError("The runtime that started this checkpoint is no longer available. "
+                                     "Cancel the decision, or start a new turn.")
             runtime = self._transport(agent, workspace, path)
         return runtime.answer_decision(scope, turn, decision_id, answer, memory_grant=memory_grant)
 
