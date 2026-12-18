@@ -874,6 +874,9 @@ class ACPRuntime(Runtime):
                 self._conversations.record_steer(mycelium_id, conversation, turn, text, offset=offset)
             except (KeyError, OSError, RuntimeError, ValueError, sqlite3.Error):
                 pass
+        # The live turn accepted the message into its queue. Delivery is a
+        # separate, agent-confirmed fact recorded when the reply arrives.
+        self._record_lifecycle(session, "steer.accepted", state="accepted", detail={"pending": pending})
         return {"status": status, "pending": pending}
 
     def _run(self, session, command, question, excerpts):
@@ -1091,6 +1094,10 @@ class ACPRuntime(Runtime):
                     result = message.get("result") or {}
                     outcome = "failed" if "error" in message else str(result.get("outcome") or "injected")
                     session.emit("steer", text=text, status=outcome)
+                    # The agent's own report of what it did with the message:
+                    # 'injected' is delivery, anything else is not.
+                    self._record_lifecycle(session, "steer.delivered" if outcome == "injected"
+                                           else "steer.failed", state=outcome)
                     continue
                 if "method" not in message and message.get("id") == prompt:
                     if "error" in message:

@@ -337,6 +337,9 @@ class _Session:
     # says who may manage that continuation: the host ('host', the default) or
     # the caller ('caller', e.g. Mercury driving its own resume).
     resume: dict = field(default_factory=dict, repr=False)
+    # The turn this one resumes, when it was started as a continuation. The
+    # lifecycle log records it as the predecessor of every event on this turn.
+    predecessor: str | None = None
     continuation: str | None = None
     continuation_session: str | None = None
     continuation_error: str | None = None
@@ -855,6 +858,7 @@ class Runtime:
                 "identity": identity, "core_preset": core_preset, "memory_grant": memory_grant,
                 "continuation_owner": continuation_owner,
             }
+            session.predecessor = previous.id if previous is not None else None
             if account and self._plan is not None and self._runtime_id.startswith("omp-card-"):
                 session.plan_metadata = self._plan.cached_model(model, account)
             if self._conversations is not None:
@@ -960,6 +964,25 @@ class Runtime:
         try:
             self._conversations.set_continuation(session.mycelium, session.conversation, session.id,
                                                  state, session_id=session_id, error=error)
+        except (OSError, sqlite3.Error, ValueError, KeyError):
+            return
+        # The durable row is written: record the fact a reader can act on. A
+        # plain clear (state=None) starts nothing, so it emits no event.
+        if state == "started":
+            self._record_lifecycle(session, "continuation.started", succ_turn=session_id,
+                                   detail={"owner": session.continuation_owner})
+        elif state == "failed":
+            self._record_lifecycle(session, "continuation.failed", state=state, detail={"reason": error})
+
+    def _record_lifecycle(self, session, kind, *, state=None, succ_turn=None, detail=None):
+        """Append one observed lifecycle fact for this turn. Best effort: the
+        log is evidence, but a store failure must not break the turn."""
+        if self._conversations is None:
+            return
+        try:
+            self._conversations.record_lifecycle(
+                session.mycelium, session.conversation, session.id, kind, state=state,
+                pred_turn=session.predecessor, succ_turn=succ_turn, detail=detail)
         except (OSError, sqlite3.Error, ValueError, KeyError):
             pass
 
@@ -1169,7 +1192,14 @@ class Runtime:
             s.ripcord_payload = body
             s.ripcord_digest = sha256(body.encode()).hexdigest()
             s.emit("rollover", stage="accepted")
-            return "Handover accepted. Stop now; Control Room handles persistence and continuation."
+            waiting = s.ripcord_wait
+        # Recorded after the lock so the store write cannot stall the turn: the
+        # handover was accepted, and whether the runtime stopped to ask the
+        # user. The event carries no user content, only that a decision is due.
+        self._record_lifecycle(s, "checkpoint.accepted", detail={"waitingForUser": waiting})
+        if waiting:
+            self._record_lifecycle(s, "checkpoint.decision_requested")
+        return "Handover accepted. Stop now; Control Room handles persistence and continuation."
 
     def cancel(self, mycelium_id, session_id):
         with self._lock:
@@ -1505,6 +1535,11 @@ class Runtime:
                     # The row already advertises the continuation; the waiter
                     # spawned by the caller starts it.
                     session.continuation = "waiting"
+                waiting = session.ripcord_wait
+            if saved and waiting:
+                # The checkpoint is durable and the host holds it for the user's
+                # reply, so a reader can see why nothing is running.
+                self._record_lifecycle(session, "checkpoint.decision_requested")
             self._capture_delegations(session, delegations)
 
     def _cancel_before_turn(self, session):

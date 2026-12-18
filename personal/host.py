@@ -40,6 +40,9 @@ WORKSPACE_ROUTE = re.compile(r"/api/workspaces/([a-zA-Z0-9_-]{1,128})/(files|fil
 NATIVE_ROUTE = re.compile(
     r"/api/mycelia/([a-f0-9]{32})/native/(start|history|([a-zA-Z0-9_-]{1,128})/(events|decide|cancel|steer|rollover|ripcord))"
 )
+# The durable, ordered lifecycle log of one mind (see Conversations.lifecycle):
+# GET a page of checkpoint/continuation/steering facts, oldest first by default.
+LIFECYCLE_ROUTE = re.compile(r"/api/mycelia/([a-f0-9]{32})/lifecycle-events")
 # Plain OpenAI-compatible chat bound to a core card (endpoint + model). POST a
 # turn to the collection; GET history by preset and optional conversation id.
 SIMPLE_CHAT_ROUTE = re.compile(
@@ -150,6 +153,24 @@ class Handler(BaseHTTPRequestHandler):
         if len(value.encode("utf-8")) > 4096:
             raise InputError("The query may contain at most 4096 UTF-8 bytes.")
         return value
+
+    def queries(self, target, allowed):
+        """Parse a query string into at most the named keys, each at most once,
+        each at most 4096 UTF-8 bytes; any other key is refused."""
+        names = set(allowed)
+        try:
+            params = parse_qs(target.query, keep_blank_values=True, errors="strict",
+                              max_num_fields=len(names))
+        except (UnicodeError, ValueError) as error:
+            raise InputError("Invalid query string.") from error
+        if params.keys() - names:
+            raise InputError("Unsupported query parameter.")
+        for key, values in params.items():
+            if len(values) != 1:
+                raise InputError(f"Use {key} at most once for this request.")
+            if len(values[0].encode("utf-8")) > 4096:
+                raise InputError("The query may contain at most 4096 UTF-8 bytes.")
+        return {key: values[0] for key, values in params.items()}
 
     def authenticated(self):
         try:
@@ -491,6 +512,30 @@ class Handler(BaseHTTPRequestHandler):
         return runtime, dict(provider=provider, model=model, effort=effort, identity=identity, core_preset=preset,
                              memory_grant=data.get("memoryGrant"))
 
+    def lifecycle(self, match, target):
+        mycelium_id = match[1]
+        self.server.library.require_personal(mycelium_id)
+        if self.command != "GET":
+            raise KeyError(target.path)
+        params = self.queries(target, ("conversation", "turn", "after", "since", "limit", "order"))
+        after, limit = params.get("after"), params.get("limit")
+        # Parse only digits, and bound the digits, before touching int().
+        if after is not None and not re.fullmatch(r"[0-9]{1,18}", after):
+            raise InputError("Invalid lifecycle cursor.")
+        if limit is not None and not re.fullmatch(r"[0-9]{1,4}", limit):
+            raise InputError("Invalid lifecycle limit.")
+        conversation, turn = params.get("conversation"), params.get("turn")
+        for name, value in (("conversation", conversation), ("turn", turn)):
+            if value is not None and not re.fullmatch(r"[a-f0-9]{32}", value):
+                raise InputError(f"Invalid lifecycle {name}.")
+        order = params.get("order", "asc")
+        if order not in ("asc", "desc"):
+            raise InputError("Invalid lifecycle order.")
+        self.json(200, self.server.conversations.lifecycle(
+            mycelium_id, conversation=conversation, turn=turn,
+            after=int(after) if after is not None else None, since=params.get("since"),
+            limit=int(limit) if limit is not None else 100, order=order))
+
     def native(self, match, target):
         mycelium_id, action, session_id, operation = match.groups()
         self.server.library.require_personal(mycelium_id)
@@ -776,6 +821,10 @@ class Handler(BaseHTTPRequestHandler):
                 raise InputError(str(error)) from error
             except RuntimeError as error:
                 self.json(503, {"error": str(error)})
+            return
+        lifecycle_match = LIFECYCLE_ROUTE.fullmatch(target.path)
+        if lifecycle_match:
+            self.lifecycle(lifecycle_match, target)
             return
         match = MEMORY_ROUTE.fullmatch(target.path)
         explore_match = EXPLORE_ROUTE.fullmatch(target.path)

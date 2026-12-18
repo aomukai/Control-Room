@@ -25,6 +25,27 @@ UNSET = object()
 # Final turn states. A turn also needs its continuation chain resolved (see read).
 TERMINAL_TURN_STATES = ("complete", "failed", "interrupted", "canceled")
 ROUTE = re.compile(rf"/api/mycelia/({ID})/conversations(?:/({ID})(?:/(turns|retry))?)?")
+# Durable, ordered lifecycle events for host-owned continuation and steering.
+# Each kind names one fact the runtime actually observed when it wrote the row,
+# and nothing more: there is no delivery confirmation the runtime cannot make.
+LIFECYCLE_KINDS = (
+    # The runtime accepted and validated a handover. Not the save: the turn row
+    # written by the terminal capture is what makes the checkpoint durable.
+    "checkpoint.accepted",
+    # A saved checkpoint the host is holding for the user's reply.
+    "checkpoint.decision_requested",
+    # The host started the single successor turn for a verified checkpoint.
+    "continuation.started",
+    # The host resolved a continuation with no successor (failed, cancelled, or
+    # a restart). Never emitted for a plain clear, which starts nothing.
+    "continuation.failed",
+    # The live turn accepted a steering message into its queue.
+    "steer.accepted",
+    # The live agent reported it injected the steering message.
+    "steer.delivered",
+    # The live agent reported the steering message failed, or never answered.
+    "steer.failed",
+)
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY,title TEXT NOT NULL,created TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS turns(
@@ -61,11 +82,36 @@ CREATE TABLE IF NOT EXISTS memory_events(
  created TEXT NOT NULL,
  UNIQUE(turn,memory,kind,channel));
 CREATE INDEX IF NOT EXISTS memory_events_turn ON memory_events(turn);
+CREATE TABLE IF NOT EXISTS lifecycle_events(
+ seq INTEGER PRIMARY KEY AUTOINCREMENT,
+ scope TEXT NOT NULL,
+ conversation TEXT NOT NULL,
+ turn TEXT NOT NULL,
+ pred_turn TEXT,
+ succ_turn TEXT,
+ kind TEXT NOT NULL,
+ state TEXT,
+ detail TEXT,
+ created TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS lifecycle_events_scope ON lifecycle_events(scope, conversation, seq);
+CREATE INDEX IF NOT EXISTS lifecycle_events_turn ON lifecycle_events(turn, seq);
 """ + PROCESSING_SCHEMA
 
 
 def now():
     return datetime.now(timezone.utc).isoformat()
+
+
+def utc_timestamp(value):
+    """One ISO-8601 instant in the store's canonical UTC form, so timestamps
+    compare lexicographically. A naive value is refused rather than guessed."""
+    try:
+        parsed = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        raise InputError("Invalid timestamp.") from None
+    if parsed.tzinfo is None:
+        raise InputError("The timestamp needs a UTC offset.")
+    return parsed.astimezone(timezone.utc).isoformat()
 
 
 def capture_parts(text):
@@ -182,9 +228,14 @@ class Conversations:
                 # A continuation recorded as pending has no waiter after a
                 # restart. Resolve it to a non-pending state so no reader is
                 # left waiting on a continuation that cannot start.
-                for turn in db.execute("SELECT id FROM turns WHERE continuation='pending'").fetchall():
+                reason = "The host restarted before the continuation started."
+                for turn in db.execute("SELECT id, chat FROM turns WHERE continuation='pending'").fetchall():
                     db.execute("UPDATE turns SET continuation='failed', continuation_error=? WHERE id=?",
-                               ("The host restarted before the continuation started.", turn["id"]))
+                               (reason, turn["id"]))
+                    # Same transaction as the resolution: the log can never show
+                    # a failed continuation that no event explains.
+                    self._insert_lifecycle(db, scope, turn["chat"], turn["id"], "continuation.failed",
+                                           state="failed", detail={"reason": reason, "restart": True})
             self.recovered_scope = scope
 
     @contextmanager
@@ -801,6 +852,90 @@ class Conversations:
             db.execute("UPDATE turns SET continuation=?, continued_into=COALESCE(?,continued_into), "
                        "continuation_error=? WHERE id=?",
                        (state, session_id, transcript_text(error, 2000), turn_id))
+
+    @staticmethod
+    def _insert_lifecycle(db, scope, conversation, turn, kind, *, state=None, pred_turn=None,
+                          succ_turn=None, detail=None, created=None):
+        """Append one observed lifecycle fact inside the caller's transaction.
+        Nothing is rewritten later: the log is the order the runtime saw."""
+        if kind not in LIFECYCLE_KINDS:
+            raise InputError("Invalid lifecycle kind.")
+        if detail is not None and not isinstance(detail, dict):
+            raise InputError("Invalid lifecycle detail.")
+        cursor = db.execute(
+            "INSERT INTO lifecycle_events(scope,conversation,turn,pred_turn,succ_turn,kind,state,"
+            "detail,created) VALUES (?,?,?,?,?,?,?,?,?)",
+            (scope, conversation, turn, pred_turn, succ_turn, kind, state,
+             json.dumps(detail, allow_nan=False) if detail else None, created or now()))
+        return cursor.lastrowid
+
+    def record_lifecycle(self, scope, conversation, turn, kind, *, state=None, pred_turn=None,
+                         succ_turn=None, detail=None, created=None):
+        """Record one ordered lifecycle fact about a turn, durable across a
+        restart. The turn must exist in this scope, so the log never points at
+        a turn a reader cannot resolve."""
+        with self.db(scope) as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.native_turn(db, conversation, turn)
+            return self._insert_lifecycle(db, scope, conversation, turn, kind, state=state,
+                                          pred_turn=pred_turn, succ_turn=succ_turn, detail=detail,
+                                          created=created)
+
+    def lifecycle(self, scope, *, conversation=None, turn=None, after=None, since=None,
+                  limit=100, order="asc"):
+        """Read the durable lifecycle log for one scope, one page at a time.
+
+        Ordered by sequence, oldest first unless ``order='desc'``. ``after`` is
+        an exclusive cursor in that order (a previous page's ``cursor``), and
+        ``since`` restricts to events at or after an instant. The response
+        carries ``cursor`` and ``more`` so a caller follows the log with no gap
+        and no reordering."""
+        if order not in ("asc", "desc"):
+            raise InputError("Invalid lifecycle order.")
+        try:
+            limit = int(limit)
+        except (TypeError, ValueError):
+            raise InputError("Invalid lifecycle limit.") from None
+        if not 1 <= limit <= 1000:
+            raise InputError("Invalid lifecycle limit.")
+        if after is not None:
+            try:
+                after = int(after)
+            except (TypeError, ValueError):
+                raise InputError("Invalid lifecycle cursor.") from None
+            if after < 0:
+                raise InputError("Invalid lifecycle cursor.")
+        if since is not None:
+            since = utc_timestamp(since)
+        where, params = ["scope=?"], [scope]
+        if conversation is not None:
+            where.append("conversation=?")
+            params.append(conversation)
+        if turn is not None:
+            where.append("turn=?")
+            params.append(turn)
+        if after is not None:
+            # The bound follows the page direction, so the same cursor value
+            # walks the log either way.
+            where.append("seq>?" if order == "asc" else "seq<?")
+            params.append(after)
+        if since is not None:
+            where.append("created>=?")
+            params.append(since)
+        with self.db(scope) as db:
+            rows = db.execute(
+                f"SELECT * FROM lifecycle_events WHERE {' AND '.join(where)} "
+                f"ORDER BY seq {'DESC' if order == 'desc' else 'ASC'} LIMIT ?", (*params, limit + 1)
+            ).fetchall()
+        more = len(rows) > limit
+        events = [{
+            "id": row["seq"], "kind": row["kind"], "state": row["state"], "scope": row["scope"],
+            "conversationId": row["conversation"], "turnId": row["turn"],
+            "predTurnId": row["pred_turn"], "succTurnId": row["succ_turn"], "at": row["created"],
+            "detail": json.loads(row["detail"]) if row["detail"] else None,
+        } for row in rows[:limit]]
+        return {"scope": scope, "order": order, "count": len(events),
+                "cursor": events[-1]["id"] if events else after, "more": more, "events": events}
 
     def retry(self, scope, chat):
         with self.db(scope) as db:
