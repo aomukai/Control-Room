@@ -1139,6 +1139,9 @@ class ACPRuntime(Runtime):
                         session.server = None
                         session.approvals.clear()
                         session.set_status(status)
+                    # The same host-owned continuation lifecycle as the native
+                    # runtime: the capture above recorded it, this arms it.
+                    self._schedule_continuation(session)
 
     @staticmethod
     def _update(session, update):

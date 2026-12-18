@@ -129,6 +129,17 @@ class DreamTests(unittest.TestCase):
             self.assertIn('Yielded',self.work.run(self.settings,lambda:False))
         self.assertEqual(result,json.loads(self.plan.read_text()))
 
+    def test_busy_while_a_continuation_is_pending(self):
+        self.assertFalse(self.work.busy())
+        with self.server.conversations.db(self.scope) as db:
+            db.execute("UPDATE turns SET continuation='pending' WHERE id='1'")
+        # The row is complete, but the host-owned continuation has not run yet:
+        # dream work must not start on top of it.
+        self.assertTrue(self.work.busy())
+        with self.server.conversations.db(self.scope) as db:
+            db.execute("UPDATE turns SET continuation='failed' WHERE id='1'")
+        self.assertFalse(self.work.busy())
+
     def test_shadow(self):
         with self.lib.open(self.scope) as store:
             before=store.hashes()

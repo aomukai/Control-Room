@@ -26,7 +26,9 @@ class DreamWork:
                 return True
         with s.conversations.db(mind['id']) as db:
             return any(db.execute(sql).fetchone() for sql in (
-                "SELECT 1 FROM turns WHERE state='running' LIMIT 1",
+                # A turn whose row is complete but whose host-owned continuation
+                # is still to run is not finished either.
+                "SELECT 1 FROM turns WHERE state='running' OR continuation='pending' LIMIT 1",
                 "SELECT 1 FROM outbox WHERE state='queued' LIMIT 1",
                 "SELECT 1 FROM processing_jobs WHERE state IN ('queued','review') LIMIT 1"))
 

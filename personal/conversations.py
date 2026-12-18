@@ -22,6 +22,8 @@ from memories import InputError, checked_database, clean_text, MAX_MESSAGE_BYTES
 ID = r"[0-9a-f]{32}"
 PLAN_CORE = "chatgpt-plan:"
 UNSET = object()
+# Final turn states. A turn also needs its continuation chain resolved (see read).
+TERMINAL_TURN_STATES = ("complete", "failed", "interrupted", "canceled")
 ROUTE = re.compile(rf"/api/mycelia/({ID})/conversations(?:/({ID})(?:/(turns|retry))?)?")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY,title TEXT NOT NULL,created TEXT NOT NULL);
@@ -98,10 +100,23 @@ def delegation_ids(execution_id):
 
 def migrate_conversations(db):
     """Additive, idempotent migration: tolerate a turns table created before
-    mid-turn steering was recorded."""
+    mid-turn steering was recorded, or before host-owned continuation links."""
+    added = {
+        "steers": "TEXT NOT NULL DEFAULT '[]'",
+        # Host-owned continuation of a saved checkpoint. ``continuation`` is the
+        # turn's own state (pending -> started | failed); ``continued_into`` is
+        # the successor turn it was continued into; ``continuation_owner`` says
+        # who may manage it ('host', the default, or 'caller'); the error is the
+        # reason a pending continuation was resolved without a successor.
+        "continuation": "TEXT",
+        "continued_into": "TEXT",
+        "continuation_owner": "TEXT",
+        "continuation_error": "TEXT",
+    }
     columns = {row["name"] for row in db.execute("PRAGMA table_info(turns)")}
-    if "steers" not in columns:
-        db.execute("ALTER TABLE turns ADD COLUMN steers TEXT NOT NULL DEFAULT '[]'")
+    for name, declaration in added.items():
+        if name not in columns:
+            db.execute(f"ALTER TABLE turns ADD COLUMN {name} {declaration}")
 
 
 class Conversations:
@@ -164,6 +179,12 @@ class Conversations:
                     self.complete_provenance(db, turn["id"])
                     if turn["capture"]:
                         self.queue(db, turn["chat"], turn["id"], turn["question"], turn["answer"], activity)
+                # A continuation recorded as pending has no waiter after a
+                # restart. Resolve it to a non-pending state so no reader is
+                # left waiting on a continuation that cannot start.
+                for turn in db.execute("SELECT id FROM turns WHERE continuation='pending'").fetchall():
+                    db.execute("UPDATE turns SET continuation='failed', continuation_error=? WHERE id=?",
+                               ("The host restarted before the continuation started.", turn["id"]))
             self.recovered_scope = scope
 
     @contextmanager
@@ -325,7 +346,31 @@ class Conversations:
                 turn["steers"] = json.loads(turn["steers"] or "[]")
                 turn["receipts"] = [dict(row) for row in db.execute(
                     "SELECT role,part,state,error,receipt FROM outbox WHERE turn=? ORDER BY rowid", (t["id"],))]
+                owner = turn.pop("continuation_owner")
+                turn["continuation"] = {
+                    "state": turn.pop("continuation"),
+                    "owner": "caller" if owner == "caller" else "host",
+                    "sessionId": turn.pop("continued_into"),
+                    "message": turn.pop("continuation_error"),
+                }
                 turns.append(turn)
+            # A turn is terminal only when its own state is final and the whole
+            # continuation chain it started has resolved. Following the chain is
+            # how a reader sees a complete turn that is still being continued.
+            by_id = {turn["id"]: turn for turn in turns}
+
+            def resolved(turn, seen):
+                if turn["state"] not in TERMINAL_TURN_STATES:
+                    return False
+                if turn["continuation"]["state"] in ("pending", "starting"):
+                    return False
+                successor = by_id.get(turn["continuation"]["sessionId"])
+                if successor is None or successor["id"] in seen:
+                    return True
+                return resolved(successor, seen | {turn["id"]})
+
+            for turn in turns:
+                turn["terminal"] = resolved(turn, set())
             return {**dict(r), "turns": turns}
 
     @staticmethod
@@ -612,7 +657,7 @@ class Conversations:
                            (op, key, role, i, f"{role.capitalize()}: {part}"))
 
     def begin_native(self, scope, conversation_id, turn_id, question, *, runtime_name="Codex",
-                     provenance=None, identity=UNSET):
+                     provenance=None, identity=UNSET, continuation_owner=None):
         if not all(isinstance(value, str) and re.fullmatch(ID, value)
                    for value in (conversation_id, turn_id)):
             raise InputError("Invalid conversation or turn ID.")
@@ -636,9 +681,10 @@ class Conversations:
             core = "codex-native" if runtime_name == "Codex" else runtime_name
             provenance = dict(provenance or {})
             initial_retrieval = list(dict.fromkeys(provenance.get("retrievalIds") or []))
-            db.execute("INSERT INTO turns(id,chat,created,question,core,state,capture,evidence) "
-                       "VALUES(?,?,?,?,?,'running',1,?)",
-                       (turn_id, conversation_id, at, question, core, json.dumps(initial_retrieval)))
+            db.execute("INSERT INTO turns(id,chat,created,question,core,state,capture,evidence,continuation_owner) "
+                       "VALUES(?,?,?,?,?,'running',1,?,?)",
+                       (turn_id, conversation_id, at, question, core, json.dumps(initial_retrieval),
+                        continuation_owner))
             db.execute("INSERT INTO native_details VALUES (?,NULL)", (turn_id,))
             self.record_provenance(
                 db, scope, conversation_id, turn_id, "native", selected_identity,
@@ -700,9 +746,11 @@ class Conversations:
         return len(steers)
 
     def finish_native(self, scope, conversation_id, turn_id, state, answer=None, *, activity=None,
-                      error=None, observed=None, capture=None, delegations=None):
-        if state not in ("complete", "failed", "interrupted", "canceled"):
+                      error=None, observed=None, capture=None, delegations=None, continuation=None):
+        if state not in TERMINAL_TURN_STATES:
             raise InputError("Invalid final turn state.")
+        if continuation not in (None, "pending"):
+            raise InputError("Invalid continuation state.")
         with self.db(scope) as db:
             db.execute("BEGIN IMMEDIATE")
             turn = self.native_turn(db, conversation_id, turn_id)
@@ -710,8 +758,11 @@ class Conversations:
                 return
             answer = transcript_text(answer) or turn["answer"]
             activity = transcript_text(activity, 6000) or turn["activity"]
-            db.execute("UPDATE turns SET state=?,answer=?,error=? WHERE id=?",
-                       (state, answer, transcript_text(error, 2000), turn_id))
+            # A pending continuation is written with the terminal state in the
+            # same transaction, so a reader that sees this turn finished also
+            # sees, in one read, that its continuation is still to run.
+            db.execute("UPDATE turns SET state=?,answer=?,error=?,continuation=? WHERE id=?",
+                       (state, answer, transcript_text(error, 2000), continuation, turn_id))
             db.execute("UPDATE native_details SET activity=? WHERE turn=?", (activity, turn_id))
             self._note_used(db, turn_id, answer)
             actual: dict = {key: value for key, value in (observed or {}).items()
@@ -733,6 +784,23 @@ class Conversations:
                 if self.memory_processing is not None and answer:
                     self.memory_processing.enqueue(db, turn_id)
         self.wake.set()
+
+    def set_continuation(self, scope, conversation_id, turn_id, state, *, session_id=None, error=None):
+        """Persist one turn's host-owned continuation state and its successor.
+
+        Idempotent and additive: the same state may be recorded again, and a
+        successor id once recorded is never cleared by a later failure. Only the
+        host writes this; ``read`` exposes it per turn as ``continuation``."""
+        if state not in (None, "pending", "started", "failed"):
+            raise InputError("Invalid continuation state.")
+        if session_id is not None and not isinstance(session_id, str):
+            raise InputError("Invalid continuation session.")
+        with self.db(scope) as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.native_turn(db, conversation_id, turn_id)
+            db.execute("UPDATE turns SET continuation=?, continued_into=COALESCE(?,continued_into), "
+                       "continuation_error=? WHERE id=?",
+                       (state, session_id, transcript_text(error, 2000), turn_id))
 
     def retry(self, scope, chat):
         with self.db(scope) as db:

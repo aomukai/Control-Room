@@ -499,7 +499,8 @@ class Handler(BaseHTTPRequestHandler):
             if action == "history":
                 data = self.body(("workspaceId",), options)
             else:
-                data = self.body(("workspaceId", "question"), options + ("conversationId", "editorContext", "rollover", "resumeFrom"))
+                data = self.body(("workspaceId", "question"), options + ("conversationId", "editorContext",
+                                                                        "rollover", "resumeFrom", "continuationOwner"))
             workspace_id = data["workspaceId"]
             if workspace_id is not None:
                 workspace_id = clean_text(workspace_id, label="Workspace ID", max_bytes=128)
@@ -527,6 +528,12 @@ class Handler(BaseHTTPRequestHandler):
             memories = [] if config["identity"] else self.server.library.memories(mycelium_id, _split_inline_images(question)[0], limit=4)
             if "rollover" in data or "resumeFrom" in data:
                 config = {**config, "rollover": data.get("rollover", False), "resume_from": data.get("resumeFrom")}
+                # Who manages this turn's continuation: the host, or a caller
+                # (e.g. Mercury) that starts it itself. Defaults to the host.
+                if "continuationOwner" in data:
+                    if data["continuationOwner"] not in ("host", "caller"):
+                        raise InputError("Invalid continuation owner.")
+                    config = {**config, "continuation_owner": data["continuationOwner"]}
             self.json(201, self.server.agents.start(runtime_id, mycelium_id, workspace_id, workspace_path, conversation_id,
                                          question, memories, editor_context=editor_context, **config))
             return
