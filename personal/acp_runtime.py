@@ -26,7 +26,7 @@ from omp_tunnel import prepare_tunnel
 from native_runtime import (Runtime, _AppServer, DISPLAY_MESSAGE_CHARS, MAX_EVENTS, TURN_TIMEOUT,
                             TIMEOUT_EXTENSION, MAX_TIMEOUT_RECOVERIES, TIME_WARNING_SECONDS,
                             TIME_FINAL_WARNING_SECONDS, timeout_warning, time_warning,
-                            CANCEL_TIMEOUT, TERMINAL)
+                            CANCEL_TIMEOUT, TERMINAL, CONTINUATION_QUESTION)
 from runtime_discovery import RUNTIME_ID, RuntimeSettings, custom_row, discovered, executable
 from transcript import render_records, transcript_records
 
@@ -1356,6 +1356,7 @@ class AgentRuntimes:
         self.root = Path(root)
         self.conversations = conversations
         self.items = {"codex": codex}
+        codex.continuation = self.continue_turn
         self.card_items = {}
         self.catalog = {"codex": {
             "id": "codex", "name": codex._runtime_name, "protocol": "codex",
@@ -1422,11 +1423,17 @@ class AgentRuntimes:
                 "env": env or {}, "mounts": mounts,
                 "binding": [binding_command, args, row.get("modelBinding", files)]}
 
+    def _agent_runtime(self, config):
+        """One ACP runtime that reports saved checkpoints back to this registry."""
+        runtime = ACPRuntime(self.root, self.conversations, config)
+        runtime.continuation = self.continue_turn
+        return runtime
+
     def _set_entry(self, key, name, source, config):
         available = bool(config and config["command"])
         old = self.items.get(key)
         if available and old is None:
-            self.items[key] = ACPRuntime(self.root, self.conversations, config)
+            self.items[key] = self._agent_runtime(config)
         elif available and config != old.config:
             if any(self._running(runtime) for runtime in self._transports(old)):
                 available = False
@@ -1537,7 +1544,7 @@ class AgentRuntimes:
                 if agent is not None and self._running(agent):
                     raise InputError("Finish the active turn before changing endpoint settings.")
                 if agent is None:
-                    agent = self.card_items[key] = ACPRuntime(self.root, self.conversations, config)
+                    agent = self.card_items[key] = self._agent_runtime(config)
                 else:
                     agent.config = config
                     agent._runtime_name = config["name"]
@@ -1593,6 +1600,19 @@ class AgentRuntimes:
             return self._transport(agent, workspace, path).start(
                 scope, workspace, path, conversation, question, memories, **options
             )
+
+    def continue_turn(self, session, memory_grant=None):
+        """Start the host-owned continuation of a saved checkpoint.
+
+        Replays the finished turn's own binding through the same entry point as
+        any other start, so workspace, identity, checkpoint and memory
+        permissions are re-verified without a browser."""
+        options = dict(session.resume)
+        if memory_grant is not None:
+            options["memory_grant"] = memory_grant
+        return self.start(options.pop("runtime_id"), session.mycelium, session.workspace, session.path,
+                          session.conversation, CONTINUATION_QUESTION, [], resume_from=session.id,
+                          rollover=True, **options)
 
     @staticmethod
     def _running(runtime):

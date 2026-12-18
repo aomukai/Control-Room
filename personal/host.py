@@ -549,8 +549,14 @@ class Handler(BaseHTTPRequestHandler):
             self.body()
             self.json(200, runtime.request_ripcord(mycelium_id, session_id))
         elif operation == "rollover" and self.command == "POST":
-            data = self.body(("workspaceId",))
-            self.json(200, runtime.rollover_ready(mycelium_id, session_id, data["workspaceId"]))
+            data = self.body(("workspaceId",), ("resume", "memoryGrant"))
+            resume = data.get("resume", False)
+            memory_grant = data.get("memoryGrant")
+            if type(resume) is not bool or (
+                    memory_grant is not None and (not isinstance(memory_grant, str) or len(memory_grant) > 128)):
+                raise InputError("Invalid continuation request.")
+            self.json(200, runtime.rollover_ready(mycelium_id, session_id, data["workspaceId"],
+                                                  resume=resume, memory_grant=memory_grant))
         elif operation == "steer" and self.command == "POST":
             data = self.body(("message",))
             self.json(200, runtime.steer(mycelium_id, session_id, data["message"]))

@@ -4,6 +4,8 @@ const vm = require('node:vm');
 const src = require('node:fs').readFileSync(`${__dirname}/../public/native.js`, 'utf8');
 const part = (a, b) => src.slice(src.indexOf(a), src.indexOf(b, src.indexOf(a)));
 const flush = () => new Promise(resolve => setImmediate(resolve));
+// Requests are recorded inside the vm context: compare host-realm copies.
+const polls = f => f.checks.filter(c => c[0].endsWith('/rollover')).map(c => ({ ...c[1] }));
 
 async function fixture() {
   const nodes = {}, timers = new Map(), prefs = new Map(), starts = [], checks = [];
@@ -29,9 +31,9 @@ async function fixture() {
         if (ctx.failStart) throw Object.assign(new Error('Resume rejected'), { status: 404 });
         return { conversationId: 'chat', sessionId: `t${starts.length}` };
       }
-      checks.push([url, body.workspaceId]);
+      checks.push([url, body]);
       if (ctx.fail) throw new Error('Offline');
-      return { ready: ctx.ready ?? false };
+      return { ready: ctx.ready ?? false, continuation: ctx.continuation ?? null };
     }, pollNative() {},
   });
   vm.runInContext(part('const rolloverPrefs', 'function changeNativeScope') +
@@ -51,11 +53,12 @@ async function fixture() {
     await flush();
   }
   async function tick(n) {
+    const fired = [];
     for (let i = 0; i < n && timers.size; i++) {
       const [[fn, delay]] = timers;
-      assert.equal(delay, 1000);
-      timers.delete(fn); fn(); await flush();
+      timers.delete(fn); fired.push(delay); fn(); await flush();
     }
+    return fired;
   }
   return { ctx, element, view, state, starts, checks, event, finish, tick };
 }
@@ -107,8 +110,9 @@ test('ripcord retries failures and waits for normal checkpoint verification', as
   assert.equal(f.button.disabled, false);
   await f.button.click(); f.event('accepted'); f.ctx.ready = true;
   await f.finish(); await f.tick(4);
+  // The browser only reports; the host owns the continuation of the checkpoint.
   assert.equal(f.starts.length, 1);
-  await f.tick(2); assert.equal(f.starts[1].resumeFrom, 't1');
+  assert.deepEqual(polls(f)[0], { workspaceId: 'w', resume: false, memoryGrant: undefined });
 });
 
 test('cancel ignores late ripcord failures and checkpoint; queued work wins', async () => {
@@ -134,43 +138,55 @@ test('waiting for a decision holds the queue and never starts the timer', async 
   assert.equal(f.state.queued.length, 1); assert.equal(f.state.draft, 'unsent');
 });
 
-test('live checkpoint waits for readiness then five seconds; preserves chat and draft', async () => {
+test('a verified checkpoint is resumed by the host and adopted once', async () => {
   const f = await fixture();
   assert.equal(f.starts[0].rollover, true);
   f.event('offered');
   assert.match(f.element('native-rollover-status').text, /20 \/ 80/);
   assert.equal(f.checks.length, 0);
-  await f.finish(); await f.tick(6);
-  assert.deepEqual(f.checks[0], ['/native/t1/rollover', 'w']);
+  await f.finish();
+  assert.deepEqual(polls(f), [{ workspaceId: 'w', resume: false, memoryGrant: undefined }]);
+  assert.equal(f.starts.length, 1);
   f.ctx.ready = true; await f.tick(1);
-  assert.match(f.element('native-rollover-status').text, /5s/);
-  await f.tick(4); assert.equal(f.starts.length, 1);
-  await f.tick(3); assert.equal(f.starts.length, 2);
-  assert.equal(f.starts[1].resumeFrom, 't1');
-  assert.equal(f.starts[1].question, 'Resume from your verified checkpoint.');
-  assert.equal(f.starts[1].conversationId, 'chat');
-  assert.equal(f.state.draft, 'unsent'); assert.equal(f.state.turns[0].answer, 'done');
+  assert.match(f.element('native-rollover-status').text, /resuming this task/);
+  f.ctx.continuation = { state: 'started', sessionId: 't2' };
+  await f.tick(1);
+  assert.equal(f.starts.length, 1);
+  assert.equal(f.state.sessionId, 't2');
+  assert.equal(f.state.status, 'queued');
+  assert.equal(f.state.turns.at(-1).question, 'Resume from your verified checkpoint.');
+  assert.equal(f.state.turns[0].answer, 'done');
+  assert.equal(f.state.draft, 'unsent');
+  assert.equal(f.view.rolloverJob.turnId, 't2');
 });
 
-test('slow sealing after 75 seconds still resumes exactly once', async () => {
+test('slow sealing after 75 seconds still continues exactly once', async () => {
   const f = await fixture();
   let clock = 1000;
   f.ctx.Date = class extends Date { static now() { return clock; } };
   await f.finish(); clock += 75000; await f.tick(1);
   assert.equal(f.starts.length, 1);
   assert.match(f.element('native-rollover-status').text, /75s/);
-  f.ctx.ready = true; await f.tick(8);
-  assert.equal(f.starts.length, 2); assert.equal(f.starts[1].resumeFrom, 't1');
+  f.ctx.ready = true; f.ctx.continuation = { state: 'started', sessionId: 't2' };
+  await f.tick(1);
+  assert.equal(f.starts.length, 1);
+  assert.equal(f.state.sessionId, 't2');
+  assert.deepEqual(polls(f).map(c => c.resume), [false, false, false]);
 });
 
-test('explicit recovery after reload verifies before starting; double click ignored', async () => {
+test('explicit recovery after reload asks the host once; double click ignored', async () => {
   const f = await fixture();
   f.view.rolloverJob = null; f.state.sessionId = null; f.state.status = '';
   f.state.turns[0].checkpointId = 't1'; f.ctx.ready = true;
   const button = f.element('native-resume-checkpoint');
-  button.click(); button.click(); await flush();
-  assert.equal(f.checks.length, 1); assert.equal(f.starts.length, 1);
-  await f.tick(6); assert.equal(f.starts.length, 2); assert.equal(f.starts[1].resumeFrom,'t1');
+  button.click(); button.click(); await flush(); await flush();
+  assert.equal(f.checks.length, 1);
+  assert.deepEqual(polls(f), [{ workspaceId: 'w', resume: true, memoryGrant: undefined }]);
+  assert.equal(f.starts.length, 1);
+  f.ctx.continuation = { state: 'started', sessionId: 't2' };
+  await f.tick(1);
+  assert.equal(f.starts.length, 1);
+  assert.equal(f.state.sessionId, 't2');
 });
 
 test('real queue wins in FIFO order without resume', async () => {
@@ -181,51 +197,62 @@ test('real queue wins in FIFO order without resume', async () => {
   assert.equal(f.checks.length, 0); assert.equal(f.state.draft, 'unsent');
 });
 
-test('background tab keeps the verified handoff and arms the following turn', async () => {
+test('an adopted turn arms its own checkpoint and is followed the same way', async () => {
   const f = await fixture();
-  f.ctx.document.hidden = true;
-  f.ctx.document.visibilitychange?.();
   await f.finish();
-  assert.equal(f.checks.length, 1);
-  assert.equal(f.starts.length, 1);
-  f.ctx.ready = true;
-  await f.tick(7);
-  assert.equal(f.starts[1].resumeFrom, 't1');
+  f.ctx.ready = true; f.ctx.continuation = { state: 'started', sessionId: 't2' };
+  await f.tick(1);
+  assert.equal(f.state.sessionId, 't2');
   assert.equal(f.view.rolloverJob.turnId, 't2');
+  f.ctx.continuation = null;
   f.event('checkpoint', 't2');
   f.state.status = 'completed';
   f.ctx.finishRollover(f.view, f.state);
   await flush();
-  f.ctx.document.hidden = false;
-  f.ctx.document.visibilitychange?.();
-  await f.tick(7);
-  assert.deepEqual(f.starts.map(s => s.resumeFrom), [undefined, 't1', 't2']);
+  assert.deepEqual(f.checks.map(c => c[0]), ['/native/t1/rollover', '/native/t1/rollover', '/native/t2/rollover']);
+  f.ctx.ready = true; f.ctx.continuation = { state: 'started', sessionId: 't3' };
+  await f.tick(1);
+  assert.equal(f.state.sessionId, 't3');
+  assert.equal(f.starts.length, 1);
+  assert.equal(f.state.turns.length, 3);
 });
 
-for (const scenario of ['cancel','pagehide','changed','replay','failed','denied','grant','offline','mismatch','mode']) {
-  test(`no auto-resume: ${scenario}`, async () => {
+for (const [scenario, errors] of [['cancel', false], ['pagehide', false], ['changed', false],
+    ['replay', false], ['failed', false], ['offline', true], ['mismatch', true],
+    ['mode', false], ['denied', true]]) {
+  test(`the browser never starts a continuation by itself: ${scenario}`, async () => {
     const f = await fixture(); f.ctx.ready = true;
     if (scenario === 'replay') delete f.view.rolloverJob;
     if (scenario === 'offline') f.ctx.fail = true;
     if (scenario === 'mismatch') f.event('checkpoint', 'wrong');
+    if (scenario === 'denied') {
+      f.ctx.continuation = { state: 'failed', message: 'Checkpoint binding or memory access changed.' };
+    }
     await f.finish(scenario === 'failed' ? 'failed' : 'completed');
     if (scenario === 'cancel') f.element('native-rollover-cancel').click();
     if (scenario === 'pagehide') f.ctx.window.pagehide();
     if (scenario === 'changed') f.ctx.nativeView = { ...f.view };
     if (scenario === 'mode') f.ctx.mode = 'workbench';
-    if (scenario === 'denied') f.ctx.window.authorizeMemoryDestination = async () => ({ accepted: false });
-    if (scenario === 'grant') f.ctx.grant = 'changed';
     await f.tick(8);
-    assert.equal(f.starts.length, 1); assert.equal(f.state.turns[0].answer, 'done');
-    if (['offline','denied','grant','mismatch'].includes(scenario)) assert.ok(f.state.error);
+    assert.equal(f.starts.length, 1);
+    assert.equal(f.state.turns.length, 1);
+    assert.equal(Boolean(f.state.error), errors);
+    // An explicit cancel is the one browser action that stops the host's continuation.
+    if (scenario === 'cancel') {
+      assert.deepEqual(f.checks.map(c => c[0]), ['/native/t1/rollover', '/native/t1/cancel']);
+    }
   });
 }
 
-test('resume rejection leaves completed transcript, error and draft', async () => {
-  const f = await fixture(); f.ctx.ready = f.ctx.failStart = true;
-  await f.finish(); await f.tick(10);
-  assert.equal(f.starts.length, 2); assert.equal(f.state.error, 'Resume rejected');
-  assert.equal(f.state.turns.length, 1); assert.equal(f.state.draft, 'unsent');
+test('a failed continuation leaves the completed transcript, error and draft', async () => {
+  const f = await fixture();
+  f.ctx.ready = true;
+  f.ctx.continuation = { state: 'failed', message: 'A turn is still active in this workspace.' };
+  await f.finish(); await f.tick(1);
+  assert.equal(f.starts.length, 1);
+  assert.equal(f.state.error, 'Continuation stopped: A turn is still active in this workspace.');
+  assert.equal(f.state.turns.length, 1);
+  assert.equal(f.state.draft, 'unsent');
 });
 
 test('toggle is binding-specific, persisted and disabled outside workspace OMP', async () => {

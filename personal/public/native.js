@@ -295,16 +295,14 @@ element("native-rollover").addEventListener("change", ({ target }) => {
   const view = nativeView;
   if (!view?.supportsRollover) return;
   view.rollover = target.checked;
-  if (!view.rollover) cancelRollover();
+  if (!view.rollover) stopPendingRollover(view, currentConversation());
   rolloverPrefs.set(view.rolloverKey, view.rollover);
   try { localStorage.setItem(view.rolloverKey, view.rollover ? "1" : "0"); } catch { /* session only */ }
 });
 element("native-rollover-cancel").addEventListener("click", () => {
-  cancelRollover();
-  const state = currentConversation();
-  if (state) refreshNativeControls(state);
+  stopPendingRollover(nativeView, currentConversation());
 });
-// Switching browser tabs keeps the same IDE owner. Leaving the page does not.
+// The host owns continuation, so leaving the page only stops browser reporting.
 window.addEventListener("pagehide", () => cancelRollover());
 window.addEventListener("storage", (event) => {
   if (nativeView && event.key === nativeView.rolloverKey) {
@@ -370,16 +368,60 @@ function retryCheckpointId(view, state) {
   return id && (!state.sessionId || id === state.sessionId) ? id : null;
 }
 
-element("native-resume-checkpoint").addEventListener("click", () => {
+// The host owns continuation: the browser only reports it and adopts the turn
+// the host started. An explicit cancel or a disabled toggle stops the host.
+function stopPendingRollover(view, state) {
+  const job = view?.rolloverJob;
+  cancelRollover(view);
+  if (state) refreshNativeControls(state);
+  if (!job?.checkpoint || !view?.workspaceId) return;
+  request(`${view.base}/${encodeURIComponent(job.turnId)}/cancel`, { body: {} }).catch(() => {
+    // The host keeps its own continuation decision when it cannot be reached.
+  });
+}
+
+function adoptContinued(view, state, sessionId) {
+  if (!sessionId || state.sessionId === sessionId) return;
+  cancelRollover(view);
+  state.error = "";
+  state.sessionId = sessionId;
+  state.status = "queued";
+  state.cursor = 0;
+  state.replayAnswer = true;
+  state.awaitingUser = false;
+  state.completedMs = 0;
+  state.startedAt = Date.now();
+  state.turns.push({ question: "Resume from your verified checkpoint.", answer: "",
+    speaker: view.mindName, created: new Date(state.startedAt).toISOString() });
+  // Arm this turn so its own checkpoint is followed the same way.
+  view.rolloverJob = view.rollover && view.supportsRollover && mode === "files-view"
+    ? { controller: new AbortController(), grant: bindingBody(view).memoryGrant,
+      conversationId: state.conversationId, turnId: sessionId } : null;
+  storeNativeState(view.key, state);
+  renderNativeScope();
+  refreshNativeControls(state);
+  loadNativeHistory(view);
+  pollNative(view);
+}
+
+element("native-resume-checkpoint").addEventListener("click", async () => {
   const view = nativeView, state = currentConversation();
   const turnId = retryCheckpointId(view, state);
-  if (!turnId || document.hidden || mode !== "files-view" || workspaceView?.id !== view.workspaceId) return;
+  if (!turnId || mode !== "files-view" || workspaceView?.id !== view.workspaceId) return;
   cancelRollover(view);
+  const route = nativeMemoryRoute(view);
+  const valid = () => nativeView === view && currentConversation() === state;
+  const job = { controller: new AbortController(), grant: null, checkpoint: true, resume: true,
+    waiting: true, conversationId: state.conversationId, turnId };
+  view.rolloverJob = job;
+  const choice = await window.authorizeMemoryDestination(route, valid);
+  if (!valid() || view.rolloverJob !== job || !choice.accepted) return cancelRollover(view);
+  window.activateMemoryDestination(route);
   state.error = "";
   state.sessionId = turnId;
   state.status = "completed";
-  view.rolloverJob = { controller: new AbortController(), grant: bindingBody(view).memoryGrant,
-    checkpoint: true, conversationId: state.conversationId, turnId };
+  job.grant = window.memoryGrantFor(route);
+  job.waiting = false;
   finishRollover(view, state);
   refreshNativeControls(state);
 });
@@ -394,38 +436,37 @@ function finishRollover(view, state) {
   job.waiting = true;
   rolloverStatus("Waiting for Mycelium to verify the checkpoint…");
   const waitingSince = Date.now();
-  let seconds = 5;
-  function countdown() {
-    if (view.rolloverJob !== job) return;
-    if (!liveRollover(view, state, job) || turnRunning(state)) return cancelRollover(view);
-    if (seconds === 0) {
-      rolloverStatus("Checking permission to resume…");
-      startNativeTurn(view, state, "Resume from your verified checkpoint.", { resumeFrom: job.turnId });
-      return;
-    }
-    rolloverStatus(`Checkpoint verified. Resuming in this chat in ${seconds--}s…`);
-    job.timer = setTimeout(countdown, 1000);
-  }
   async function check() {
     if (view.rolloverJob !== job) return;
     if (!liveRollover(view, state, job)) return cancelRollover(view);
     try {
       const result = await request(`${view.base}/${encodeURIComponent(job.turnId)}/rollover`, {
-        body: { workspaceId: view.workspaceId }, signal: job.controller.signal,
+        body: {
+          workspaceId: view.workspaceId, resume: Boolean(job.resume),
+          memoryGrant: job.resume ? job.grant : undefined,
+        },
+        signal: job.controller.signal,
       });
       if (view.rolloverJob !== job) return;
-      if (result.ready === true) countdown();
-      else if (result.ready === false) {
-        const elapsed = Math.floor((Date.now() - waitingSince) / 1000);
-        if (elapsed >= 600) throw new Error("Still waiting for memory. Use Resume checkpoint to retry.");
-        rolloverStatus(`Saving checkpoint to Mycelium… ${elapsed}s elapsed. Auto-resume is still on.`);
-        job.timer = setTimeout(check, elapsed < 90 ? 1000 : 5000);
+      const continuation = result.continuation;
+      if (continuation?.sessionId) return adoptContinued(view, state, continuation.sessionId);
+      if (continuation?.state === "failed") {
+        throw new Error(continuation.message || "The continuation did not start.");
       }
-      else throw new Error("Invalid checkpoint response.");
+      const elapsed = Math.floor((Date.now() - waitingSince) / 1000);
+      if (elapsed >= 600) throw new Error("Still waiting for memory. Use Resume checkpoint to retry.");
+      if (result.ready === true) {
+        // Verified: the host resumes on its own; this banner only reports it.
+        rolloverStatus("Checkpoint verified. Control Room is resuming this task…");
+        job.timer = setTimeout(check, 5000);
+      } else if (result.ready === false) {
+        rolloverStatus(`Saving checkpoint to Mycelium… ${elapsed}s elapsed. The host is still preparing the continuation.`);
+        job.timer = setTimeout(check, elapsed < 90 ? 1000 : 5000);
+      } else throw new Error("Invalid checkpoint response.");
     } catch (error) {
       if (view.rolloverJob !== job) return;
       cancelRollover(view);
-      state.error = `Auto-resume stopped: ${error.message}`;
+      state.error = `Continuation stopped: ${error.message}`;
       refreshNativeControls(state);
     }
   }
@@ -1136,6 +1177,10 @@ function applyNativeEvent(view, state, event) {
         cancelRollover(view);
         break;
       }
+      if (event.stage === "continued" && event.turnId === state.sessionId) {
+        adoptContinued(view, state, event.sessionId);
+        break;
+      }
       const job = view.rolloverJob;
       if (!job || job.turnId !== state.sessionId || view !== nativeView) break;
       if (job.checkpoint || job.waiting || (event.stage !== "checkpoint" && event.turnId && event.turnId !== job.turnId)) break;
@@ -1154,7 +1199,7 @@ function applyNativeEvent(view, state, event) {
       } else if (event.stage === "checkpoint") {
         if (event.turnId !== job.turnId) {
           cancelRollover(view);
-          state.error = "Auto-resume stopped: checkpoint turn mismatch.";
+          state.error = "Continuation stopped: checkpoint turn mismatch.";
           break;
         }
         job.checkpoint = true;
@@ -1425,15 +1470,12 @@ element("native-form").addEventListener("submit", async (event) => {
   }
 });
 
-async function startNativeTurn(view, previous, question, { editorContext, fresh = false, attachmentNote = "", queued = false, resumeFrom } = {}) {
-  const resumeJob = resumeFrom && view.rolloverJob;
-  if (resumeFrom && (!liveRollover(view, previous, resumeJob) || !resumeJob.waiting
-      || resumeJob.turnId !== resumeFrom || previous.status !== "completed" || turnRunning(previous))) return;
-  if (!resumeFrom) cancelRollover(view);
+async function startNativeTurn(view, previous, question, { editorContext, fresh = false, attachmentNote = "", queued = false } = {}) {
+  cancelRollover(view);
   let state = previous;
   previous.starting = true;
   previous.error = "";
-  if (!fresh && !resumeFrom) previous.capture = "";
+  if (!fresh) previous.capture = "";
   previous.turnTools = 0;
   previous.turnMemories = 0;
   previous.turnIn = null;
@@ -1450,14 +1492,7 @@ async function startNativeTurn(view, previous, question, { editorContext, fresh 
     const route = nativeMemoryRoute(view);
     const valid = () => nativeView === view && currentConversation() === previous
       && (mode === "files-view" || (mode === "chat-workbench" && workbenchAgent === "codex"));
-    const consentCurrent = () => !resumeFrom || (liveRollover(view, previous, resumeJob)
-      && resumeJob.grant === window.memoryGrantFor(route));
-    if (!consentCurrent()) throw new Error("Auto-resume stopped: memory permission changed.");
-    const choice = await window.authorizeMemoryDestination(route, () => valid() && consentCurrent());
-    if (resumeFrom && (!choice.accepted || !consentCurrent())) {
-      if (view.rolloverJob === resumeJob) previous.error = "Auto-resume stopped: memory permission not confirmed.";
-      return;
-    }
+    const choice = await window.authorizeMemoryDestination(route, valid);
     if (!valid() || !choice.accepted) {
       if (valid() && choice.remembered) {
         previous.error = "Memory lookups were canceled for this card. Reset its choice in Manage core cards to change it.";
@@ -1465,7 +1500,7 @@ async function startNativeTurn(view, previous, question, { editorContext, fresh 
       return;
     }
     window.activateMemoryDestination(route);
-    if (!resumeFrom && !queued) element("native-context-kind").value = "none";
+    if (!queued) element("native-context-kind").value = "none";
     cancelRollover(view);
     const rollover = Boolean(view.rollover && view.supportsRollover);
     const binding = bindingBody(view);
@@ -1474,13 +1509,12 @@ async function startNativeTurn(view, previous, question, { editorContext, fresh 
     view.rolloverJob = job;
     const { conversationId, sessionId } = await request(`${view.base}/start`, {
       body: {
-        ...binding, rollover, resumeFrom,
+        ...binding, rollover,
         conversationId: fresh ? undefined : previous.conversationId || undefined,
         editorContext,
         question: attachmentNote ? question + attachmentNote : question,
       },
     });
-    if (resumeFrom && (!sessionId || conversationId !== previous.conversationId)) throw new Error("Auto-resume conversation mismatch.");
     if (job && conversationId && sessionId) Object.assign(job, { conversationId, turnId: sessionId });
     if (fresh) {
       if (previous.draft) savedNativeDrafts.set(nativeDraftKey(view, previous.conversationId), previous.draft);
@@ -1494,7 +1528,7 @@ async function startNativeTurn(view, previous, question, { editorContext, fresh 
     state.status = "queued";
     state.cursor = 0;
     state.replayAnswer = true;
-    if (!queued && !resumeFrom) state.draft = "";
+    if (!queued) state.draft = "";
     savedNativeDrafts.delete(nativeDraftKey(view, conversationId));
     state.startedAt = Date.now();
     const displayNote = view.workspaceId ? displayAttachmentNote(attachmentNote) : "";
@@ -1502,14 +1536,13 @@ async function startNativeTurn(view, previous, question, { editorContext, fresh 
     return true;
   } catch (error) {
     cancelRollover(view);
-    if (!resumeFrom && error.status === 404) {
+    if (error.status === 404) {
       window.clearStaleWorkspace?.();
       state.error = "That workspace is no longer available. Choose a workspace to continue.";
     } else {
       state.error = error.message;
     }
   } finally {
-    if (resumeFrom && view.rolloverJob === resumeJob) cancelRollover(view);
     previous.starting = false;
     if (nativeView?.key === view.key && currentConversation() === state) {
       renderNativeScope();

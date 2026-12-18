@@ -32,6 +32,10 @@ MAX_RPC_LINE = 4_000_000
 DISPLAY_MESSAGE_CHARS = 12_000
 CHECKPOINT_SECONDS = 2
 CHECKPOINT_GROWTH_START = 256 * 1024
+# The host owns adaptive continuation: it resumes only once the sealed checkpoint
+# verifies, and gives up waiting (never resumes) after this bound.
+CONTINUATION_QUESTION = "Resume from your verified checkpoint."
+CONTINUATION_WAIT_SECONDS = 540
 RPC_TIMEOUT = 25
 TURN_TIMEOUT = 90 * 60  # A deliberately long exploration can exceed half an hour; Stop still cancels sooner.
 from hooks import (HookAction, HookBus, MAX_TIMEOUT_RECOVERIES, TIMEOUT_EXTENSION,
@@ -327,6 +331,13 @@ class _Session:
     rollover_tier: int = 0
     rollover_depth: int = 0
     rollover_pending: dict = field(default_factory=dict)
+    # Host-owned continuation of a saved checkpoint: the options this turn was
+    # started with (replayed by the host) and its continuation state machine
+    # (None -> waiting -> starting -> started | failed).
+    resume: dict = field(default_factory=dict, repr=False)
+    continuation: str | None = None
+    continuation_session: str | None = None
+    continuation_error: str | None = None
     timeout_recoveries: int = 0
     timeout_requests: dict = field(default_factory=dict)
     timeout_warned: int = 0
@@ -438,6 +449,9 @@ class Runtime:
         self._plan = plan
         self._runtime_name = runtime_name
         self._runtime_id = runtime_id
+        # Set by the runtime registry: starts the continuation turn for a saved
+        # checkpoint through the same entry point as any other turn.
+        self.continuation = None
         self.hooks = HookBus()
         self.hooks.on("turn.time", "time-budget", time_budget_hook)
 
@@ -682,7 +696,7 @@ class Runtime:
               effort=None, memory_grant=None, rollover=False, resume_from=None):
         if type(rollover) is not bool or (resume_from is not None and (
                 not rollover or not conversation_id or not isinstance(resume_from, str)
-                or question != "Resume from your verified checkpoint." or editor_context)):
+                or question != CONTINUATION_QUESTION or editor_context)):
             raise ValueError("Invalid rollover request.")
         if not isinstance(question, str) or not question.strip():
             raise ValueError("Enter a question.")
@@ -780,8 +794,13 @@ class Runtime:
                 if previous.ripcord_wait:
                     raise ValueError("Checkpoint is waiting for your reply.")
             elif conversation_id and self._conversations is not None:
-                last = next((s for s in reversed(list(self._sessions.values()))
-                             if s.conversation == conversation_id and s.mycelium == mycelium_id), None)
+                owned = [s for s in reversed(list(self._sessions.values()))
+                         if s.conversation == conversation_id and s.mycelium == mycelium_id]
+                # A message the user wrote supersedes an automatic continuation.
+                for pending in owned:
+                    if pending.continuation in ("waiting", "starting"):
+                        pending.continuation = None
+                last = owned[0] if owned else None
                 if last and last.ripcord_wait and last.rollover_saved:
                     previous = last
             if previous is not None:
@@ -806,6 +825,12 @@ class Runtime:
                                identity_name=identity["name"] if identity else None,
                                recall_enabled=recall_enabled, recall_permission=permission,
                                plan_token=token, editor_context=editor_context)
+            # What a host-owned continuation of this turn's checkpoint needs to
+            # start through the registry again (permissions are re-checked there).
+            session.resume = {
+                "runtime_id": self._runtime_id, "provider": provider, "model": model, "effort": effort,
+                "identity": identity, "core_preset": core_preset, "memory_grant": memory_grant,
+            }
             if account and self._plan is not None and self._runtime_id.startswith("omp-card-"):
                 session.plan_metadata = self._plan.cached_model(model, account)
             if self._conversations is not None:
@@ -843,12 +868,111 @@ class Runtime:
             raise ValueError("Unknown turn for this conversation.")
         return session
 
-    def rollover_ready(self, scope, turn, workspace):
+    def rollover_ready(self, scope, turn, workspace, *, resume=False, memory_grant=None):
+        """Report checkpoint readiness, and with resume=True continue the task.
+
+        Readiness is the sealed checkpoint itself — never elapsed time. The host
+        owns the decision: a browser only observes, and resume requests are
+        idempotent because one continuation is ever started per checkpoint."""
+        if type(resume) is not bool or (memory_grant is not None and not isinstance(memory_grant, str)):
+            raise ValueError("Invalid continuation request.")
         with self._lock:
             session = self._get(scope, turn)
-        if session.ripcord_wait:
-            raise ValueError("Checkpoint is waiting for your reply.")
-        return {"ready": bool(self._sealed_checkpoint(session, workspace, read=False))}
+            if session.ripcord_wait:
+                raise ValueError("Checkpoint is waiting for your reply.")
+            if session.continuation == "failed" and resume:
+                session.continuation, session.continuation_error = None, None
+        if session.continuation == "started":
+            return {"ready": True, "continuation": self._continuation_state(session)}
+        ready = bool(self._sealed_checkpoint(session, workspace, read=False))
+        if ready and resume:
+            self._start_continuation(session, memory_grant=memory_grant)
+        return {"ready": ready, "continuation": self._continuation_state(session)}
+
+    @staticmethod
+    def _continuation_state(session):
+        if session.continuation is None:
+            return None
+        return {"state": session.continuation, "sessionId": session.continuation_session,
+                "message": session.continuation_error}
+
+    def _schedule_continuation(self, session):
+        """Arm the host-owned continuation of a saved checkpoint, if eligible."""
+        with self._lock:
+            if (self.continuation is None or session.continuation is not None
+                    or not session.rollover_enabled or not session.rollover_saved
+                    or session.ripcord_wait or session.closing
+                    or self._closing or session.status != "completed" or not session.workspace):
+                return
+            session.continuation = "waiting"
+        threading.Thread(target=self._wait_for_continuation, args=(session,), daemon=True).start()
+
+    def _wait_for_continuation(self, session):
+        deadline = time.monotonic() + CONTINUATION_WAIT_SECONDS
+        while True:
+            with self._lock:
+                if (self._closing or session.closing or session.continuation != "waiting"
+                        or session.status != "completed" or session.ripcord_wait):
+                    return
+                try:
+                    ready = bool(self._sealed_checkpoint(session, session.workspace, read=False))
+                except ValueError as error:
+                    # The checkpoint failed or was superseded: never continue it.
+                    session.continuation, session.continuation_error = "failed", str(error)
+                    session.emit("rollover", stage="continuation_failed", message=str(error))
+                    return
+            if ready:
+                self._start_continuation(session)
+                return
+            if time.monotonic() >= deadline:
+                with self._lock:
+                    if session.continuation == "waiting":
+                        session.continuation = "failed"
+                        session.continuation_error = ("Checkpoint memory was not ready in time. "
+                                                      "Use Resume checkpoint to retry.")
+                        session.emit("rollover", stage="continuation_failed",
+                                     message=session.continuation_error)
+                return
+            time.sleep(1)
+
+    def _start_continuation(self, session, *, memory_grant=None):
+        """Start the single continuation turn for a verified checkpoint."""
+        with self._lock:
+            if session.continuation in ("starting", "started"):
+                return session.continuation_session
+            if session.closing or self._closing:
+                return None
+            session.continuation = "starting"
+        try:
+            result = self.continuation(session, memory_grant)
+        except (OSError, RuntimeError, sqlite3.Error, ValueError, TypeError, KeyError) as error:
+            with self._lock:
+                session.continuation, session.continuation_error = "failed", str(error)
+            return None
+        with self._lock:
+            cancelled = session.continuation == "failed"
+            if not cancelled:
+                session.continuation = "started"
+                session.continuation_session = result.get("sessionId")
+                session.emit("rollover", stage="continued", turnId=session.id,
+                             sessionId=session.continuation_session)
+        if cancelled:
+            # An explicit Stop raced the start: do not leave the turn running.
+            self._stop_turn(session.mycelium, result.get("sessionId"))
+            return None
+        return session.continuation_session
+
+    def _stop_turn(self, mycelium_id, session_id):
+        """Stop a turn through whichever runtime owns it."""
+        registry = getattr(self.continuation, "__self__", None)
+        try:
+            owner = registry.for_turn(mycelium_id, session_id) if registry is not None else self
+        except (AttributeError, ValueError):
+            return
+        try:
+            owner.cancel(mycelium_id, session_id)
+        except (RuntimeError, ValueError):
+            pass
 
     def _sealed_checkpoint(self, session, workspace, *, read):
         from rollover import checkpoint
@@ -964,6 +1088,12 @@ class Runtime:
     def cancel(self, mycelium_id, session_id):
         with self._lock:
             session = self._get(mycelium_id, session_id)
+            # An explicit Stop also stops a continuation the host was about to start.
+            if session.continuation in ("waiting", "starting"):
+                session.continuation = "failed"
+                session.continuation_error = "Continuation cancelled."
+                session.emit("rollover", stage="continuation_failed",
+                             message=session.continuation_error)
             if session.status not in TERMINAL:
                 session.set_status("cancelling")
             return {"status": session.status}
@@ -1123,6 +1253,7 @@ class Runtime:
                         session.recall_url = None
                         session.server = None
                         session.set_status(status)
+                    self._schedule_continuation(session)
 
     def _start_recall(self, session):
         if session.recall_enabled:
