@@ -38,7 +38,7 @@ PROVIDER_TEMPLATE_ROUTE = re.compile(r"/api/provider-templates(?:/([a-f0-9]{32})
 EXPLORE_ROUTE = re.compile(r"/api/mycelia/([a-f0-9]{32})/memories/([^/]{1,2048})")
 WORKSPACE_ROUTE = re.compile(r"/api/workspaces/([a-zA-Z0-9_-]{1,128})/(files|file|search)")
 NATIVE_ROUTE = re.compile(
-    r"/api/mycelia/([a-f0-9]{32})/native/(start|history|([a-zA-Z0-9_-]{1,128})/(events|decide|cancel|steer|rollover|ripcord))"
+    r"/api/mycelia/([a-f0-9]{32})/native/(start|history|([a-zA-Z0-9_-]{1,128})/(events|decide|cancel|steer|rollover|ripcord|answer))"
 )
 # The durable, ordered lifecycle log of one mind (see Conversations.lifecycle):
 # GET a page of checkpoint/continuation/steering facts, oldest first by default.
@@ -586,7 +586,13 @@ class Handler(BaseHTTPRequestHandler):
             self.json(201, self.server.agents.start(runtime_id, mycelium_id, workspace_id, workspace_path, conversation_id,
                                          question, memories, editor_context=editor_context, **config))
             return
-        runtime = self.server.agents.for_turn(mycelium_id, session_id)
+        runtime = self.server.agents.owns(mycelium_id, session_id)
+        if runtime is None:
+            # No live session holds this turn: a checkpoint paused across a
+            # restart has only its durable decision left, and that is resolved
+            # here rather than mistaken for an unknown turn.
+            self.orphan_decision(mycelium_id, session_id, operation)
+            return
         if operation == "events" and self.command == "GET":
             after = self.query(target, "after", "0")
             if not re.fullmatch(r"[0-9]{1,12}", after):
@@ -616,8 +622,42 @@ class Handler(BaseHTTPRequestHandler):
         elif operation == "steer" and self.command == "POST":
             data = self.body(("message",))
             self.json(200, runtime.steer(mycelium_id, session_id, data["message"]))
+        elif operation == "answer" and self.command == "POST":
+            data = self.body(("decisionId", "answer"), ("memoryGrant",))
+            decision_id = clean_text(data["decisionId"], label="Decision ID", max_bytes=64)
+            answer = clean_text(data["answer"], label="Answer", max_bytes=MAX_MESSAGE_BYTES, strip=False)
+            memory_grant = data.get("memoryGrant")
+            if memory_grant is not None and (not isinstance(memory_grant, str) or len(memory_grant) > 128):
+                raise InputError("Invalid memory grant.")
+            self.json(200, runtime.answer_decision(mycelium_id, session_id, decision_id, answer,
+                                                   memory_grant=memory_grant))
         else:
             raise KeyError(target.path)
+
+    def orphan_decision(self, mycelium_id, session_id, operation):
+        """Resolve a paused checkpoint whose runtime session did not survive a
+        restart.
+
+        The durable decision stays visible, so cancelling it — the one thing that
+        still ends the pause — keeps working. Answering cannot: the checkpoint
+        handover its successor would resume (digest, thread and session options)
+        lived only in the process that is gone."""
+        service = self.server.conversations
+        decision = service.decision(mycelium_id, session_id)
+        if decision is None or decision["state"] not in ("pending", "starting"):
+            raise ValueError("Unknown turn for this conversation.")
+        if operation == "cancel" and self.command == "POST":
+            self.body()
+            service.mark_decision_cancelled(
+                mycelium_id, session_id, decision["id"],
+                "Cancelled after the restart that left the decision without a runtime session.")
+            self.json(200, {"status": "cancelled", "stopped": [], "continuation": None,
+                            "decision": decision["id"]})
+        elif operation == "answer" and self.command == "POST":
+            raise InputError("The runtime session for this checkpoint did not survive the restart. "
+                             "Cancel the decision, or start a new turn.")
+        else:
+            raise ValueError("Unknown turn for this conversation.")
 
     def simple_chat(self, match, target):
         mycelium_id, preset_id, action = match.groups()

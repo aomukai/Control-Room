@@ -34,6 +34,10 @@ LIFECYCLE_KINDS = (
     "checkpoint.accepted",
     # A saved checkpoint the host is holding for the user's reply.
     "checkpoint.decision_requested",
+    # The user's answer was accepted and its single successor started.
+    "decision.answered",
+    # The pending decision was cancelled instead, so no successor will run.
+    "decision.cancelled",
     # The host started the single successor turn for a verified checkpoint.
     "continuation.started",
     # The host resolved a continuation with no successor (failed, cancelled, or
@@ -95,6 +99,11 @@ CREATE TABLE IF NOT EXISTS lifecycle_events(
  created TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS lifecycle_events_scope ON lifecycle_events(scope, conversation, seq);
 CREATE INDEX IF NOT EXISTS lifecycle_events_turn ON lifecycle_events(turn, seq);
+CREATE TABLE IF NOT EXISTS pending_decisions(
+ id TEXT PRIMARY KEY,scope TEXT NOT NULL,conversation TEXT NOT NULL,turn TEXT NOT NULL,
+ question TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending',successor TEXT,reason TEXT,
+ created TEXT NOT NULL,resolved TEXT);
+CREATE UNIQUE INDEX IF NOT EXISTS pending_decision_turn ON pending_decisions(scope, turn);
 """ + PROCESSING_SCHEMA
 
 
@@ -142,6 +151,12 @@ def delegation_ids(execution_id):
     chat = hashlib.sha256(("delegation:" + execution_id).encode()).hexdigest()[:32]
     turn = hashlib.sha256(("delegation-turn:" + execution_id).encode()).hexdigest()[:32]
     return chat, turn
+
+
+def decision_id(conversation, turn):
+    """Stable id for one checkpoint's pending decision, so a duplicate answer,
+    a retry or a browser reply lands on the same row and the same successor."""
+    return hashlib.sha256(f"decision:{conversation}:{turn}".encode()).hexdigest()[:32]
 
 
 def migrate_conversations(db):
@@ -236,6 +251,22 @@ class Conversations:
                     # a failed continuation that no event explains.
                     self._insert_lifecycle(db, scope, turn["chat"], turn["id"], "continuation.failed",
                                            state="failed", detail={"reason": reason, "restart": True})
+                # A decision claimed for answering has no answer after a restart:
+                # the start it belonged to cannot be recovered, so it resolves
+                # like any other continuation with no successor. A decision still
+                # pending stays pending: it is durable, visible and cancellable.
+                claimed = "The host restarted while the decision was being answered."
+                for decision in db.execute(
+                    "SELECT id, conversation, turn FROM pending_decisions WHERE scope=? AND state='starting'",
+                    (scope,),
+                ).fetchall():
+                    db.execute("UPDATE pending_decisions SET state='failed',reason=?,resolved=? WHERE id=?",
+                               (claimed, now(), decision["id"]))
+                    db.execute("UPDATE turns SET continuation='failed',continuation_error=? WHERE id=?",
+                               (claimed, decision["turn"]))
+                    self._insert_lifecycle(db, scope, decision["conversation"], decision["turn"],
+                                           "continuation.failed", state="failed",
+                                           detail={"reason": claimed, "restart": True})
             self.recovered_scope = scope
 
     @contextmanager
@@ -373,6 +404,8 @@ class Conversations:
             if r is None:
                 raise KeyError(chat)
             turns = []
+            decisions = {row["turn"]: row for row in db.execute(
+                "SELECT * FROM pending_decisions WHERE scope=? AND conversation=?", (scope, chat))}
             for t in db.execute(f"""SELECT turns.*, activity, turn_provenance.snapshot,
                                 {JOB_STATE} AS processingState, processing_jobs.error AS processingError FROM turns
                                 LEFT JOIN native_details ON native_details.turn=turns.id
@@ -404,6 +437,12 @@ class Conversations:
                     "sessionId": turn.pop("continued_into"),
                     "message": turn.pop("continuation_error"),
                 }
+                # A decision is visible only while it is unresolved: an answered
+                # or cancelled one is history, kept on the row and in the log.
+                decision = decisions.get(t["id"])
+                turn["pendingDecision"] = (self._decision(decision)
+                                           if decision is not None
+                                           and decision["state"] in ("pending", "starting") else None)
                 turns.append(turn)
             # A turn is terminal only when its own state is final and the whole
             # continuation chain it started has resolved. Following the chain is
@@ -413,7 +452,7 @@ class Conversations:
             def resolved(turn, seen):
                 if turn["state"] not in TERMINAL_TURN_STATES:
                     return False
-                if turn["continuation"]["state"] in ("pending", "starting"):
+                if turn["continuation"]["state"] in ("pending", "starting", "awaiting_decision"):
                     return False
                 successor = by_id.get(turn["continuation"]["sessionId"])
                 if successor is None or successor["id"] in seen:
@@ -842,7 +881,7 @@ class Conversations:
         Idempotent and additive: the same state may be recorded again, and a
         successor id once recorded is never cleared by a later failure. Only the
         host writes this; ``read`` exposes it per turn as ``continuation``."""
-        if state not in (None, "pending", "started", "failed"):
+        if state not in (None, "pending", "started", "failed", "awaiting_decision"):
             raise InputError("Invalid continuation state.")
         if session_id is not None and not isinstance(session_id, str):
             raise InputError("Invalid continuation session.")
@@ -852,6 +891,127 @@ class Conversations:
             db.execute("UPDATE turns SET continuation=?, continued_into=COALESCE(?,continued_into), "
                        "continuation_error=? WHERE id=?",
                        (state, session_id, transcript_text(error, 2000), turn_id))
+
+    def record_decision(self, scope, conversation, turn, question):
+        """Record the host-owned decision one paused checkpoint waits on.
+
+        One row per turn, written once: the answer, the successor and the reason
+        a decision was resolved all live on that row, and a reader finds it
+        through the turn. The lifecycle event is written in the same
+        transaction, so a decision is never announced twice or without the
+        question the user is answering."""
+        question = clean_text(question, label="Decision question", max_bytes=4096, strip=False)
+        key, at = decision_id(conversation, turn), now()
+        with self.db(scope) as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.native_turn(db, conversation, turn)
+            cursor = db.execute(
+                "INSERT OR IGNORE INTO pending_decisions(id,scope,conversation,turn,question,state,created) "
+                "VALUES (?,?,?,?,?,'pending',?)", (key, scope, conversation, turn, question, at))
+            if not cursor.rowcount:
+                return key  # already recorded for this turn: no second event
+            db.execute("UPDATE turns SET continuation='awaiting_decision' WHERE id=?", (turn,))
+            self._insert_lifecycle(db, scope, conversation, turn, "checkpoint.decision_requested",
+                                   state="awaiting_decision",
+                                   detail={"decisionId": key, "question": question})
+        return key
+
+    def decision(self, scope, turn):
+        """The durable decision for this turn, or None when it never had one."""
+        with self.db(scope) as db:
+            row = db.execute("SELECT * FROM pending_decisions WHERE scope=? AND turn=?",
+                             (scope, turn)).fetchone()
+        return self._decision(row) if row is not None else None
+
+    @staticmethod
+    def _decision(row):
+        return {"id": row["id"], "turnId": row["turn"], "conversationId": row["conversation"],
+                "question": row["question"], "state": row["state"], "successorId": row["successor"],
+                "message": row["reason"], "createdAt": row["created"]}
+
+    def claim_decision(self, scope, turn, id):
+        """Atomically take an unresolved decision for answering.
+
+        pending -> starting, so two callers cannot both start the successor for
+        one decision. The row is returned either way: a decision already
+        answered is reported, not mistaken for a missing one."""
+        with self.db(scope) as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM pending_decisions WHERE scope=? AND turn=?",
+                             (scope, turn)).fetchone()
+            if row is None or row["id"] != id:
+                raise InputError("Unknown or stale decision for this checkpoint.")
+            if row["state"] == "pending":
+                db.execute("UPDATE pending_decisions SET state='starting' WHERE id=?", (id,))
+                row = db.execute("SELECT * FROM pending_decisions WHERE id=?", (id,)).fetchone()
+            return self._decision(row)
+
+    def mark_decision_answered(self, scope, turn, id, successor, owner="host"):
+        """Resolve a claimed decision into its successor, in one transaction.
+
+        Idempotent: an already answered decision reports the successor it has
+        rather than starting a second one. The decision row and the turn's own
+        continuation are written together, so no reader sees an answered
+        decision without the successor turn it names."""
+        with self.db(scope) as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM pending_decisions WHERE scope=? AND turn=?",
+                             (scope, turn)).fetchone()
+            if row is None or row["id"] != id:
+                raise InputError("Unknown or stale decision for this checkpoint.")
+            conversation = row["conversation"]
+            self.native_turn(db, conversation, turn)
+            if row["state"] == "answered":
+                return self._decision(row)
+            if row["state"] not in ("pending", "starting"):
+                raise InputError("This decision is no longer pending.")
+            db.execute("UPDATE pending_decisions SET state='answered',successor=?,reason=NULL,resolved=? "
+                       "WHERE id=?", (successor, now(), id))
+            db.execute("UPDATE turns SET continuation='started',continued_into=?,continuation_error=NULL "
+                       "WHERE id=?", (successor, turn))
+            self._insert_lifecycle(db, scope, conversation, turn, "decision.answered",
+                                   state="answered", succ_turn=successor, detail={"decisionId": id})
+            self._insert_lifecycle(db, scope, conversation, turn, "continuation.started",
+                                   state="started", succ_turn=successor, detail={"owner": owner})
+            return self._decision(db.execute("SELECT * FROM pending_decisions WHERE id=?",
+                                             (id,)).fetchone())
+
+    def mark_decision_cancelled(self, scope, turn, id, reason):
+        """Resolve a pending decision with no successor, in one transaction.
+
+        Idempotent for an already cancelled decision; an answered one is not
+        cancellable, because its successor is already running."""
+        reason = transcript_text(reason, 2000) or "The decision was cancelled."
+        with self.db(scope) as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM pending_decisions WHERE scope=? AND turn=?",
+                             (scope, turn)).fetchone()
+            if row is None or row["id"] != id:
+                raise InputError("Unknown or stale decision for this checkpoint.")
+            conversation = row["conversation"]
+            self.native_turn(db, conversation, turn)
+            if row["state"] == "cancelled":
+                return self._decision(row)
+            if row["state"] not in ("pending", "starting"):
+                raise InputError("This decision is no longer pending.")
+            db.execute("UPDATE pending_decisions SET state='cancelled',reason=?,resolved=? WHERE id=?",
+                       (reason, now(), id))
+            db.execute("UPDATE turns SET continuation='failed',continuation_error=? WHERE id=?",
+                       (reason, turn))
+            self._insert_lifecycle(db, scope, conversation, turn, "decision.cancelled",
+                                   state="cancelled", detail={"decisionId": id, "reason": reason})
+            self._insert_lifecycle(db, scope, conversation, turn, "continuation.failed",
+                                   state="failed", detail={"reason": reason})
+            return self._decision(db.execute("SELECT * FROM pending_decisions WHERE id=?",
+                                             (id,)).fetchone())
+
+    def release_decision(self, scope, turn, id):
+        """Return a claimed decision to pending: the start it belonged to
+        produced no successor, so it may be answered again."""
+        with self.db(scope) as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE pending_decisions SET state='pending' WHERE scope=? AND turn=? "
+                       "AND id=? AND state='starting'", (scope, turn, id))
 
     @staticmethod
     def _insert_lifecycle(db, scope, conversation, turn, kind, *, state=None, pred_turn=None,

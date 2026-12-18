@@ -1646,7 +1646,11 @@ class AgentRuntimes:
             agent.workbench = OmpWorkbenchRuntime(agent)
         return agent.workbench
 
-    def for_turn(self, scope, session_id):
+    def owns(self, scope, session_id):
+        """The live runtime holding this turn, or None when no session survives.
+
+        A paused checkpoint's decision outlives the process: after a restart the
+        durable decision has no runtime session, and the caller resolves it."""
         with self.lock:
             for agent in (*self.items.values(), *self.card_items.values()):
                 for runtime in self._transports(agent):
@@ -1654,7 +1658,13 @@ class AgentRuntimes:
                         turn = runtime._sessions.get(session_id)
                         if turn and turn.mycelium == scope:
                             return runtime
-        raise ValueError("Unknown turn for this conversation.")
+        return None
+
+    def for_turn(self, scope, session_id):
+        runtime = self.owns(scope, session_id)
+        if runtime is None:
+            raise ValueError("Unknown turn for this conversation.")
+        return runtime
 
     def close(self):
         for agent in (*self.items.values(), *self.card_items.values()):

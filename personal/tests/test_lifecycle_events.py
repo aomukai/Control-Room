@@ -22,7 +22,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from acp_runtime import ACPRuntime
-from conversations import Conversations
+from conversations import Conversations, decision_id
 from host import LIFECYCLE_ROUTE, Handler
 from memories import InputError
 from native_runtime import CONTINUATION_QUESTION, Runtime, _Session
@@ -92,8 +92,18 @@ class Base(unittest.TestCase):
         return {t["id"]: t for t in self.store.read(self.scope, self.chat)["turns"]}[turn_id]
 
     def settle(self, session, seconds=5):
+        """Wait for the host's continuation to resolve.
+
+        Poll under the runtime lock: the writer holds it while it sets the
+        in-memory state *and* writes the durable turn row, so observing the state
+        here means the store already carries it — a lock-free read could return
+        before the row a reader follows has been written."""
         end = monotonic() + seconds
-        while session.continuation in ("waiting", "starting") and monotonic() < end:
+        while monotonic() < end:
+            with self.runtime._lock:
+                state = session.continuation
+            if state not in ("waiting", "starting"):
+                return state
             sleep(.02)
         return session.continuation
 
@@ -223,12 +233,25 @@ class LifecycleLogTest(Base):
         self.assertNotIn("continuation.started", self.kinds())
         self.assertNotIn("continuation.failed", self.kinds())
         asked = [event for event in events if event["kind"] == "checkpoint.decision_requested"]
-        self.assertTrue(asked)
-        # The decision is announced without carrying any user content.
-        self.assertEqual({event["detail"] for event in asked}, {None})
-        self.assertTrue(all(event["turnId"] == turn.id for event in asked))
-        self.assertIsNone(self.turn(turn.id)["continuation"]["state"])
-        self.assertTrue(self.turn(turn.id)["terminal"])
+        # The decision is announced exactly once, in the same transaction that
+        # makes the pause durable, carrying the id and the question answered.
+        question = "Which file should I change?"
+        self.assertEqual(len(asked), 1)
+        self.assertEqual(asked[0]["detail"],
+                         {"decisionId": decision_id(self.chat, turn.id), "question": question})
+        self.assertEqual(asked[0]["state"], "awaiting_decision")
+        self.assertEqual(asked[0]["turnId"], turn.id)
+        recorded = self.turn(turn.id)
+        self.assertEqual(recorded["continuation"],
+                         {"state": "awaiting_decision", "owner": "host", "sessionId": None,
+                          "message": None})
+        self.assertEqual(recorded["pendingDecision"],
+                         {"id": decision_id(self.chat, turn.id), "turnId": turn.id,
+                          "conversationId": self.chat, "question": question, "state": "pending",
+                          "successorId": None, "message": None,
+                          "createdAt": recorded["pendingDecision"]["createdAt"]})
+        self.assertIsInstance(recorded["pendingDecision"]["createdAt"], str)
+        self.assertFalse(recorded["terminal"])
         self.assertEqual(self.started, [])
 
     def test_a_continuation_that_never_becomes_ready_records_why(self):

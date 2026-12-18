@@ -328,6 +328,9 @@ class _Session:
     ripcord_payload: str | None = field(default=None, repr=False)
     ripcord_digest: str | None = None
     ripcord_wait: bool = False
+    # The question a paused checkpoint waits on, kept for the durable decision
+    # recorded when the terminal capture makes the pause real.
+    ripcord_question: str | None = None
     rollover_tier: int = 0
     rollover_depth: int = 0
     rollover_pending: dict = field(default_factory=dict)
@@ -700,7 +703,7 @@ class Runtime:
     def start(self, mycelium_id, workspace_id, workspace_path, conversation_id, question, memories,
               *, provider="configured", model=None, editor_context=None, identity=None, core_preset=None,
               effort=None, memory_grant=None, rollover=False, resume_from=None, continuation_owner=None,
-              own_continuation=False):
+              own_continuation=False, decision_id=None):
         if type(rollover) is not bool or (resume_from is not None and (
                 not rollover or not conversation_id or not isinstance(resume_from, str)
                 or question != CONTINUATION_QUESTION or editor_context)):
@@ -712,6 +715,11 @@ class Runtime:
         # predecessor's owner unless the caller says otherwise.
         if continuation_owner not in (None, "host", "caller"):
             raise ValueError("Invalid continuation owner.")
+        # An answer to a paused checkpoint names the durable decision it resolves,
+        # so a stale or foreign id is refused rather than answered blindly.
+        if decision_id is not None and (not isinstance(decision_id, str)
+                                        or not re.fullmatch(r"[a-f0-9]{32}", decision_id)):
+            raise ValueError("Unknown or stale decision for this checkpoint.")
         if not isinstance(question, str) or not question.strip():
             raise ValueError("Enter a question.")
         clean_text(question, label="Question", max_bytes=MAX_MESSAGE_BYTES, strip=False)
@@ -803,6 +811,7 @@ class Runtime:
                 raise RuntimeError("Could not open the conversation store.") from None
             depth = 0
             previous = None
+            previous_decision = None
             if resume_from is not None:
                 previous = self._get(mycelium_id, resume_from)
                 if previous.ripcord_wait:
@@ -831,6 +840,19 @@ class Runtime:
                         or previous.thread_id != thread_id or previous.path != path
                         or (permission is not None and not permission())):
                     raise ValueError("Checkpoint binding or memory access changed.")
+                # A paused checkpoint has a durable decision, and answering it is
+                # what resolves that decision: the answer becomes the successor's
+                # own question, exactly as a browser reply to the pause. The
+                # lookup is inside the lock that already does store I/O here.
+                if previous.ripcord_wait and self._conversations is not None:
+                    previous_decision = self._conversations.decision(previous.mycelium, previous.id)
+                    if previous_decision is None:
+                        if decision_id is not None:
+                            raise ValueError("Unknown or stale decision for this checkpoint.")
+                    elif decision_id is not None and previous_decision["id"] != decision_id:
+                        raise ValueError("Unknown or stale decision for this checkpoint.")
+                    elif previous_decision["state"] not in ("pending", "starting"):
+                        raise ValueError("This decision is no longer pending.")
                 payload = self._sealed_checkpoint(previous, workspace_id, read=True)
                 if not payload:
                     raise ValueError("Checkpoint memory not ready.")
@@ -889,6 +911,12 @@ class Runtime:
             session.worker = worker
             self._sessions[session.id] = session
             worker.start()
+            # The pause is resolved only once its successor session exists, so an
+            # answered decision always names a started turn; a browser reply to
+            # the same pause resolves it through this same path.
+            if previous_decision is not None:
+                self._settle_decision(previous, previous_decision, session.id,
+                                      owner=previous.continuation_owner)
             return {"sessionId": session.id, "turnId": session.id, "conversationId": conversation_id,
                     "continuationOwner": continuation_owner}
 
@@ -1189,22 +1217,136 @@ class Runtime:
             if checkpoint(MARKER + "\n" + body) != body:
                 raise ValueError("Incomplete handover.")
             s.ripcord_wait = bool(question)
+            s.ripcord_question = question or None
             s.ripcord_payload = body
             s.ripcord_digest = sha256(body.encode()).hexdigest()
             s.emit("rollover", stage="accepted")
             waiting = s.ripcord_wait
         # Recorded after the lock so the store write cannot stall the turn: the
         # handover was accepted, and whether the runtime stopped to ask the
-        # user. The event carries no user content, only that a decision is due.
+        # user. The pending decision itself is recorded once, when the terminal
+        # capture makes the pause durable (see _record_decision).
         self._record_lifecycle(s, "checkpoint.accepted", detail={"waitingForUser": waiting})
-        if waiting:
-            self._record_lifecycle(s, "checkpoint.decision_requested")
         return "Handover accepted. Stop now; Control Room handles persistence and continuation."
+
+    def answer_decision(self, mycelium_id, session_id, decision_id, answer, *, memory_grant=None):
+        """Answer a paused checkpoint, starting its single successor turn.
+
+        The answer becomes the successor's own question: the pause is resolved by
+        starting the continuation, exactly as a browser reply to the pause does,
+        and a duplicate answer reports the successor already started instead of
+        starting a second one. The checkpoint handover lives only in this
+        process, so after a restart the decision stays visible but cannot be
+        answered (see ``Handler.orphan_decision``)."""
+        if not isinstance(decision_id, str) or not re.fullmatch(r"[a-f0-9]{32}", decision_id):
+            raise ValueError("Unknown or stale decision for this checkpoint.")
+        if memory_grant is not None and not isinstance(memory_grant, str):
+            raise ValueError("Invalid memory grant.")
+        if self._conversations is None:
+            raise ValueError("Unknown turn for this conversation.")
+        answer = clean_text(answer, label="Answer", max_bytes=MAX_MESSAGE_BYTES, strip=False)
+        if not answer.strip():
+            raise ValueError("Enter an answer.")
+        with self._lock:
+            session = self._get(mycelium_id, session_id)
+            if session.continuation == "started" and session.continuation_session:
+                return self._successor_report(session, decision_id, session.continuation_session, True)
+            if (not session.ripcord_wait or not session.rollover_saved or session.status != "completed"
+                    or session.continuation is not None):
+                raise ValueError("This decision is no longer pending.")
+            resume = dict(session.resume)
+        decision = self._conversations.claim_decision(mycelium_id, session.id, decision_id)
+        if decision["state"] == "answered":
+            return self._successor_report(session, decision_id, decision["successorId"], True)
+        if decision["state"] != "starting":
+            raise ValueError("This decision is no longer pending.")
+        try:
+            result = self.start(
+                mycelium_id, session.workspace, session.path, session.conversation, answer, [],
+                provider=resume.get("provider", "configured"), model=resume.get("model"),
+                effort=resume.get("effort"), identity=resume.get("identity"),
+                core_preset=resume.get("core_preset"),
+                memory_grant=memory_grant if memory_grant is not None else resume.get("memory_grant"),
+                rollover=True, decision_id=decision_id,
+            )
+        except (ValueError, RuntimeError, OSError, sqlite3.Error):
+            # The start produced no successor, so the decision may be answered again.
+            self._conversations.release_decision(mycelium_id, session.id, decision_id)
+            raise
+        successor = result["sessionId"]
+        self._settle_decision(session, decision, successor, owner=session.continuation_owner)
+        return self._successor_report(session, decision_id, successor, False)
+
+    @staticmethod
+    def _successor_report(session, decision_id, successor, duplicate):
+        return {"status": "started", "sessionId": successor, "turnId": successor,
+                "conversationId": session.conversation, "decisionId": decision_id,
+                "duplicate": duplicate}
+
+    def _settle_decision(self, previous, decision, successor, owner="host"):
+        """Resolve the durable decision into the successor that just started.
+
+        The store write is best effort, like every other lifecycle write; the
+        live pause is always cleared, so the same decision can never be answered
+        twice in this process."""
+        if self._conversations is not None:
+            try:
+                self._conversations.mark_decision_answered(previous.mycelium, previous.id,
+                                                            decision["id"], successor, owner=owner)
+            except (OSError, sqlite3.Error, ValueError, KeyError):
+                pass
+        with self._lock:
+            previous.ripcord_wait = False
+            previous.continuation = "started"
+            previous.continuation_session = successor
+            previous.continuation_error = None
+
+    def _record_decision(self, session):
+        """Durably record the decision a paused checkpoint waits on, once.
+
+        A store failure resolves the continuation as failed rather than leaving a
+        reader waiting on a decision that was never recorded."""
+        if self._conversations is None or not session.ripcord_question:
+            return
+        try:
+            self._conversations.record_decision(session.mycelium, session.conversation, session.id,
+                                                session.ripcord_question)
+        except (OSError, sqlite3.Error, ValueError, KeyError):
+            session.continuation = "failed"
+            session.continuation_error = "The host could not record the pending decision."
+            self._record_continuation(session, state="failed", error=session.continuation_error)
+
+    def _pending_decision(self, session):
+        """This turn's unresolved decision, or None when there is none (or the
+        store cannot say). Never raises: cancelling must not fail on the store."""
+        if self._conversations is None:
+            return None
+        try:
+            decision = self._conversations.decision(session.mycelium, session.id)
+        except (OSError, sqlite3.Error, ValueError, KeyError):
+            return None
+        if decision is None or decision["state"] not in ("pending", "starting"):
+            return None
+        return decision
+
+    def _cancel_decision(self, session, decision):
+        """Resolve a paused checkpoint's decision as cancelled, durably when the
+        store allows, and clear the live pause either way."""
+        reason = "Cancelled before the decision was answered."
+        if self._conversations is not None:
+            try:
+                self._conversations.mark_decision_cancelled(session.mycelium, session.id,
+                                                            decision["id"], reason)
+            except (OSError, sqlite3.Error, ValueError, KeyError):
+                pass
+        session.ripcord_wait = False
+        session.continuation = "failed"
+        session.continuation_error = reason
 
     def cancel(self, mycelium_id, session_id):
         with self._lock:
             session = self._get(mycelium_id, session_id)
-            stopped, successor = [], None
+            stopped, successor, decision = [], None, None
             # An explicit Stop also stops a continuation the host was about to
             # start, and the live successor turn it already started.
             if session.continuation in ("waiting", "starting"):
@@ -1215,17 +1357,27 @@ class Runtime:
                 self._record_continuation(session, state="failed", error=session.continuation_error)
             elif session.continuation == "started" and session.continuation_session:
                 successor = session.continuation_session
+            elif session.ripcord_wait and session.continuation is None:
+                # A checkpoint paused for the user's reply has no successor turn,
+                # so cancelling stops the decision itself, durably.
+                decision = self._pending_decision(session)
+                if decision is not None:
+                    self._cancel_decision(session, decision)
             if session.status not in TERMINAL:
                 session.set_status("cancelling")
                 stopped.append(session.id)
             status = session.status
+            decision_id = decision["id"] if decision is not None else None
         if successor is not None:
             # The successor's own cancel reports the turns it stopped, so the
             # answer covers the whole chain without guessing here.
             report = self._stop_turn(mycelium_id, successor)
             if isinstance(report, dict):
                 stopped.extend(report.get("stopped") or [])
-        return {"status": status, "stopped": stopped, "continuation": successor}
+        report = {"status": status, "stopped": stopped, "continuation": successor}
+        if decision_id is not None:
+            report["decision"] = decision_id
+        return report
 
     def close(self):
         with self._lock:
@@ -1538,8 +1690,8 @@ class Runtime:
                 waiting = session.ripcord_wait
             if saved and waiting:
                 # The checkpoint is durable and the host holds it for the user's
-                # reply, so a reader can see why nothing is running.
-                self._record_lifecycle(session, "checkpoint.decision_requested")
+                # reply: record the decision it waits on, once, with its question.
+                self._record_decision(session)
             self._capture_delegations(session, delegations)
 
     def _cancel_before_turn(self, session):

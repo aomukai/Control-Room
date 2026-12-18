@@ -107,8 +107,18 @@ class Base(unittest.TestCase):
         return {t["id"]: t for t in self.store.read(self.scope, self.chat)["turns"]}[turn_id]
 
     def settle(self, session, seconds=5):
+        """Wait for the host's continuation to resolve.
+
+        Poll under the runtime lock: the writer holds it while it sets the
+        in-memory state *and* writes the durable turn row, so observing the state
+        here means the store already carries it — a lock-free read could return
+        before the row a reader follows has been written."""
         end = monotonic() + seconds
-        while session.continuation in ("waiting", "starting") and monotonic() < end:
+        while monotonic() < end:
+            with self.runtime._lock:
+                state = session.continuation
+            if state not in ("waiting", "starting"):
+                return state
             sleep(.02)
         return session.continuation
 

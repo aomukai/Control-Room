@@ -146,8 +146,10 @@ class HeadlessDispatch(TestCase):
         args, kwargs = recorder.called
         self.assertEqual(args[:6], ('codex', 'mind', 'ws', '/work', 'chat', CONTINUATION_QUESTION))
         self.assertEqual(args[6], [])
-        # The predecessor's ownership is replayed, so the new turn keeps it.
+        # The predecessor's ownership is replayed, so the new turn keeps it, and
+        # the host marks this as its own start of the continuation it owns.
         self.assertEqual(kwargs, {'resume_from': 'turn-1', 'rollover': True, 'provider': 'configured',
-                                  'memory_grant': 'grant', 'continuation_owner': 'caller'})
+                                  'memory_grant': 'grant', 'continuation_owner': 'caller',
+                                  'own_continuation': True})
         recorder.continue_turn(turn, memory_grant='fresh')
         self.assertEqual(recorder.called[1]['memory_grant'], 'fresh')
