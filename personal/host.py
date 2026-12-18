@@ -526,14 +526,18 @@ class Handler(BaseHTTPRequestHandler):
                 clean_text(attachment["text"], label="Editor context", max_bytes=12 * 1024, strip=False)
                 editor_context = "User-attached editor context (quoted source):\n" + json.dumps(attachment, ensure_ascii=False)
             memories = [] if config["identity"] else self.server.library.memories(mycelium_id, _split_inline_images(question)[0], limit=4)
+            # Who manages this turn's continuation: the host, or a caller (e.g.
+            # Mercury) that starts it itself. Defaults to the host. Only a turn
+            # that asks for a checkpoint has a continuation to own, so the owner
+            # is refused without one instead of being silently ignored.
+            if "continuationOwner" in data and data["continuationOwner"] not in ("host", "caller"):
+                raise InputError("Invalid continuation owner.")
             if "rollover" in data or "resumeFrom" in data:
                 config = {**config, "rollover": data.get("rollover", False), "resume_from": data.get("resumeFrom")}
-                # Who manages this turn's continuation: the host, or a caller
-                # (e.g. Mercury) that starts it itself. Defaults to the host.
                 if "continuationOwner" in data:
-                    if data["continuationOwner"] not in ("host", "caller"):
-                        raise InputError("Invalid continuation owner.")
                     config = {**config, "continuation_owner": data["continuationOwner"]}
+            elif "continuationOwner" in data:
+                raise InputError("Continuation ownership needs a rollover or resume request.")
             self.json(201, self.server.agents.start(runtime_id, mycelium_id, workspace_id, workspace_path, conversation_id,
                                          question, memories, editor_context=editor_context, **config))
             return

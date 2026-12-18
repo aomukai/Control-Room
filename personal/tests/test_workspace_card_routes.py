@@ -8,7 +8,7 @@ import json
 import sqlite3
 from contextlib import closing
 from email.message import Message
-from memories import Library
+from memories import InputError, Library
 from conversations import Conversations
 
 SCOPE = 'a' * 32
@@ -16,7 +16,7 @@ OTHER = 'b' * 32
 
 from acp_runtime import AgentRuntimes, ACPRuntime
 from core_presets import CorePresets
-from host import Handler
+from host import NATIVE_ROUTE, Handler
 from memory_access import MemoryAccess
 from native_runtime import Runtime
 from openai_provider import OpenAICompatible
@@ -234,6 +234,29 @@ class WorkspaceCards(TestCase):
         self.assertEqual(self.handler.json.call_args.args[1], {'models': rows})
         self.assertEqual(self.providers.get(provider)['detected_vision'], {'vendor/chat': True})
         self.assertIs(self.cards.list()[0]['vision'], True)
+
+    def test_native_start_negotiates_continuation_ownership(self):
+        card = self.card()
+        handler = self.handler
+        handler.server.workspaces = SimpleNamespace(root=Mock(return_value=self.path))
+        handler.command = 'POST'
+        handler.json = Mock()
+        handler.server.library.memories = Mock(return_value=[])
+        start = handler.server.agents.start = Mock(return_value={'sessionId': '1' * 32})
+        match = NATIVE_ROUTE.fullmatch(f'/api/mycelia/{SCOPE}/native/start')
+        body = {key: card[key] for key in ('runtimeId', 'provider', 'model', 'effort')}
+        body.update(workspaceId='project', presetId=card['id'], question='test')
+        handler.body = Mock(return_value={**body, 'rollover': True, 'continuationOwner': 'caller'})
+        handler.native(match, None)
+        self.assertEqual((handler.json.call_args.args[0], start.call_args.kwargs['rollover'],
+                          start.call_args.kwargs['continuation_owner']), (201, True, 'caller'))
+        # A turn that asks for no checkpoint has no continuation to own, and an
+        # unknown owner is refused rather than defaulting to the host.
+        for changes in ({'rollover': True, 'continuationOwner': 'mercury'}, {'continuationOwner': 'caller'}):
+            handler.body = Mock(return_value={**body, **changes})
+            with self.assertRaises(InputError):
+                handler.native(match, None)
+        start.assert_called_once()
 
     def test_fail_closed(self):
         card = self.card()
