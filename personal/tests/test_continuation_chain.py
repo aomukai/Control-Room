@@ -136,11 +136,12 @@ class ContinuationChainTest(Base):
         self.runtime.continuation = Registry(self, self.runtime).continue_turn
         self.turn_session = self.session(self.first, ripcord_payload=PAYLOAD)
 
-    def session(self, turn_id, **fields):
+    def session(self, turn_id, *, prose=True, **fields):
         turn = _Session(turn_id, self.scope, "ws", self.workspace_path, self.chat, None)
         turn.status, turn.rollover_enabled, turn.rollover_saved = "completed", True, True
         turn.resume = {"runtime_id": "codex", "provider": "configured", "memory_grant": None}
-        turn.remember_message("answer", "the reply")  # the agent's captured answer
+        if prose:
+            turn.remember_message("answer", "the reply")  # the agent's captured answer
         for key, value in fields.items():
             setattr(turn, key, value)
         self.runtime._sessions[turn.id] = turn
@@ -239,6 +240,50 @@ class ContinuationChainTest(Base):
         self.assertIsNone(recorded["continuation"]["state"])
         self.assertTrue(recorded["terminal"])
         self.assertEqual(self.started, [])
+
+    def test_a_checkpoint_turn_without_prose_still_arms_and_starts(self):
+        """A genuine accepted handover that emitted no assistant text: the
+        verified payload is the answer the host validated, so its absence must
+        not settle the chain as terminal."""
+        turn = self.session("5" * 32, prose=False, ripcord_payload=None)
+        turn.started_turn, turn.recall_enabled = True, True
+        turn.set_status("running")
+        self.assertTrue(self.runtime._accept_ripcord(
+            turn, {"objective": "ship the durable continuation link",
+                   "verified": "the store round-trips it", "next_action": "continue the task"}
+        ).startswith("Handover accepted"))
+        self.assertIsNone(turn.capture_answer(partial=True))  # zero assistant chunks
+        self.store.seed(self.chat, turn.id)
+        self.finish(turn)
+        self.assertEqual(self.settle(turn), "started")
+        self.assertEqual(self.started, [(turn.id, None)])
+        recorded = self.turn(turn.id)
+        self.assertEqual(recorded["state"], "complete")
+        self.assertEqual(recorded["continuation"],
+                         {"state": "started", "owner": "host", "sessionId": self.successors[0],
+                          "message": None})
+        self.assertFalse(recorded["terminal"])
+        self.assertIn(MARKER, recorded["answer"])
+        self.assertIn("Objective: ship the durable continuation link", recorded["answer"])
+
+    def test_a_fabricated_checkpoint_payload_never_arms(self):
+        """Loosening the prose term must not continue text the host never
+        validated: a payload the checkpoint parse rejects is not a handoff."""
+        turn = self.session("6" * 32, prose=False,
+                            ripcord_payload="Objective: pretend this is a handover")
+        self.store.seed(self.chat, turn.id)
+        self.finish(turn)
+        recorded = self.turn(turn.id)
+        self.assertIsNone(recorded["continuation"]["state"])
+        self.assertTrue(recorded["terminal"])
+        self.assertEqual(self.started, [])
+        # The acceptance gate refuses an incomplete handover outright.
+        forged = self.session("7" * 32, prose=False, ripcord_payload=None)
+        forged.started_turn, forged.recall_enabled, forged.status = True, True, "running"
+        with self.assertRaisesRegex(ValueError, "Incomplete handover"):
+            self.runtime._accept_ripcord(forged, {"objective": "", "verified": "checked",
+                                                  "next_action": "go"})
+        self.assertIsNone(forged.ripcord_payload)
 
     def test_the_host_arms_exactly_one_continuation_per_turn(self):
         self.store.seed(self.chat, self.turn_session.id)

@@ -939,11 +939,15 @@ class Runtime:
                 "sessionId": session.continuation_session, "message": session.continuation_error}
 
     def _can_arm_continuation(self, session):
-        """Whether the host may arm a continuation for this turn (call under the lock)."""
+        """Whether the host may arm a continuation for this turn (call under the lock).
+
+        The verified checkpoint payload is the gate, never the turn's incidental
+        assistant prose: a genuine accepted handover may emit no prose at all,
+        and the caller has already validated the payload carried here."""
         return bool(self.continuation is not None and session.continuation is None
                     and session.continuation_owner == "host"
                     and session.rollover_enabled
-                    and session.ripcord_payload and session.capture_answer(partial=True)
+                    and session.ripcord_payload
                     and not session.ripcord_wait and not session.closing and not self._closing
                     and session.status != "cancelling" and session.workspace)
 
