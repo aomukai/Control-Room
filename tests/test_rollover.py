@@ -1,14 +1,17 @@
 """Run with PYTHONPATH=personal python -m unittest discover -s tests."""
 
 from collections import deque
+import os
 from pathlib import Path
+import sqlite3
+import tempfile
 from threading import RLock
 import unittest
 from unittest.mock import Mock, patch
 
-from acp_runtime import ACPRuntime, OmpWorkbenchRuntime, SESSION_STEERING_METHOD
+from acp_runtime import ACPRuntime, AgentRuntimes, OmpWorkbenchRuntime, SESSION_STEERING_METHOD
 from hooks import HookBus, time_budget_hook
-from native_runtime import _Session
+from native_runtime import CONTINUATION_QUESTION, _Session
 from rollover import MARKER, MAX_CHECKPOINT_BYTES, checkpoint
 
 
@@ -108,3 +111,112 @@ class AdaptiveTest(unittest.TestCase):
             prompts, events = self.turn([75, 75], ack=ack)
             self.assertEqual(len(prompts), 1)
             self.assertEqual(events, [])
+
+
+class HostContinuationTest(unittest.TestCase):
+    """The host's own continuation must start, while a competing external start
+    of the same host-owned checkpoint is still refused.
+
+    Exercises the real chain ``Runtime._start_continuation`` ->
+    ``AgentRuntimes.continue_turn`` -> ``AgentRuntimes.start`` -> ``Runtime.start``;
+    the continuation callable is never mocked. The ACP launch and the sealed
+    checkpoint read from the Mycelium store are stubbed: neither is under test.
+    The refusal case replays the same start arguments without the internal
+    marker, so the pair pins the marker as what authorizes the host's own start.
+    """
+
+    MIND = 'a' * 32
+    CHAT = 'b' * 32
+    TURN = 'c' * 32
+    WORKSPACE = 'workspace1'
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='control-room-continuation-')
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.data = root / 'data'
+        self.data.mkdir()
+        self.project = root / 'project'
+        self.project.mkdir()
+        self.workspace_path = str(self.project.resolve())
+        self.identity = {'id': self.MIND, 'name': 'Mind'}
+        with sqlite3.connect(self.data / 'acp-card.sqlite3') as db:
+            ACPRuntime._initialize_db(db)
+            db.execute('INSERT INTO conversations VALUES (?, ?, ?, ?, NULL)',
+                       (self.CHAT, self.MIND, self.WORKSPACE, self.workspace_path))
+
+    def build(self, continuation):
+        """A live ACP runtime with one finished, host-owned checkpoint turn."""
+        runtime = ACPRuntime.__new__(ACPRuntime)
+        runtime._lock = RLock()
+        runtime._sessions = {}
+        runtime._closing = False
+        runtime._data_root = self.data.resolve()
+        runtime._database = self.data / 'acp-card.sqlite3'
+        runtime._runtime_id = 'card'
+        runtime._runtime_name = 'Oh My Pi'
+        runtime._plan = None
+        runtime.hooks = HookBus()
+        runtime.workbench = None
+        runtime.config = {'id': 'card', 'name': 'Oh My Pi', 'command': '/bin/true',
+                          'binding': ['omp', ['acp'], None], 'settings': []}
+        runtime._conversations = Mock()
+        runtime._conversations.validate_identity.return_value = {'id': self.MIND}
+        runtime._run = Mock()
+        runtime._sealed_checkpoint = Mock(return_value=BODY)
+
+        predecessor = _Session(self.TURN, self.MIND, self.WORKSPACE, self.workspace_path,
+                               self.CHAT, None)
+        predecessor.status = 'completed'
+        predecessor.rollover_saved = True
+        predecessor.continuation_owner = 'host'
+        predecessor.continuation = continuation
+        predecessor.resume = {
+            'runtime_id': 'card', 'provider': 'configured', 'model': None, 'effort': None,
+            'identity': self.identity, 'core_preset': None, 'memory_grant': None,
+            'continuation_owner': 'host',
+        }
+        runtime._sessions[self.TURN] = predecessor
+
+        registry = AgentRuntimes.__new__(AgentRuntimes)
+        registry.lock = RLock()
+        registry._refresh = Mock()
+        registry.items = {'card': runtime}
+        registry.card_items = {}
+        registry.catalog = {'card': {'available': True}}
+        runtime.continuation = registry.continue_turn
+        return runtime, registry, predecessor
+
+    def external_start(self, registry):
+        """What host.py forwards for an HTTP client (or Mercury) replaying the checkpoint."""
+        return registry.start('card', self.MIND, self.WORKSPACE, self.workspace_path,
+                              self.CHAT, CONTINUATION_QUESTION, [], resume_from=self.TURN,
+                              rollover=True, continuation_owner='host', provider='configured',
+                              identity=self.identity)
+
+    def test_competing_external_start_is_refused(self):
+        for continuation in ('waiting', 'starting', 'started'):
+            with self.subTest(continuation=continuation):
+                runtime, registry, _ = self.build(continuation)
+                with self.assertRaisesRegex(ValueError,
+                                            'Control Room owns continuation for this checkpoint.'):
+                    self.external_start(registry)
+                self.assertEqual(list(runtime._sessions), [self.TURN])
+
+    def test_host_start_of_its_own_continuation_is_authorized(self):
+        runtime, _, predecessor = self.build(None)
+        result = runtime.rollover_ready(self.MIND, self.TURN, self.WORKSPACE, resume=True)
+        self.assertTrue(result['ready'])
+        self.assertEqual(result['continuationOwner'], 'host')
+        self.assertEqual(result['continuation']['state'], 'started')
+        self.assertEqual(result['continuation']['owner'], 'host')
+        successor_id = result['continuation']['sessionId']
+        self.assertIsNotNone(successor_id)
+        successor = runtime._sessions[successor_id]
+        self.assertEqual(successor.conversation, self.CHAT)
+        self.assertEqual(successor.continuation_owner, 'host')
+        self.assertEqual(successor.rollover_depth, 1)
+        self.assertTrue(successor.rollover_enabled)
+        self.assertEqual(predecessor.continuation, 'started')
+        self.assertEqual(predecessor.continuation_session, successor_id)
+        self.assertEqual(len(runtime._sessions), 2)

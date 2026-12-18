@@ -1609,13 +1609,16 @@ class AgentRuntimes:
 
         Replays the finished turn's own binding through the same entry point as
         any other start, so workspace, identity, checkpoint and memory
-        permissions are re-verified without a browser."""
+        permissions are re-verified without a browser. ``own_continuation``
+        tells that entry point this is the host's own start of the continuation
+        it owns, not a competing external one, so the single-starter guard lets
+        it through."""
         options = dict(session.resume)
         if memory_grant is not None:
             options["memory_grant"] = memory_grant
         return self.start(options.pop("runtime_id"), session.mycelium, session.workspace, session.path,
                           session.conversation, CONTINUATION_QUESTION, [], resume_from=session.id,
-                          rollover=True, **options)
+                          rollover=True, own_continuation=True, **options)
 
     @staticmethod
     def _running(runtime):

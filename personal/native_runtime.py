@@ -696,7 +696,8 @@ class Runtime:
 
     def start(self, mycelium_id, workspace_id, workspace_path, conversation_id, question, memories,
               *, provider="configured", model=None, editor_context=None, identity=None, core_preset=None,
-              effort=None, memory_grant=None, rollover=False, resume_from=None, continuation_owner=None):
+              effort=None, memory_grant=None, rollover=False, resume_from=None, continuation_owner=None,
+              own_continuation=False):
         if type(rollover) is not bool or (resume_from is not None and (
                 not rollover or not conversation_id or not isinstance(resume_from, str)
                 or question != CONTINUATION_QUESTION or editor_context)):
@@ -805,7 +806,10 @@ class Runtime:
                     raise ValueError("Checkpoint is waiting for your reply.")
                 # Single starter: while this runtime owns the continuation it is
                 # arming or running, nobody else may start the same checkpoint.
-                if (previous.continuation_owner == "host"
+                # The host's own continuation start (``own_continuation``) is the
+                # one exception — it *is* that owner, and the scheduler marks it
+                # "starting" before replaying this call.
+                if (previous.continuation_owner == "host" and not own_continuation
                         and previous.continuation in ("waiting", "starting", "started")):
                     raise ValueError("Control Room owns continuation for this checkpoint.")
             elif conversation_id and self._conversations is not None:
