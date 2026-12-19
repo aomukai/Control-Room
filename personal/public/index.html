@@ -27,6 +27,7 @@
     <script src="/dreaming.js" defer></script>
     <script src="/openai-providers.js" defer></script>
     <script src="/appearance.js" defer></script>
+    <script src="/dashboard.js" defer></script>
   </head>
   <body>
     <a class="skip-link" href="#workspace">Skip to workspace</a>
@@ -144,6 +145,17 @@
               </span>
               <span class="btn-text">New mind</span>
             </button>
+            <div id="core-selects" class="core-selects" hidden>
+              <label class="core-select">
+                <span class="core-select-label">Chat core</span>
+                <select id="core-select-conversation" aria-label="Chat core"></select>
+              </label>
+              <label class="core-select">
+                <span class="core-select-label">Agentic core</span>
+                <select id="core-select-local" aria-label="Agentic core"></select>
+              </label>
+              <p class="error core-select-error" id="core-select-error" role="alert" hidden></p>
+            </div>
           </div>
         </header>
         <div id="workspace" tabindex="-1">

@@ -1,0 +1,214 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const src = require('node:fs').readFileSync(`${__dirname}/../public/dashboard.js`, 'utf8');
+
+// The dashboard module renders into the real DOM, so the fixture records every
+// element it touches: attributes, options, children and the requests it makes.
+function classList() {
+  const set = new Set();
+  return {
+    set,
+    toggle(name, force) {
+      const on = force === undefined ? !set.has(name) : Boolean(force);
+      if (on) set.add(name); else set.delete(name);
+      return on;
+    },
+    add(name) { set.add(name); },
+    remove(name) { set.delete(name); },
+    contains(name) { return set.has(name); },
+  };
+}
+
+function node(id) {
+  return {
+    id, value: '', textContent: '', title: '', className: '', type: '',
+    hidden: false, disabled: false, options: [], children: [], attrs: {},
+    dataset: {}, style: {}, classList: classList(),
+    append(...kids) { this.children.push(...kids); },
+    replaceChildren(...kids) { this.children = kids; this.options = kids; },
+    setAttribute(name, value) { this.attrs[name] = value; },
+    addEventListener() {},
+    remove() { this.removed = true; },
+    contains(target) { return this.children.includes(target); },
+    focus() {},
+  };
+}
+
+function fixture() {
+  const nodes = new Map();
+  const get = (id) => {
+    if (!nodes.has(id)) nodes.set(id, node(id));
+    return nodes.get(id);
+  };
+  const ctx = {
+    console,
+    document: {
+      readyState: 'loading',
+      body: node('body'),
+      getElementById: get,
+      createElement: (tag) => node(tag),
+      addEventListener() {},
+    },
+    responses: {},
+    requests: [],
+    window: {},
+  };
+  ctx.fetch = async (url, options = {}) => {
+    ctx.requests.push({ url, options });
+    let spec = ctx.responses[url];
+    if (typeof spec === 'function') spec = spec(options);
+    if (!spec) return { ok: false, status: 404, json: async () => null };
+    const status = spec.status ?? 200;
+    return { ok: spec.ok ?? (status >= 200 && status < 300), status, json: async () => spec.body ?? null };
+  };
+  vm.createContext(ctx);
+  vm.runInContext(src, ctx);
+  ctx.pd = ctx.window.personalDashboard;
+  return ctx;
+}
+
+const CORES = {
+  scopes: {
+    conversation: {
+      selected_id: 'c1',
+      cards: [
+        { id: 'c1', name: 'Fast chat', model: 'm1', provider: 'OpenAI' },
+        { id: 'c2', name: 'Deep chat', model: 'm2' },
+      ],
+    },
+    local: {
+      selected_id: 'l1',
+      cards: [{ id: 'l1', name: 'Local agent', model: 'm3' }],
+    },
+  },
+};
+
+const freshCores = () => JSON.parse(JSON.stringify(CORES));
+
+async function startPersonal(ctx) {
+  ctx.responses['/api/host-mode'] = { body: { mode: 'personal' } };
+  ctx.responses['/api/mercury-settings/cores'] = { body: freshCores() };
+  await ctx.pd.start();
+}
+
+test('personal mode hides the lifecycle controls and marks the body', async () => {
+  const ctx = fixture();
+  await startPersonal(ctx);
+  assert.equal(ctx.pd.isPersonal(), true);
+  assert.equal(ctx.document.body.classList.contains('personal-dashboard'), true);
+  for (const id of [
+    'btn-new-core', 'btn-new-mind', 'core-preset-settings', 'core-preset-form',
+    'mind-add-dialog', 'mind-anomalies-dialog', 'mind-restore-dialog',
+    'openai-provider-form', 'provider-template-form',
+  ]) {
+    assert.equal(ctx.document.getElementById(id).hidden, true, `${id} should be hidden`);
+  }
+  // The dashboard controls appear; kept settings/direct-chat reads stay visible.
+  assert.equal(ctx.document.getElementById('core-selects').hidden, false);
+  assert.equal(ctx.document.getElementById('dreaming-form').hidden, false);
+  assert.equal(ctx.document.getElementById('simple-chat-form').hidden, false);
+});
+
+test('standard mode leaves the existing controls alone and loads no cores', async () => {
+  const ctx = fixture();
+  ctx.responses['/api/host-mode'] = { body: { mode: 'standard' } };
+  await ctx.pd.start();
+  assert.equal(ctx.pd.isPersonal(), false);
+  assert.equal(ctx.document.body.classList.contains('personal-dashboard'), false);
+  assert.equal(ctx.document.getElementById('btn-new-core').hidden, false);
+  assert.equal(ctx.document.getElementById('core-preset-form').hidden, false);
+  assert.equal(ctx.document.getElementById('core-selects').hidden, true);
+  assert.equal(ctx.requests.some(({ url }) => url === '/api/mercury-settings/cores'), false);
+});
+
+test('an unreachable host-mode endpoint falls back to standard', async () => {
+  const ctx = fixture();
+  ctx.responses['/api/host-mode'] = { status: 500, body: { error: 'nope' } };
+  await ctx.pd.loadHostMode();
+  assert.equal(ctx.pd.isPersonal(), false);
+});
+
+test('the header selects populate from the cores payload and preselect', async () => {
+  const ctx = fixture();
+  await startPersonal(ctx);
+  const chat = ctx.document.getElementById('core-select-conversation');
+  assert.deepEqual([...chat.options.map((o) => o.value)], ['c1', 'c2']);
+  assert.deepEqual([...chat.options.map((o) => o.textContent)], ['Fast chat', 'Deep chat']);
+  assert.equal(chat.options[0].title, 'm1 · OpenAI');
+  assert.equal(chat.options[1].title, 'm2');
+  assert.equal(chat.value, 'c1');
+  const local = ctx.document.getElementById('core-select-local');
+  assert.deepEqual([...local.options.map((o) => o.value)], ['l1']);
+  assert.equal(local.value, 'l1');
+});
+
+test('a header select change POSTs {scope, coreId} and moves the selection', async () => {
+  const ctx = fixture();
+  await startPersonal(ctx);
+  ctx.responses['/api/mercury-settings/select'] = { body: { scope: 'conversation', selected: { id: 'c2' } } };
+  const chat = ctx.document.getElementById('core-select-conversation');
+  chat.value = 'c2';
+  await ctx.pd.changeCoreSelection('conversation');
+  const post = ctx.requests.find(({ url }) => url === '/api/mercury-settings/select');
+  assert.equal(post.options.method, 'POST');
+  assert.deepEqual(JSON.parse(post.options.body), { scope: 'conversation', coreId: 'c2' });
+  assert.equal(chat.value, 'c2');
+  assert.equal(ctx.document.getElementById('core-select-error').textContent, '');
+});
+
+test('a failed change restores the previous core and surfaces the error', async () => {
+  const ctx = fixture();
+  await startPersonal(ctx);
+  ctx.responses['/api/mercury-settings/select'] = { body: { scope: 'conversation', selected: { id: 'c2' } } };
+  const chat = ctx.document.getElementById('core-select-conversation');
+  chat.value = 'c2';
+  await ctx.pd.changeCoreSelection('conversation');
+  ctx.responses['/api/mercury-settings/select'] = { status: 500, body: { error: 'Mercury unreachable' } };
+  chat.value = 'c1';
+  await ctx.pd.changeCoreSelection('conversation');
+  assert.equal(chat.value, 'c2');
+  assert.equal(ctx.document.getElementById('core-select-error').textContent, 'Mercury unreachable');
+});
+
+test('context-menu items read eligibility and current state from the payload', async () => {
+  const ctx = fixture();
+  await startPersonal(ctx);
+  const items = ctx.pd.coreCardMenuItems('c1');
+  assert.deepEqual([...items.map((i) => i.scope)], ['conversation', 'local']);
+  assert.deepEqual([...items.map((i) => i.label)], ['Set as chat core', 'Set as agentic core']);
+  assert.equal(items[0].eligible, true);
+  assert.equal(items[0].current, true);
+  assert.match(items[0].text, /Set as chat core · current/);
+  assert.equal(items[1].eligible, false);
+  assert.equal(items[1].current, false);
+  assert.equal(items[1].text, 'Set as agentic core');
+});
+
+test('the rendered menu disables ineligible items and marks the current core', async () => {
+  const ctx = fixture();
+  await startPersonal(ctx);
+  assert.equal(ctx.pd.coreCardMenu({ clientX: 40, clientY: 60 }, 'l1'), true);
+  const menu = ctx.document.body.children.at(-1);
+  assert.equal(menu.className, 'core-card-menu');
+  assert.equal(menu.style.left, '40px');
+  assert.equal(menu.style.top, '60px');
+  const [chat, agentic] = menu.children;
+  assert.equal(menu.children.length, 2);
+  // l1 is not a chat card: the item is disabled.
+  assert.equal(chat.attrs['aria-disabled'], 'true');
+  assert.equal(chat.disabled, true);
+  assert.equal(chat.classList.contains('is-disabled'), true);
+  assert.equal(chat.textContent, 'Set as chat core');
+  // l1 is the current agentic core: the item is marked.
+  assert.equal(agentic.attrs['aria-checked'], 'true');
+  assert.match(agentic.textContent, /✓ Set as agentic core · current/);
+});
+
+test('standard mode leaves the context menu to the existing modal', async () => {
+  const ctx = fixture();
+  ctx.responses['/api/host-mode'] = { body: { mode: 'standard' } };
+  await ctx.pd.start();
+  assert.equal(ctx.pd.coreCardMenu({ clientX: 1, clientY: 2 }, 'c1'), false);
+  assert.equal(ctx.document.body.children.length, 0);
+});

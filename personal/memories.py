@@ -281,6 +281,24 @@ class Library:
             scope, identity_id, name, _ = result
             return self._scope_row(scope, name, {"id": identity_id, "name": name})
 
+    def rename_personal_ai(self, name):
+        """Rename the active mind in place.
+
+        Only the bound identity's display name changes: the memory store, the
+        scope id and the identity id are all preserved, so the mind's Mycelium
+        and history are untouched."""
+        name = clean_name(name)
+        with closing(sqlite3.connect(checked_database(self.catalog))) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            active = self._personal_ai(db)
+            if active is None:
+                raise InputError("Start a mind before renaming it.")
+            scope, identity_id, _, _ = active
+            db.execute("""UPDATE identities SET name=? WHERE id=(
+                SELECT identity FROM identity_bindings JOIN personal_ai
+                ON personal_ai.scope=identity_bindings.scope WHERE personal_ai.singleton=1)""", (name,))
+        return self._scope_row(scope, name, {"id": identity_id, "name": name})
+
     def legacy_candidates(self):
         with closing(sqlite3.connect(checked_database(self.catalog))) as db:
             if self._personal_ai(db) is not None:

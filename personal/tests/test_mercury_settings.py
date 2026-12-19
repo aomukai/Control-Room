@@ -1,0 +1,359 @@
+"""The personal-dashboard mode, its write restrictions and the Mercury bridge.
+
+A host started with a trusted core registry is a personal dashboard: it reports
+that mode, refuses the writes that define a mind's execution (Control Room owns
+them), and exposes Mercury's own settings API through the loopback tool proxy.
+The Mercury client is exercised against a real loopback HTTP server, and the
+rename path against a real disposable Library.
+
+Run with PYTHONPATH=personal python3 -B -m pytest personal/tests -q.
+"""
+
+from contextlib import closing
+import json
+import os
+from email.message import Message
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import socket
+import sqlite3
+from tempfile import TemporaryDirectory
+import threading
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import mercury_settings
+from host import MERCURY_SETTINGS_ROUTE, Handler
+from memories import InputError, Library
+
+SCOPE = "a" * 32
+COOKIE = "control_room_session_8877=deadbeef"
+
+class FakeMercury:
+    """A real loopback Mercury settings proxy: records requests, serves one row."""
+
+    def __init__(self, status=200, body=None, content_type="application/json"):
+        self.requests = []
+        self.status = status
+        self.body = {} if body is None else body
+        self.content_type = content_type
+        outer = self
+
+        class Route(BaseHTTPRequestHandler):
+            def do_GET(self):
+                outer._record(self)
+
+            def do_POST(self):
+                outer._record(self)
+
+            def log_message(self, *args):
+                pass
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Route)
+        self.port = self.httpd.server_port
+        self.worker = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.worker.start()
+
+    def _record(self, request):
+        length = int(request.headers.get("Content-Length") or 0)
+        raw = request.rfile.read(length) if length else b""
+        self.requests.append({"method": request.command, "path": request.path,
+                              "cookie": request.headers.get("Cookie"),
+                              "host": request.headers.get("Host"), "body": raw})
+        payload = self.body if isinstance(self.body, bytes) else (
+            self.body.encode("utf-8") if isinstance(self.body, str)
+            else json.dumps(self.body).encode("utf-8"))
+        request.send_response(self.status)
+        request.send_header("Content-Type", self.content_type)
+        request.send_header("Content-Length", str(len(payload)))
+        request.end_headers()
+        request.wfile.write(payload)
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.port}"
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+def closed_port():
+    with closing(socket.socket()) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+class MercurySettingsClientTest(unittest.TestCase):
+    """The stdlib-only client: the two routes, the cookie, and tolerance."""
+
+    def setUp(self):
+        self.proxy = FakeMercury(body={"cores": [{"id": SCOPE}]})
+        self.addCleanup(self.proxy.close)
+
+    def test_mercury_settings_cores_reads_and_forwards_the_cookie(self):
+        status, payload = mercury_settings.cores(self.proxy.url, COOKIE)
+        self.assertEqual((status, payload), (200, {"cores": [{"id": SCOPE}]}))
+        request = self.proxy.requests[0]
+        self.assertEqual((request["method"], request["path"]), ("GET", "/settings/cores"))
+        self.assertEqual(request["cookie"], COOKIE)
+        # Mercury verifies the pairing HMAC for the personal host's own loopback
+        # name, so the port from the cookie name is what the Host must name.
+        self.assertEqual(request["host"], "127.0.0.1:8877")
+
+    def test_mercury_settings_select_posts_the_scope_and_core(self):
+        status, _ = mercury_settings.select(self.proxy.url, COOKIE, "local", SCOPE)
+        self.assertEqual(status, 200)
+        request = self.proxy.requests[0]
+        self.assertEqual((request["method"], request["path"]), ("POST", "/settings/select"))
+        self.assertEqual(json.loads(request["body"]), {"scope": "local", "coreId": SCOPE})
+        self.assertEqual(request["cookie"], COOKIE)
+        self.assertEqual(request["host"], "127.0.0.1:8877")
+
+    def test_mercury_settings_passes_through_an_error_status_and_body(self):
+        proxy = FakeMercury(status=409, body={"error": "unknown core"})
+        self.addCleanup(proxy.close)
+        self.assertEqual(mercury_settings.select(proxy.url, COOKIE, "conversation", SCOPE),
+                         (409, {"error": "unknown core"}))
+
+    def test_mercury_settings_tolerates_a_non_json_body(self):
+        proxy = FakeMercury(status=502, body="upstream exploded", content_type="text/plain")
+        self.addCleanup(proxy.close)
+        self.assertEqual(mercury_settings.cores(proxy.url, COOKIE), (502, {}))
+
+    def test_mercury_settings_base_url_defaults_and_reads_the_environment(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CONTROL_ROOM_MERCURY_PROXY", None)
+            self.assertEqual(mercury_settings.base_url(), "http://127.0.0.1:8878")
+        with patch.dict(os.environ, {"CONTROL_ROOM_MERCURY_PROXY": "http://127.0.0.1:9999"}):
+            self.assertEqual(mercury_settings.base_url(), "http://127.0.0.1:9999")
+
+
+class MercurySettingsBridgeTest(unittest.TestCase):
+    """The host route: forwards the cookie verbatim and passes status through."""
+
+    def handler(self, cookie=COOKIE):
+        handler = Handler.__new__(Handler)
+        handler.headers = Message()
+        if cookie is not None:
+            handler.headers["Cookie"] = cookie
+        handler.command = "GET"
+        handler.json = Mock()
+        return handler
+
+    def test_mercury_settings_route_regex(self):
+        self.assertEqual(MERCURY_SETTINGS_ROUTE.fullmatch("/api/mercury-settings/cores").group(1), "cores")
+        self.assertEqual(MERCURY_SETTINGS_ROUTE.fullmatch("/api/mercury-settings/select").group(1), "select")
+        self.assertIsNone(MERCURY_SETTINGS_ROUTE.fullmatch("/api/mercury-settings/other"))
+
+    def test_mercury_bridge_forwards_the_cookie_and_the_status(self):
+        proxy = FakeMercury(status=200, body={"cores": [{"id": SCOPE}]})
+        self.addCleanup(proxy.close)
+        with patch.dict(os.environ, {"CONTROL_ROOM_MERCURY_PROXY": proxy.url}):
+            handler = self.handler()
+            handler.mercury_settings("cores")
+        self.assertEqual(handler.json.call_args.args, (200, {"cores": [{"id": SCOPE}]}))
+        request = proxy.requests[0]
+        self.assertEqual(request["cookie"], COOKIE)
+        self.assertEqual(request["host"], "127.0.0.1:8877")
+        self.assertEqual(request["path"], "/settings/cores")
+
+    def test_mercury_bridge_forwards_the_select_body(self):
+        proxy = FakeMercury(status=201, body={"scope": "local", "selected": {"id": SCOPE}})
+        self.addCleanup(proxy.close)
+        handler = self.handler()
+        handler.body = Mock(return_value={"scope": "local", "coreId": SCOPE})
+        with patch.dict(os.environ, {"CONTROL_ROOM_MERCURY_PROXY": proxy.url}):
+            handler.mercury_settings("select")
+        self.assertEqual(handler.json.call_args.args,
+                         (201, {"scope": "local", "selected": {"id": SCOPE}}))
+        self.assertEqual(json.loads(proxy.requests[0]["body"]), {"scope": "local", "coreId": SCOPE})
+
+    def test_mercury_bridge_passes_a_refusal_through(self):
+        proxy = FakeMercury(status=403, body={"error": "not the dashboard"})
+        self.addCleanup(proxy.close)
+        with patch.dict(os.environ, {"CONTROL_ROOM_MERCURY_PROXY": proxy.url}):
+            handler = self.handler()
+            handler.mercury_settings("cores")
+        self.assertEqual(handler.json.call_args.args, (403, {"error": "not the dashboard"}))
+
+    def test_mercury_bridge_is_502_when_the_proxy_is_down(self):
+        with patch.dict(os.environ,
+                        {"CONTROL_ROOM_MERCURY_PROXY": f"http://127.0.0.1:{closed_port()}"}):
+            handler = self.handler()
+            handler.mercury_settings("cores")
+        status, payload = handler.json.call_args.args
+        self.assertEqual(status, 502)
+        self.assertIn("Mercury settings are unavailable", payload["error"])
+
+
+class HostModeTest(unittest.TestCase):
+    """The mode route and the write restrictions it gates."""
+
+    RESTRICTED = (
+        ("POST", "/api/personal-ai"),
+        ("POST", "/api/minds"),
+        ("POST", "/api/minds/switch"),
+        ("POST", "/api/minds/restore"),
+        ("POST", "/api/minds/delete"),
+        ("POST", "/api/core-presets"),
+        ("PUT", f"/api/core-presets/{SCOPE}"),
+        ("DELETE", f"/api/core-presets/{SCOPE}"),
+        ("PUT", f"/api/core-presets/{SCOPE}/delegations"),
+        ("POST", "/api/openai-providers"),
+        ("PUT", f"/api/openai-providers/{SCOPE}"),
+        ("DELETE", f"/api/openai-providers/{SCOPE}"),
+        ("POST", "/api/provider-templates"),
+        ("DELETE", f"/api/provider-templates/{SCOPE}"),
+    )
+    ALLOWED_READS = (
+        ("GET", "/api/personal-ai"),
+        ("GET", "/api/minds"),
+        ("GET", "/api/core-presets"),
+        ("GET", f"/api/core-presets/{SCOPE}"),
+        ("GET", "/api/openai-providers"),
+        ("GET", "/api/provider-templates"),
+    )
+
+    def server(self, dashboard):
+        library = Mock()
+        library.personal_ai.return_value = {"id": SCOPE, "name": "Vesta"}
+        library.legacy_candidates.return_value = []
+        library.minds.return_value = []
+        presets = Mock()
+        presets.list.return_value = []
+        presets.lookup.return_value = {"id": SCOPE}
+        providers = Mock()
+        providers.status.return_value = {"providers": []}
+        templates = Mock()
+        templates.status.return_value = {"templates": []}
+        return SimpleNamespace(personal_dashboard=dashboard, library=library, presets=presets,
+                               openai_providers=providers, provider_templates=templates)
+
+    def handler(self, dashboard, command="GET"):
+        handler = Handler.__new__(Handler)
+        handler.server = self.server(dashboard)
+        handler.command = command
+        handler.json = Mock()
+        handler.body = Mock(return_value={"name": "Vesta"})
+        return handler
+
+    def test_host_mode_reports_personal_and_standard(self):
+        for dashboard, mode in ((True, "personal"), (False, "standard")):
+            handler = self.handler(dashboard)
+            self.assertTrue(handler.configuration("/api/host-mode"))
+            self.assertEqual(handler.json.call_args.args, (200, {"mode": mode}))
+
+    def test_host_mode_is_get_only(self):
+        with self.assertRaises(KeyError):
+            self.handler(True, command="POST").configuration("/api/host-mode")
+
+    def test_personal_host_mode_refuses_the_lifecycle_core_and_provider_writes(self):
+        for method, path in self.RESTRICTED:
+            handler = self.handler(True, command=method)
+            self.assertTrue(handler.configuration(path), (method, path))
+            status, payload = handler.json.call_args.args
+            self.assertEqual(status, 403, (method, path))
+            self.assertIn("personal dashboard", payload["error"])
+
+    def test_personal_host_mode_leaves_reads_open(self):
+        for method, path in self.ALLOWED_READS:
+            handler = self.handler(True, command=method)
+            handler.configuration(path)
+            status = handler.json.call_args.args[0]
+            self.assertNotEqual(status, 403, (method, path))
+
+    def test_standard_host_mode_leaves_the_writes_unchanged(self):
+        # A host with no trusted registry never opts into the mode, even when
+        # the attribute was never set at all.
+        handler = self.handler(False, command="POST")
+        self.assertTrue(handler.configuration("/api/minds"))
+        handler.server.library.add_mind.assert_called_once()
+        self.assertEqual(handler.json.call_args.args[0], 201)
+
+        bare = Handler.__new__(Handler)
+        bare.server = SimpleNamespace(**{k: v for k, v in self.server(False).__dict__.items()
+                                         if k != "personal_dashboard"})
+        bare.command = "POST"
+        bare.json = Mock()
+        bare.body = Mock(return_value={"name": "Work"})
+        self.assertTrue(bare.configuration("/api/core-presets"))
+        bare.server.presets.create.assert_called_once()
+        self.assertEqual(bare.json.call_args.args[0], 201)
+
+    def test_personal_ai_rename_is_allowed_on_both_hosts(self):
+        renamed = {"id": SCOPE, "name": "Vesta", "readOnly": False, "kind": "personal",
+                   "identity": {"id": SCOPE, "name": "Vesta"}}
+        for dashboard in (True, False):
+            handler = self.handler(dashboard, command="PUT")
+            handler.server.library.rename_personal_ai.return_value = renamed
+            self.assertTrue(handler.configuration("/api/personal-ai"))
+            handler.server.library.rename_personal_ai.assert_called_once_with("Vesta")
+            self.assertEqual(handler.json.call_args.args, (200, {"mind": renamed}))
+
+
+class RenameMindTest(unittest.TestCase):
+    """Renaming the active mind preserves its scope id, identity and memories.
+
+    The catalog is built directly (as the host does), so this exercises the
+    rename transaction without depending on a Mycelium checkout."""
+
+    def setUp(self):
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name).resolve() / "data"
+        self.root.mkdir()
+        self.scope = "a" * 32
+        self.identity = "b" * 32
+        self.library = Library.__new__(Library)
+        self.library.catalog = self.root / "control-room.sqlite3"
+        with closing(sqlite3.connect(self.library.catalog)) as db, db:
+            db.executescript("""
+                CREATE TABLE mycelia(id PRIMARY KEY, name, normalized_name);
+                CREATE TABLE identities(id PRIMARY KEY, name);
+                CREATE TABLE identity_bindings(scope PRIMARY KEY, identity);
+                CREATE TABLE personal_ai(singleton PRIMARY KEY, scope, source_scope);
+            """)
+            db.execute("INSERT INTO mycelia VALUES (?,?,?)", (self.scope, "Vestia", "vestia"))
+            db.execute("INSERT INTO identities VALUES (?,?)", (self.identity, "Vestia"))
+            db.execute("INSERT INTO identity_bindings VALUES (?,?)", (self.scope, self.identity))
+            db.execute("INSERT INTO personal_ai VALUES (1,?,NULL)", (self.scope,))
+        # The mind's memory store, whose bytes the rename must not touch.
+        self.store = self.root / f"{self.scope}.sqlite3"
+        self.store.write_bytes(b"memories")
+
+    def test_rename_personal_ai_preserves_identity_and_mycelium(self):
+        before = self.library.personal_ai()
+        identity_id = before["identity"]["id"]
+        renamed = self.library.rename_personal_ai("Vesta")
+
+        self.assertEqual(renamed["id"], before["id"])
+        self.assertEqual(renamed["identity"]["id"], identity_id)
+        self.assertEqual(renamed["name"], "Vesta")
+        self.assertEqual(renamed["identity"]["name"], "Vesta")
+        self.assertEqual(self.library.personal_ai(), renamed)
+        # The scope stays bound to the same identity row and the store is intact.
+        with closing(sqlite3.connect(self.library.catalog)) as db:
+            self.assertEqual(db.execute("SELECT identity FROM identity_bindings WHERE scope=?",
+                                        (self.scope,)).fetchone()[0], identity_id)
+            self.assertEqual([row[0] for row in db.execute("SELECT id FROM identities")], [identity_id])
+        self.assertEqual(self.store.read_bytes(), b"memories")
+
+    def test_rename_personal_ai_validates_the_name(self):
+        for bad in ("", "   ", "a/b", "x" * 121):
+            with self.assertRaises(InputError):
+                self.library.rename_personal_ai(bad)
+        self.assertEqual(self.library.personal_ai()["name"], "Vestia")
+
+    def test_rename_personal_ai_requires_a_started_mind(self):
+        empty = Library.__new__(Library)
+        empty.catalog = self.root / "control-room.sqlite3"
+        with closing(sqlite3.connect(empty.catalog)) as db, db:
+            db.execute("DELETE FROM personal_ai")
+        with self.assertRaises(InputError):
+            empty.rename_personal_ai("Vesta")
+
+
+if __name__ == "__main__":
+    unittest.main()

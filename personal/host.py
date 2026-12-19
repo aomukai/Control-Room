@@ -4,6 +4,7 @@ import argparse
 import base64
 import errno
 import hmac
+from http.client import HTTPException
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -55,6 +56,26 @@ ACTIVE_TASKS_ROUTE = re.compile(r"/api/mycelia/([a-f0-9]{32})/active-tasks")
 SIMPLE_CHAT_ROUTE = re.compile(
     r"/api/mycelia/([a-f0-9]{32})/simple-chat(?:/([a-f0-9]{32}))?(?:/(memory-consent))?"
 )
+# The bridge to Mercury's settings API: two routes, reached through the same
+# loopback tool proxy Mercury already runs, authenticated by the browser session
+# cookie this host forwards verbatim.
+MERCURY_SETTINGS_ROUTE = re.compile(r"/api/mercury-settings/(cores|select)")
+# In personal-dashboard mode the main Control Room owns everything that defines
+# a mind's execution, so this host refuses these writes (their reads stay open).
+DASHBOARD_WRITES = (
+    ("POST", re.compile(r"/api/personal-ai")),
+    ("POST", re.compile(r"/api/minds(?:/(?:switch|restore|delete))?")),
+    ("POST", re.compile(r"/api/core-presets")),
+    ("PUT", re.compile(r"/api/core-presets/[a-f0-9]{32}")),
+    ("DELETE", re.compile(r"/api/core-presets/[a-f0-9]{32}")),
+    ("PUT", re.compile(r"/api/core-presets/[a-f0-9]{32}/delegations")),
+    ("POST", re.compile(r"/api/openai-providers(?:/.*)?")),
+    ("PUT", re.compile(r"/api/openai-providers(?:/.*)?")),
+    ("DELETE", re.compile(r"/api/openai-providers(?:/.*)?")),
+    ("POST", re.compile(r"/api/provider-templates")),
+    ("DELETE", re.compile(r"/api/provider-templates/[a-f0-9]{32}")),
+)
+DASHBOARD_WRITE_ERROR = "This is a personal dashboard. Manage cores and providers in Control Room."
 MAX_BODY = 8 * 1024 * 1024
 PAIR_PAGE = b"""<!doctype html>
 <html lang="en">
@@ -331,7 +352,42 @@ class Handler(BaseHTTPRequestHandler):
             raise KeyError(path)
         self.json(200, dict(settings=scheduler.settings(), status=scheduler.status(), cards=work.cards()))
 
+    def dashboard_write(self, path):
+        """Whether this request is a write the personal dashboard refuses."""
+        if not getattr(self.server, "personal_dashboard", False):
+            return False
+        return any(method == self.command and pattern.fullmatch(path)
+                   for method, pattern in DASHBOARD_WRITES)
+
+    def mercury_settings(self, action):
+        """Bridge to Mercury's settings API through its loopback tool proxy.
+
+        The browser's own session cookie is forwarded verbatim: Mercury
+        authenticates the dashboard with it, not with the host's credentials."""
+        import mercury_settings
+        cookie = self.headers.get("Cookie", "")
+        url = mercury_settings.base_url()
+        try:
+            if action == "cores":
+                status, payload = mercury_settings.cores(url, cookie)
+            else:
+                data = self.body(("scope", "coreId"))
+                status, payload = mercury_settings.select(url, cookie, data["scope"], data["coreId"])
+        except (OSError, HTTPException) as error:
+            self.json(502, {"error": f"Mercury settings are unavailable: {error}"})
+            return
+        self.json(status, payload)
+
     def configuration(self, path):
+        if getattr(self.server, "personal_dashboard", False) and self.dashboard_write(path):
+            self.json(403, {"error": DASHBOARD_WRITE_ERROR})
+            return True
+        if path == "/api/host-mode":
+            if self.command != "GET":
+                raise KeyError(path)
+            mode = "personal" if getattr(self.server, "personal_dashboard", False) else "standard"
+            self.json(200, {"mode": mode})
+            return True
         if path == CORE_REGISTRY_ROUTE:
             # The execution contract a trusted registry probes before it selects
             # one of its cores here: the registry ids this host will resolve from.
@@ -350,6 +406,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise InputError("Choose the saved memories to use, or choose to start with empty memory.")
                 mind = library.start_personal_ai(data["name"], source_id=data.get("sourceId"))
                 self.json(201, mind)
+            elif self.command == "PUT":
+                data = self.body(("name",))
+                self.json(200, {"mind": library.rename_personal_ai(data["name"])})
             else:
                 raise KeyError(path)
             return True
@@ -931,6 +990,10 @@ class Handler(BaseHTTPRequestHandler):
             if target.path in ("/api/dreaming", "/api/dreaming/run"):
                 self.dreaming(target.path)
                 return
+            mercury = MERCURY_SETTINGS_ROUTE.fullmatch(target.path)
+            if mercury:
+                self.mercury_settings(mercury[1])
+                return
             scheduler = getattr(self.server, 'dream_scheduler', None)
             if scheduler and self.command in ('POST','DELETE') and not target.path.endswith(('/history','/rollover')):
                 scheduler.touch()
@@ -1175,7 +1238,11 @@ def main():
             server.provider_templates = ProviderTemplates(library.root)  # pyright: ignore[reportAttributeAccessIssue]
             # Which registries this host executes cores from, and how their
             # endpoints bind to its own providers, is deployment configuration.
-            server.core_registry = CoreRegistryHub(server.openai_providers, load_registries(args.core_registries))
+            # A host started with at least one trusted registry is a personal
+            # dashboard: it defers core and provider management to that registry.
+            registries = load_registries(args.core_registries)
+            server.core_registry = CoreRegistryHub(server.openai_providers, registries)
+            server.personal_dashboard = bool(registries)
             server.agents = AgentRuntimes(library.root, server.conversations, server.runtime,
                                           args.agent_runtimes, args.omp_model, server.openai_providers,
                                           delegates=lambda card_id: server.presets.delegation_bindings(card_id),

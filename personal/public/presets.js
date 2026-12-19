@@ -224,7 +224,9 @@
   // Replace the legacy details form with a launch button, and add the card-list entry.
   const legacyForm = element("core-preset-settings");
   if (legacyForm?.tagName === "DETAILS") {
-    legacyForm.replaceWith(button("Manage core cards", "modal-btn modal-btn-secondary", () => openEditor()));
+    const manage = button("Manage core cards", "modal-btn modal-btn-secondary", () => openEditor());
+    manage.id = "btn-manage-core-cards";
+    legacyForm.replaceWith(manage);
   }
   if (cardList) {
     selector.hidden = true;
@@ -658,6 +660,8 @@
     // opens chat (contextmenu does not fire a click). Suppress the native menu.
     row.addEventListener("contextmenu", (event) => {
       event.preventDefault();
+      // Personal dashboard: a two-item scope menu instead of the card editor.
+      if (window.personalDashboard?.coreCardMenu?.(event, row.dataset.agentId)) return;
       openEditor(row.dataset.agentId);
     });
     // Capture-phase guard: swallow the click that follows a drag.
