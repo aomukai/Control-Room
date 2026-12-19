@@ -14,7 +14,9 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
+from uuid import uuid4
 
 
 MAX_INPUT = 1024 * 1024
@@ -114,6 +116,11 @@ def _chat_request(base_url, api_key, payload):
     headers = {"Content-Type": "application/json", "Accept": "application/json",
                "User-Agent": "Control-Room/1.0",
                "Authorization": f"Bearer {api_key}"}
+    if (urlsplit(base_url).hostname or "").lower() == "opencode.ai":
+        # OpenCode Go requires a session header on inference requests. Card chat
+        # starts a fresh conversation for every message, so each request gets a
+        # new id and nothing is persisted or reused across messages.
+        headers["x-opencode-session"] = uuid4().hex
     try:
         response = build_opener(ProxyHandler({}), _NoRedirect()).open(
             Request(base_url.rstrip("/") + "/chat/completions", headers=headers, data=_json(payload).encode()),

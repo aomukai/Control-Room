@@ -79,6 +79,20 @@ class CleanupTest(unittest.TestCase):
         self.assertFalse((self.root / "native-profiles/chat/.codex/models_cache.json").exists())
         self.assertTrue((self.root / "native-profiles/chat/.codex/sessions/rollout.jsonl").exists())
 
+    def test_acp_profile_keeps_opencode_session_database(self):
+        profile = self.root / "acp-profiles" / "opencode" / "chat1"
+        db = self.make("acp-profiles/opencode/chat1/.local/share/opencode/opencode.db")
+        wal = self.make("acp-profiles/opencode/chat1/.local/share/opencode/opencode.db-wal")
+        log = self.make("acp-profiles/opencode/chat1/.local/share/opencode/log/opencode.log")
+        other = self.make("acp-profiles/opencode/chat1/.local/share/other/cache.bin")
+        state = self.make("acp-profiles/opencode/chat1/.local/state/tool/state.json")
+        clean_profile(profile, kind="acp")
+        self.assertTrue(db.exists())
+        self.assertTrue(wal.exists())
+        self.assertFalse(log.exists())
+        self.assertFalse(other.exists())
+        self.assertFalse(state.exists())
+
     @unittest.skipUnless(symlinks_available(), "creating symlinks is not permitted")
     def test_sweep_ignores_unrelated_files_and_symlinks(self):
         unrelated = self.make("acp-profiles/README.txt")

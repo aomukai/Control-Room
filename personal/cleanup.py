@@ -12,12 +12,12 @@ import shutil
 ACP_VOLATILE = (
     ".omp/natives", ".omp/cache", ".omp/logs", ".omp/run",
     ".omp/agent/cache", ".omp/agent/models.db", ".omp/agent/models.db-shm",
-    ".omp/agent/models.db-wal", ".cache", ".local", ".dotnet", ".o2", "ide-tmp",
+    ".omp/agent/models.db-wal", ".cache", ".dotnet", ".o2", "ide-tmp",
 )
 WORKBENCH_VOLATILE = (
     ".bun", ".cache", ".omp/cache", ".omp/logs", ".omp/run",
     ".omp/agent/cache", ".omp/agent/models.db", ".omp/agent/models.db-shm",
-    ".omp/agent/models.db-wal", ".local", "ide-tmp",
+    ".omp/agent/models.db-wal", "ide-tmp",
 )
 NATIVE_VOLATILE = (
     ".codex/cache", ".codex/logs_2.sqlite", ".codex/logs_2.sqlite-shm",
@@ -31,6 +31,28 @@ def _remove(path):
         path.unlink(missing_ok=True)
     elif path.is_dir():
         shutil.rmtree(path, ignore_errors=True)
+
+
+def _clean_local(root):
+    """Remove .local except OpenCode's session database and its sidecars."""
+    local = root / ".local"
+    if not local.exists() and not local.is_symlink():
+        return
+    if local.is_symlink() or local.is_file():
+        _remove(local)
+        return
+    keep = local / "share" / "opencode"
+    if keep.is_symlink() or not keep.is_dir():
+        _remove(local)
+        return
+    for entry in local.iterdir():
+        if entry.name != "share":
+            _remove(entry)
+    share = keep.parent
+    for entry in share.iterdir():
+        if entry.name != "opencode":
+            _remove(entry)
+    _remove(keep / "log")
 
 
 def _prune_sessions(profile, kind, keep_session):
@@ -64,6 +86,8 @@ def clean_profile(profile, *, kind="acp", keep_session=None):
     paths = {"acp": ACP_VOLATILE, "workbench": WORKBENCH_VOLATILE, "native": NATIVE_VOLATILE}[kind]
     for relative in paths:
         _remove(root / relative)
+    if kind in ("acp", "workbench"):
+        _clean_local(root)
     _prune_sessions(root, kind, keep_session)
 
 
