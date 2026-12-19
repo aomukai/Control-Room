@@ -79,6 +79,8 @@ def configuration(options):
         argv.extend(("--omp-model", model))
     if options.agent_runtimes:
         argv.extend(("--agent-runtimes", str(absolute(options.agent_runtimes))))
+    if options.notifications:
+        argv.extend(("--notifications", options.notifications))
     environment = {"PATH": service_path()}
     python = os.environ.get("CONTROL_ROOM_PYTHON")
     if python:
@@ -196,6 +198,8 @@ def main():
     setup.add_argument("--workspace", action="append", default=[])
     setup.add_argument("--agent-runtimes")
     setup.add_argument("--omp-model", action="append", default=[], metavar="PROVIDER/MODEL")
+    setup.add_argument("--notifications", choices=("auto", "on", "off"), default=None,
+                       help="desktop notifications for the installed service")
     opening = actions.add_parser("open", help="pair this browser with the running service")
     opening.add_argument("--print", action="store_true", help="print the private link to this terminal")
     actions.add_parser("start", help="start the installed user service")

@@ -24,6 +24,25 @@ from assistant_provider import _split_inline_images, loopback_base_url, memory_e
 from memories import MAX_MESSAGE_BYTES, clean_text
 from chatgpt_auth import APP_NAME
 from core_presets import identity_anchor
+import notifications
+
+# Desktop notification titles, one per fact the operator has to act on. The
+# turn's own words make the body (see Runtime._notify_*).
+NOTIFY_COMPLETE = APP_NAME + " · task complete"
+NOTIFY_FAILED = APP_NAME + " · task failed"
+NOTIFY_INTERRUPTED = APP_NAME + " · task interrupted"
+NOTIFY_DECISION = APP_NAME + " · decision needed"
+NOTIFY_APPROVAL = APP_NAME + " · approval needed"
+
+
+def summary_line(text, limit=200):
+    """The first non-empty line of a turn's own output, bounded for display."""
+    for line in (text or "").splitlines():
+        line = " ".join(line.split())
+        if line:
+            return line[:limit]
+    return ""
+
 
 TERMINAL = {"completed", "failed", "cancelled"}
 # A turn's profile is resolved by the host, never chosen by the agent. ``ide`` is
@@ -481,7 +500,8 @@ class Runtime:
     # selects a grant rather than run it without the boundary the grant needs.
     conversation_workspace = True
 
-    def __init__(self, data_root, *, conversations=None, plan=None, runtime_name="Codex", runtime_id="codex"):
+    def __init__(self, data_root, *, conversations=None, plan=None, runtime_name="Codex", runtime_id="codex",
+                 notifier=None):
         self._lock = threading.RLock()
         self._sessions = {}
         self._closing = False
@@ -491,11 +511,77 @@ class Runtime:
         self._plan = plan
         self._runtime_name = runtime_name
         self._runtime_id = runtime_id
+        # Desktop notification of host lifecycle facts, resolved per delivery
+        # (see _notify): an explicit one for a test, else the host's process one.
+        self.notifier = notifier
         # Set by the runtime registry: starts the continuation turn for a saved
         # checkpoint through the same entry point as any other turn.
         self.continuation = None
         self.hooks = HookBus()
         self.hooks.on("turn.time", "time-budget", time_budget_hook)
+
+    def _notify(self, event_id, body, *, title=APP_NAME, urgency="normal"):
+        """Report one lifecycle fact this process observed to the desktop.
+
+        Best effort by construction: a fact is identified by ``event_id`` so it
+        is delivered at most once here, and only facts this process observed are
+        reported, so a restart never replays the durable log."""
+        notifier = self.notifier if self.notifier is not None else notifications.default()
+        return notifier.notify(event_id, body, title=title, urgency=urgency)
+
+    @staticmethod
+    def mercury_origin(session):
+        """Whether the host already labels this turn as Mercury's own.
+
+        A conversation-profile turn and a caller-owned continuation are the two
+        trusted facts the host uses for that origin elsewhere (see
+        ``Conversations._task_entry``). Mercury reports those turns over its own
+        channel, so a desktop notification here would only duplicate it."""
+        return session.profile == CONVERSATION_PROFILE or session.continuation_owner == "caller"
+
+    def _notify_outcome(self, session, state, answer, error):
+        """Report a turn's terminal state, unless something else already owns it.
+
+        A successful automatic rollover is ordinary continuation, not an event
+        to act on, and a pause waiting for a reply is reported as the decision
+        it is (see ``_record_decision``); a cancel is the operator's own action.
+        Everything else is a fact the operator has to know about."""
+        if state == "canceled" or self.mercury_origin(session):
+            return
+        if state == "complete":
+            title, urgency = NOTIFY_COMPLETE, "normal"
+            body = "Task completed. " + (summary_line(answer) or "No report was captured.")
+        elif state == "interrupted":
+            title, urgency = NOTIFY_INTERRUPTED, "critical"
+            body = "Task interrupted. " + (summary_line(error) or "The host stopped it before it finished.")
+        else:
+            title, urgency = NOTIFY_FAILED, "critical"
+            body = "Task failed. " + (summary_line(error) or "The runtime ended the turn in error.")
+        self._notify(f"turn:{session.id}:{state}", body, title=title, urgency=urgency)
+
+    def _notify_continuation(self, session, error):
+        """Report a checkpoint the host held but could not continue, once."""
+        self._notify(f"turn:{session.id}:continuation.failed",
+                     "The task stopped: its checkpoint could not continue. "
+                     + (summary_line(error) or "Use Resume checkpoint to retry."),
+                     title=NOTIFY_INTERRUPTED, urgency="critical")
+
+    def _notify_decision(self, session, decision_id):
+        """Report the question a paused checkpoint is waiting on."""
+        if self.mercury_origin(session):
+            return
+        self._notify(f"decision:{decision_id}",
+                     "Waiting for your reply. " + summary_line(session.ripcord_question, 400),
+                     title=NOTIFY_DECISION)
+
+    def _notify_approval(self, session, request_id, kind, detail):
+        """Report an approval request the operator can answer from here."""
+        if self.mercury_origin(session):
+            return
+        summary = summary_line(detail)
+        self._notify(f"approval:{session.id}:{request_id}",
+                     f"{kind} needs your approval. " + summary if summary
+                     else f"{kind} needs your approval.", title=NOTIFY_APPROVAL)
 
     def _launch(self, session, command):
         profile = self._data_root / "native-profiles" / session.conversation
@@ -1203,6 +1289,10 @@ class Runtime:
                                    detail={"owner": session.continuation_owner})
         elif state == "failed":
             self._record_lifecycle(session, "continuation.failed", state=state, detail={"reason": error})
+            # The host just learned this checkpoint will not continue itself, so
+            # the task is stopped until the operator acts.
+            if not self.mercury_origin(session):
+                self._notify_continuation(session, error)
 
     def _record_lifecycle(self, session, kind, *, state=None, succ_turn=None, detail=None):
         """Append one observed lifecycle fact for this turn. Best effort: the
@@ -1583,13 +1673,16 @@ class Runtime:
         if self._conversations is None or not session.ripcord_question:
             return
         try:
-            self._conversations.record_decision(session.mycelium, session.conversation, session.id,
-                                                session.ripcord_question,
-                                                continuation=self._continuation_snapshot(session))
+            decision_id = self._conversations.record_decision(
+                session.mycelium, session.conversation, session.id, session.ripcord_question,
+                continuation=self._continuation_snapshot(session))
         except (OSError, sqlite3.Error, ValueError, KeyError):
             session.continuation = "failed"
             session.continuation_error = "The host could not record the pending decision."
             self._record_continuation(session, state="failed", error=session.continuation_error)
+            return
+        # The decision is durable: the pause is real and waits on the operator.
+        self._notify_decision(session, decision_id)
 
     def _pending_decision(self, session):
         """This turn's unresolved decision, or None when there is none (or the
@@ -1999,6 +2092,12 @@ class Runtime:
                 # The checkpoint is durable and the host holds it for the user's
                 # reply: record the decision it waits on, once, with its question.
                 self._record_decision(session)
+            elif not pending:
+                # Nothing else owns this turn's end: no automatic continuation was
+                # armed (a rollover that continues itself is ordinary, not an
+                # event), and no held checkpoint waits on a reply (reported above
+                # as the decision it is).
+                self._notify_outcome(session, state, answer, error)
             self._capture_delegations(session, delegations)
 
     def _cancel_before_turn(self, session):
@@ -2156,11 +2255,12 @@ class Runtime:
             server.send({"id": rpc_id, "result": {"decision": "decline"}})
             session.emit("error", message="The runtime requested a permission that could not be displayed for review.")
             return
+        detail = "\n".join(f"{name} · {value}" for name, value in details.items() if value)
         session.approvals[request_id] = rpc_id
-        session.emit(
-            "approval", requestId=request_id, kind=APPROVAL_METHODS[method],
-            detail="\n".join(f"{name} · {value}" for name, value in details.items() if value),
-        )
+        session.emit("approval", requestId=request_id, kind=APPROVAL_METHODS[method], detail=detail)
+        # The card is visible in the UI; the desktop notification reaches the
+        # operator who is not looking at it.
+        self._notify_approval(session, request_id, APPROVAL_METHODS[method], detail)
         session.set_status("approval")
 
     def _notification(self, session, method, params):

@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
 import mimetypes
+import notifications
 import os
 from pathlib import Path
 import re
@@ -1063,6 +1064,10 @@ def main():
                         help="JSON file of ACP agent commands and isolated settings")
     parser.add_argument("--omp-model", action="append", metavar="PROVIDER/MODEL",
                         help="Enable a credential-free Oh My Pi provider and its models; the first model is the default")
+    requested_notifications = os.environ.get("CONTROL_ROOM_NOTIFICATIONS", "").strip().lower()
+    parser.add_argument("--notifications", choices=notifications.MODES,
+                        default=requested_notifications if requested_notifications in notifications.MODES else "auto",
+                        help="Desktop notifications: auto (where a desktop session can show them), on, or off")
     parser.add_argument("--service", action="store_true", help="Print only the stable local address at startup")
     parser.add_argument("--print-launch-url", action="store_true",
                         help="Print a new private browser pairing link for the running local host")
@@ -1079,6 +1084,10 @@ def main():
             parser.exit(1, f"Could not open the local Control Room. {error}\n")
         print(pairing.launch_url(), flush=True)
         return
+
+    # The mode this process was started with governs its notifications, and
+    # nothing else in the host reads it: an unconfigured process stays inert.
+    notifications.configure(args.notifications)
 
     from conversations import Conversations, route as conversation_route
     from acp_runtime import AgentRuntimes

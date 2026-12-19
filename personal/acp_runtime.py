@@ -577,8 +577,9 @@ class ACPRuntime(Runtime):
     _approval_supported = True
     _turn_error = "The ACP agent could not complete this turn. Check its executable, model and isolated settings."
 
-    def __init__(self, root, conversations, config):
-        super().__init__(root, conversations=conversations, runtime_name=config["name"], runtime_id=config["id"])
+    def __init__(self, root, conversations, config, notifier=None):
+        super().__init__(root, conversations=conversations, runtime_name=config["name"],
+                         runtime_id=config["id"], notifier=notifier)
         self.config = config
         self._database = root / f"acp-{config['id']}.sqlite3"
         self.workbench = None
@@ -1032,7 +1033,9 @@ class ACPRuntime(Runtime):
                             rpc = message["id"]
                             permissions[rpc] = options
                             session.approvals[key] = rpc
-                            session.emit("approval", requestId=key, kind="Agent tool", detail=str((params.get("toolCall") or {}).get("title") or "Tool action")[:2000])
+                            detail = str((params.get("toolCall") or {}).get("title") or "Tool action")[:2000]
+                            session.emit("approval", requestId=key, kind="Agent tool", detail=detail)
+                            self._notify_approval(session, key, "Agent tool", detail)
                             session.set_status("approval")
                         else:
                             server.send({"id": message["id"], "result": {"outcome": {"outcome": "cancelled"}}})
