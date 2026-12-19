@@ -79,6 +79,8 @@ def configuration(options):
         argv.extend(("--omp-model", model))
     if options.agent_runtimes:
         argv.extend(("--agent-runtimes", str(absolute(options.agent_runtimes))))
+    if options.core_registries:
+        argv.extend(("--core-registries", str(absolute(options.core_registries))))
     if options.notifications:
         argv.extend(("--notifications", options.notifications))
     environment = {"PATH": service_path()}
@@ -197,6 +199,8 @@ def main():
     setup.add_argument("--mycelium-source")
     setup.add_argument("--workspace", action="append", default=[])
     setup.add_argument("--agent-runtimes")
+    setup.add_argument("--core-registries",
+                       help="JSON file of trusted Control Room registries whose core cards this host may run")
     setup.add_argument("--omp-model", action="append", default=[], metavar="PROVIDER/MODEL")
     setup.add_argument("--notifications", choices=("auto", "on", "off"), default=None,
                        help="desktop notifications for the installed service")
