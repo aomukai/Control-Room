@@ -489,8 +489,6 @@ function changeNativeScope() {
         : "Choose a workspace for the IDE agent.";
     show("native-scope", message);
     element("native-scope").removeAttribute("title");
-    element("native-runtime-control").hidden = true;
-    element("native-plan-control").hidden = true;
     element("native-panel").hidden = true;
     element("native-question").value = "";
     for (const id of ["native-history", "native-approvals", "native-activity"]) element(id).replaceChildren();
@@ -536,8 +534,6 @@ function changeNativeScope() {
   show("native-scope", scopeLabel);
   element("native-scope").title = scopeLabel;
   show("native-heading", isWorkbenchChat ? "Chat" : "Agent chat");
-  element("native-runtime-control").hidden = false;
-  element("native-plan-control").hidden = runtimeId !== "codex" || !planModels.length;
   const composerLabel = `Message to ${mindDisplayName()}`;
   show("native-question-label", composerLabel);
   element("native-question").placeholder = composerLabel;
@@ -546,6 +542,7 @@ function changeNativeScope() {
   renderNativeScope();
   renderAttachmentWarning();
   nativeView.historyTask = loadNativeHistory(nativeView);
+  loadActiveTasks();
   if (!currentConversation().needsTranscript) pollNative(nativeView);
 }
 
@@ -571,15 +568,44 @@ function bindingBody(view) {
   };
 }
 
+// Readable history labels: the host supplies the conversation title, this adds how
+// recent the row is and what state it is in.
+const HISTORY_STATUS_LABELS = {
+  running: "Running", approval: "Needs approval", decision: "Needs decision",
+  checkpoint: "Checkpoint", delegated: "Delegated",
+  done: "Done", cancelled: "Cancelled", failed: "Failed",
+};
+
+function formatHistoryStamp(value) {
+  const when = new Date(value || "");
+  if (Number.isNaN(when.getTime())) return "";
+  const minutes = Math.round((Date.now() - when.getTime()) / 60000);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes}m ago`;
+  if (minutes < 60 * 24) return `${Math.floor(minutes / 60)}h ago`;
+  return when.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+function historyEntryLabel(row) {
+  const title = (row.title || "").trim() || "Untitled conversation";
+  return [title, formatHistoryStamp(row.updated || row.created), HISTORY_STATUS_LABELS[row.status] || ""]
+    .filter(Boolean).join(" · ");
+}
+
 function showSavedNativeHistory(view, state) {
   const selector = element("native-conversations");
   const history = view.history || [];
-  const choices = history.map(({ id, title }) => {
-    const runtime = runtimeOptions.find(({ id }) => id === view.runtimeId)?.name;
-    const prefix = runtime && `${runtime} · `;
-    const label = view.workspaceId && prefix && title.startsWith(prefix) ? title.slice(prefix.length) : title;
-    const entry = nativeOption(id, label);
-    entry.title = title;
+  // Discovery refreshes on a timer; an unchanged list must not rebuild the select
+  // and close a dropdown the user has open.
+  const signature = JSON.stringify([
+    state.conversationId, state.turns[0]?.question || "",
+    history.map(({ id, title, updated, created, status }) => [id, title, updated || created || "", status || ""]),
+  ]);
+  if (view.historySignature === signature) return;
+  view.historySignature = signature;
+  const choices = history.map((row) => {
+    const entry = nativeOption(row.id, historyEntryLabel(row));
+    entry.title = [row.title, row.updated || row.created, HISTORY_STATUS_LABELS[row.status] || ""].filter(Boolean).join(" · ");
     return entry;
   });
   if (state.conversationId && !history.some(({ id }) => id === state.conversationId)) {
@@ -589,6 +615,147 @@ function showSavedNativeHistory(view, state) {
   selector.value = state.conversationId || "";
   const selected = selector.selectedOptions[0];
   selector.title = selected?.title || selected?.textContent || "";
+}
+
+// ---- Active tasks -----------------------------------------------------------
+// One authoritative feed from the host: live turns, pending approvals, durable
+// decision and checkpoint records, delegated runs — across every workspace. The
+// toolbar count and the panel both render that feed; neither is inferred here.
+const activeTaskState = { tasks: [], count: 0, loading: false, loaded: false, generation: 0 };
+
+function activeTaskBadges(task) {
+  return [...new Set(Array.isArray(task?.states) ? task.states : [])]
+    .map((state) => HISTORY_STATUS_LABELS[state] || "")
+    .filter(Boolean);
+}
+
+function activeTaskRow(task) {
+  const item = document.createElement("li");
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "active-task";
+  button.dataset.taskId = task.id || task.turnId || "";
+  const title = document.createElement("span");
+  title.className = "active-task-title";
+  title.textContent = (task.title || "").trim() || task.question || "Untitled conversation";
+  const meta = document.createElement("span");
+  meta.className = "active-task-meta";
+  meta.textContent = [
+    task.workspaceName || "No workspace",
+    formatHistoryStamp(task.updated || task.created),
+    task.origin === "delegation" ? "Delegated" : task.origin === "mercury" ? "Mercury" : "",
+  ].filter(Boolean).join(" · ");
+  const badges = document.createElement("span");
+  badges.className = "active-task-badges";
+  for (const label of activeTaskBadges(task)) {
+    const badge = document.createElement("span");
+    badge.className = "active-task-badge";
+    badge.textContent = label;
+    badges.append(badge);
+  }
+  button.append(title, meta, badges);
+  button.title = [task.question, task.workspaceId || "No workspace"].filter(Boolean).join("\n");
+  button.addEventListener("click", () => openActiveTask(task));
+  item.append(button);
+  return item;
+}
+
+function renderActiveTasks() {
+  const button = element("active-tasks-open");
+  const count = activeTaskState.count;
+  button.classList.toggle("has-tasks", count > 0);
+  button.setAttribute("aria-label", `Active tasks: ${count} ${count === 1 ? "task" : "tasks"}`);
+  show("active-tasks-count", String(count));
+  element("active-tasks-list").replaceChildren(...activeTaskState.tasks.map(activeTaskRow));
+  show("active-tasks-status", activeTaskState.tasks.length ? "" :
+    activeTaskState.loaded ? "Nothing is running or waiting." : "Checking…");
+}
+
+async function loadActiveTasks({ announce = false } = {}) {
+  if (activeTaskState.loading || !activeView?.id) return;
+  activeTaskState.loading = true;
+  const generation = ++activeTaskState.generation;
+  try {
+    const feed = await request(`${activeView.base}/active-tasks`);
+    if (generation !== activeTaskState.generation) return;
+    const tasks = (Array.isArray(feed?.tasks) ? feed.tasks : []).filter((task) => task?.conversationId);
+    activeTaskState.tasks = tasks;
+    activeTaskState.count = Number.isFinite(feed?.count) ? feed.count : tasks.length;
+    activeTaskState.loaded = true;
+    show("active-tasks-error");
+    renderActiveTasks();
+  } catch (error) {
+    if (generation !== activeTaskState.generation) return;
+    if (announce) show("active-tasks-error", error.message);
+  } finally {
+    activeTaskState.loading = false;
+  }
+}
+
+function openActiveTasks() {
+  element("active-tasks-panel").showModal();
+  element("active-tasks-open").setAttribute("aria-expanded", "true");
+  renderActiveTasks();
+  loadActiveTasks({ announce: true });
+}
+
+function closeActiveTasks() {
+  const panel = element("active-tasks-panel");
+  if (panel.open) panel.close();
+  element("active-tasks-open").setAttribute("aria-expanded", "false");
+}
+
+// Open a saved conversation through the same path the picker uses, so the
+// transcript is read back from the host instead of replayed from memory.
+function selectNativeConversation(view, conversationId) {
+  if (!view || !conversationId || currentConversation()?.conversationId === conversationId) return;
+  const selected = newConversationState();
+  selected.conversationId = conversationId;
+  selected.needsTranscript = true;
+  selected.draft = savedNativeDrafts.get(nativeDraftKey(view, conversationId)) || "";
+  nativeStates.set(view.key, selected);
+  storeNativeState(view.key, selected);
+  changeNativeScope();
+}
+
+function hasNativeOption(select, value) {
+  return Boolean(select) && Array.from(select.options || [], (entry) => entry.value).includes(value);
+}
+
+function activeTaskViewReady(task) {
+  return Boolean(nativeView)
+    && (!task.workspaceId || nativeView.workspaceId === task.workspaceId)
+    && (!task.runtimeId || nativeView.runtimeId === task.runtimeId)
+    && (!task.presetId || nativeView.presetId === task.presetId);
+}
+
+// Navigate to the workspace and conversation a task already belongs to. The task
+// keeps running: nothing here cancels, stops, re-binds or re-routes it, and its own
+// core is adopted only so the conversation renders in its own context.
+async function openActiveTask(task) {
+  closeActiveTasks();
+  if (!task?.conversationId) return;
+  const workspaces = element("workspace-select");
+  if (task.workspaceId && hasNativeOption(workspaces, task.workspaceId) && workspaces.value !== task.workspaceId) {
+    workspaces.value = task.workspaceId;
+    workspaces.dispatchEvent(new Event("change"));
+  }
+  if (mode !== "files-view") setMode("files-view");
+  const cards = element("core-preset-select");
+  if (task.presetId) {
+    if (hasNativeOption(cards, task.presetId) && window.activeCorePreset?.("files-view")?.id !== task.presetId) {
+      cards.value = task.presetId;
+      cards.dispatchEvent(new Event("change"));
+    }
+  } else if (task.runtimeId) {
+    await selectManualNativeRoute(task.runtimeId, task.model || "");
+  }
+  // The view rebinds asynchronously (memory authorization, history load), so wait
+  // briefly for the task's own route before opening its conversation.
+  for (let attempt = 0; attempt < 40 && !activeTaskViewReady(task); attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  selectNativeConversation(nativeView, task.conversationId);
 }
 
 async function loadNativeHistory(view) {
@@ -1372,14 +1539,7 @@ element("native-conversations").addEventListener("change", (event) => {
     event.target.value = currentConversation()?.conversationId || "";
     return;
   }
-  if (conversationId === currentConversation()?.conversationId) return;
-  const selected = newConversationState();
-  selected.conversationId = conversationId;
-  selected.needsTranscript = true;
-  selected.draft = savedNativeDrafts.get(nativeDraftKey(view, conversationId)) || "";
-  nativeStates.set(view.key, selected);
-  storeNativeState(view.key, selected);
-  changeNativeScope();
+  selectNativeConversation(view, conversationId);
 });
 
 function nativeDraftKey(view, conversationId) {
@@ -1599,6 +1759,24 @@ document.addEventListener("mode-change", () => {
   changeNativeScope();
 });
 document.addEventListener("chatgpt-auth-change", loadNativePlanModels);
+
+// The host records new work and delegated conversations while a turn is running, so
+// discovery and the active-task count are re-read on a slow timer instead of waiting
+// for a manual reload. A hidden tab does not poll.
+element("active-tasks-open").addEventListener("click", openActiveTasks);
+element("active-tasks-close").addEventListener("click", closeActiveTasks);
+element("active-tasks-panel").addEventListener("close", () => element("active-tasks-open").setAttribute("aria-expanded", "false"));
+
+function refreshNativeFeeds() {
+  if (document.hidden || !activeView?.id) return;
+  if (mode !== "files-view" && mode !== "chat-workbench") return;
+  loadActiveTasks();
+  if (nativeView?.runtimeId) loadNativeHistory(nativeView);
+}
+setInterval(refreshNativeFeeds, 10000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) refreshNativeFeeds();
+});
 async function selectManualNativeRoute(runtimeId, model) {
   if (!runtimeId) return;
   const scope = nativeView;

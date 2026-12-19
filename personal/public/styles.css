@@ -360,7 +360,7 @@ body { line-height: 1.55; }
 #native-history .answer-segment pre { white-space: pre; overflow-x: auto; }
 #native-history .steer-note { background: color-mix(in srgb, var(--accent-color) 15%, transparent); border-left: 3px solid var(--accent-color); padding: .55rem .8rem; margin: .8rem 0; font-size: .94rem; color: var(--text-bright); overflow-wrap: anywhere; }
 /* Keep the Workbench layout intact; the IDE uses one responsive row. */
-.chat-header .ide-core, .ide-controls #native-plan-control, .ide-controls #native-runtime-control { display: none; }
+.chat-header .ide-core { display: none; }
 .ide-session, .ide-controls .native-toolbar { display: contents; }
 .native-actions.ide-controls { display: flex; align-items: center; gap: .45rem; flex-wrap: wrap; font-size: 12px; }
 .ide-controls .ide-field { display: flex; align-items: center; gap: .35rem; min-width: 0; color: var(--muted); margin: 0; }
@@ -370,6 +370,26 @@ body { line-height: 1.55; }
 .ide-controls #native-scope { max-width: 9rem; }
 .ide-controls button { white-space: nowrap; }
 .attach-btn:hover, .attach-btn:focus-visible { border-color: var(--accent); }
+/* Manual routing lives in core management, never in the chat toolbar. */
+.runtime-manual { display: flex; flex-wrap: wrap; align-items: end; gap: .5rem; margin: .7rem 0; }
+.runtime-manual > div { flex: 1 1 12rem; min-width: 0; }
+.runtime-manual label { display: block; margin-bottom: .25rem; }
+/* Active tasks: one host-authoritative feed behind the toolbar count and panel. */
+.active-tasks-open { display: inline-flex; align-items: center; gap: .35rem; padding: .22rem .5rem; font-size: 12px; }
+.active-tasks-count { min-width: 1.15rem; padding: 0 .25rem; border: 1px solid var(--border); border-radius: .6rem; background: var(--field); color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; text-align: center; }
+.active-tasks-open.has-tasks { border-color: var(--accent); }
+.active-tasks-open.has-tasks .active-tasks-count { background: var(--accent); border-color: var(--accent); color: #fff; }
+#active-tasks-panel { width: min(42rem, calc(100% - 2rem)); max-height: 85vh; padding: 1.25rem; color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: .6rem; }
+#active-tasks-panel::backdrop { background: rgba(0, 0, 0, .65); }
+.active-tasks-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
+#active-tasks-close { padding: .1rem .4rem; font-size: 1rem; line-height: 1.2; }
+.active-tasks-list { max-height: 60vh; margin: .7rem 0 0; padding: 0; list-style: none; display: grid; gap: .45rem; overflow: auto; }
+.active-tasks-list:empty { margin: 0; }
+.active-task { display: grid; gap: .2rem; width: 100%; padding: .55rem .65rem; text-align: left; border: 1px solid var(--border); border-radius: .4rem; background: var(--field); }
+.active-task-title { font-size: .92rem; overflow-wrap: anywhere; }
+.active-task-meta { color: var(--muted); font-size: .78rem; }
+.active-task-badges { display: flex; flex-wrap: wrap; gap: .3rem; }
+.active-task-badge { padding: 0 .35rem; border: 1px solid var(--border); border-radius: .6rem; color: var(--muted); font-size: .72rem; }
 .actions .attach-btn { margin-right: auto; }
 .web-toggle { display: inline-flex; align-items: center; gap: .35rem; font-size: .82rem; color: var(--muted); cursor: pointer; user-select: none; flex: 0 0 auto; }
 .web-toggle input { margin: 0; }

@@ -465,6 +465,21 @@
                 </section>
                 <details id="runtime-settings">
                   <summary>CLI runtimes</summary>
+                  <p class="status">A saved core already chooses its runtime, model and environment. Routing a chat by hand belongs here; the IDE toolbar lists cores only.</p>
+                  <div class="runtime-manual">
+                    <div id="native-runtime-control">
+                      <label for="native-runtime">Runtime</label>
+                      <select id="native-runtime">
+                        <option value="codex">Codex</option>
+                      </select>
+                    </div>
+                    <div id="native-plan-control" hidden>
+                      <label for="native-plan-model">Codex model</label>
+                      <select id="native-plan-model">
+                        <option value="">Runtime default</option>
+                      </select>
+                    </div>
+                  </div>
                   <ul id="runtime-list" class="runtime-list"></ul>
                   <p id="runtime-settings-status" class="status" role="status"></p>
                   <p id="runtime-settings-error" class="error" role="alert"></p>
@@ -563,18 +578,7 @@
                   </div>
                   <div class="chat-header-agent native-toolbar">
                     <label class="ide-field ide-core">Core: <select id="ide-card" hidden></select></label>
-                    <div id="native-runtime-control">
-                      <label class="sr-only" for="native-runtime">Runtime</label>
-                      <select id="native-runtime">
-                        <option value="codex">Codex</option>
-                      </select>
-                    </div>
-                    <div id="native-plan-control" hidden>
-                      <label class="sr-only" for="native-plan-model">Codex model</label>
-                      <select id="native-plan-model">
-                        <option value="">Runtime default</option>
-                      </select>
-                    </div>
+                    <button type="button" id="active-tasks-open" class="active-tasks-open" aria-haspopup="dialog" aria-expanded="false" aria-label="Active tasks: 0 tasks" title="Running tasks, pending approvals, pending decisions and resumable checkpoints across every workspace">Active tasks <span id="active-tasks-count" class="active-tasks-count" aria-hidden="true">0</span></button>
                   </div>
                 </header>
                 <div class="native-panel" id="native-panel" hidden>
@@ -660,6 +664,16 @@
                   </form>
                 </div>
               </div>
+              <dialog id="active-tasks-panel" class="active-tasks-panel" aria-labelledby="active-tasks-heading">
+                <div class="active-tasks-head">
+                  <h3 id="active-tasks-heading">Active tasks</h3>
+                  <button type="button" id="active-tasks-close" title="Close" aria-label="Close">×</button>
+                </div>
+                <p class="status">Running, waiting on an approval or a decision, or resumable from a checkpoint — in every workspace, including tasks commissioned through Mercury. Choosing one opens its workspace and conversation without interrupting it.</p>
+                <p class="status" id="active-tasks-status" role="status"></p>
+                <p class="error" id="active-tasks-error" role="alert"></p>
+                <ul id="active-tasks-list" class="active-tasks-list"></ul>
+              </dialog>
             </section>
           </div>
         </div>

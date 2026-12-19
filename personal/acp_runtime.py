@@ -680,6 +680,10 @@ class ACPRuntime(Runtime):
                 "transcript": "captured" if run["transcript"] else "missing",
                 "receipt": {"conversationId": chat, "turnId": turn},
                 "origin": "delegation",
+                # The workspace the parent turn executed in: a delegation has no
+                # conversation/provider row of its own, so this is how a reader
+                # later binds its execution to a granted workspace.
+                "workspace": session.workspace or None,
                 # Canonical attribution keys, mirroring chat provenance, so later
                 # recall can filter the experience by the core that produced it.
                 "core": core_name,
@@ -1773,6 +1777,35 @@ class AgentRuntimes:
                         if turn and turn.mycelium == scope:
                             return runtime
         return None
+
+    def active_sessions(self, scope):
+        """Every live session of one scope that is not in a terminal state.
+
+        The live half of the Active Tasks feed: a runtime session holds the turn
+        it is running and the approval requests still awaiting a decision. Read
+        under the registry lock, so a session that appears or ends mid-walk is
+        either fully reported or not at all."""
+        with self.lock:
+            found = []
+            for agent in (*self.items.values(), *self.card_items.values()):
+                for runtime in self._transports(agent):
+                    with runtime._lock:
+                        for turn in runtime._sessions.values():
+                            if turn.mycelium != scope or turn.status in TERMINAL:
+                                continue
+                            found.append({
+                                "turnId": turn.id,
+                                "mycelium": turn.mycelium,
+                                "conversationId": turn.conversation,
+                                "workspaceId": turn.workspace,
+                                "path": turn.path,
+                                "status": turn.status,
+                                "created": turn.created,
+                                "approvals": list(turn.approvals),
+                                "origin": ("mercury" if turn.profile == CONVERSATION_PROFILE
+                                           or turn.continuation_owner == "caller" else "ide"),
+                            })
+            return found
 
     def answer_decision(self, scope, turn, decision_id, answer, *, memory_grant=None):
         """Answer a paused checkpoint whether or not its turn still lives.

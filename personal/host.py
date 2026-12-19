@@ -43,6 +43,9 @@ NATIVE_ROUTE = re.compile(
 # The durable, ordered lifecycle log of one mind (see Conversations.lifecycle):
 # GET a page of checkpoint/continuation/steering facts, oldest first by default.
 LIFECYCLE_ROUTE = re.compile(r"/api/mycelia/([a-f0-9]{32})/lifecycle-events")
+# Everything one mind currently has in flight: live runtime sessions and durable
+# decisions, checkpoints and delegations, independent of the IDE's workspace.
+ACTIVE_TASKS_ROUTE = re.compile(r"/api/mycelia/([a-f0-9]{32})/active-tasks")
 # Plain OpenAI-compatible chat bound to a core card (endpoint + model). POST a
 # turn to the collection; GET history by preset and optional conversation id.
 SIMPLE_CHAT_ROUTE = re.compile(
@@ -68,6 +71,60 @@ PAIR_PAGE = b"""<!doctype html>
 </main>
 </html>
 """
+
+
+def workspace_name(workspaces, workspace_id):
+    """A workspace's display name while the id still resolves, else None."""
+    if workspaces is None or not workspace_id:
+        return None
+    entry = workspaces.get(workspace_id, {})
+    name = entry.get("name") if isinstance(entry, dict) else None
+    return name or None
+
+
+def active_task_feed(scope, agents, conversations, workspaces):
+    """One mind's Active Tasks feed: every turn in a non-terminal state.
+
+    The durable half (pending decisions, pending continuations, in-flight
+    delegations) always exists; the live half exists only while a runtime session
+    holds the turn, which is exactly when its approval requests are answerable.
+    The two are merged by turn id and ordered by last activity, newest first.
+    Nothing here depends on the IDE's current workspace."""
+    entries = {entry["turnId"]: entry for entry in conversations.active_turns(scope)}
+    live = [session for session in (agents.active_sessions(scope) if agents is not None else [])
+            if session["mycelium"] == scope]
+    # A live turn's durable row is usually still running, so the feed's own
+    # durable filter skips it: read those turns directly to keep their question.
+    unknown = [session["turnId"] for session in live if session["turnId"] not in entries]
+    for entry in conversations.turn_entries(scope, unknown):
+        entries[entry["turnId"]] = entry
+    for session in live:
+        entry = entries.get(session["turnId"])
+        if entry is None:
+            # No durable row at all: the live session is the only source.
+            entry = {"id": session["turnId"], "turnId": session["turnId"],
+                     "conversationId": session["conversationId"], "title": "",
+                     "question": "", "workspaceId": session["workspaceId"],
+                     "workspaceName": None, "presetId": None, "runtimeId": None,
+                     "core": None, "origin": session["origin"], "states": [],
+                     "created": session["created"], "updated": session["created"]}
+            entries[session["turnId"]] = entry
+        if session["origin"] == "mercury":
+            entry["origin"] = "mercury"
+        if session["workspaceId"]:
+            entry["workspaceId"] = session["workspaceId"]
+        updated = entry["updated"] or entry["created"]
+        if session["created"] and session["created"] > updated:
+            updated = session["created"]
+        entry["updated"] = updated
+        entry["states"] = sorted(set(entry["states"]) | {"running"}
+                                 | ({"approval"} if session["approvals"] else set()))
+    tasks = []
+    for entry in entries.values():
+        entry["workspaceName"] = workspace_name(workspaces, entry.get("workspaceId"))
+        tasks.append(entry)
+    tasks.sort(key=lambda entry: entry["updated"] or "", reverse=True)
+    return {"count": len(tasks), "tasks": tasks}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -541,6 +598,19 @@ class Handler(BaseHTTPRequestHandler):
             after=int(after) if after is not None else None, since=params.get("since"),
             limit=int(limit) if limit is not None else 100, order=order))
 
+    def active_tasks(self, match, target):
+        mycelium_id = match[1]
+        self.server.library.require_personal(mycelium_id)
+        if self.command != "GET":
+            raise KeyError(target.path)
+        try:
+            agents = self.server.agents
+        except AttributeError:
+            agents = None
+        self.json(200, active_task_feed(
+            mycelium_id, agents, self.server.conversations,
+            getattr(self.server, "workspaces", None)))
+
     def native(self, match, target):
         mycelium_id, action, session_id, operation = match.groups()
         self.server.library.require_personal(mycelium_id)
@@ -918,6 +988,10 @@ class Handler(BaseHTTPRequestHandler):
                 raise InputError(str(error)) from error
             except RuntimeError as error:
                 self.json(503, {"error": str(error)})
+            return
+        active_match = ACTIVE_TASKS_ROUTE.fullmatch(target.path)
+        if active_match:
+            self.active_tasks(active_match, target)
             return
         lifecycle_match = LIFECYCLE_ROUTE.fullmatch(target.path)
         if lifecycle_match:

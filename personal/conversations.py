@@ -18,12 +18,21 @@ from uuid import uuid4
 from chatgpt_plan import MODEL, last_compaction
 from memory_processing import JOB_STATE, SCHEMA as PROCESSING_SCHEMA, migrate as migrate_processing
 from memories import InputError, checked_database, clean_text, MAX_MESSAGE_BYTES
+from native_runtime import CONVERSATION_PROFILE
 
 ID = r"[0-9a-f]{32}"
 PLAN_CORE = "chatgpt-plan:"
 UNSET = object()
 # Final turn states. A turn also needs its continuation chain resolved (see read).
 TERMINAL_TURN_STATES = ("complete", "failed", "interrupted", "canceled")
+# Terminal recorded outcomes of one delegated subagent execution (see
+# acp_runtime._delegation_records / _settle). Anything else is still in flight.
+DELEGATION_TERMINAL = ("completed", "failed", "aborted", "cancelled")
+# The stored chat title is "<provider name> · <truncated question>" (see
+# begin_native). A reader that has no turn question left to show strips that
+# leading provider prefix rather than presenting it as the title.
+TITLE_LIMIT = 120
+QUESTION_LIMIT = 200
 ROUTE = re.compile(rf"/api/mycelia/({ID})/conversations(?:/({ID})(?:/(turns|retry))?)?")
 # Durable, ordered lifecycle events for host-owned continuation and steering.
 # Each kind names one fact the runtime actually observed when it wrote the row,
@@ -173,6 +182,25 @@ def transcript_text(text, limit=None):
     return clean or None
 
 
+def collapse(text):
+    """One line of prose: whitespace collapsed, never empty by accident."""
+    return " ".join(text.split()) if isinstance(text, str) else ""
+
+
+def readable_title(question, stored):
+    """The readable conversation title: its first turn question, or the stored
+    title with the "<provider name> · " prefix begin_native wrote removed.
+
+    A question is always preferred: the stored title holds only its first 44
+    characters after the provider prefix, so returning it here would truncate a
+    conversation a reader can fully see in its first turn."""
+    text = collapse(question)[:TITLE_LIMIT]
+    if text:
+        return text
+    title = re.sub(r"^[^·\n]{1,64} · ", "", collapse(stored))
+    return title[:TITLE_LIMIT]
+
+
 def delegation_ids(execution_id):
     """Stable (chat_id, turn_id) for one subagent execution, so a duplicate
     completion, retry or parent-rollover replay lands on the same rows."""
@@ -233,6 +261,59 @@ def migrate_conversations(db):
                                   "WHERE expires IS NULL").fetchall():
                 db.execute("UPDATE execution_grants SET expires=? WHERE rowid=?",
                            (grant_expiry(row["created"]), row["rowid"]))
+
+
+def _task_entry(row, titles, *, require=True):
+    """One durable turn as an Active Tasks entry, or None when a feed that only
+    shows real state has nothing to show for it.
+
+    ``states`` is a subset of the feed's own vocabulary: running and approval
+    come only from a live session, so here only the durable facts appear —
+    decision, checkpoint, delegated."""
+    snapshot = json.loads(row["snapshot"]) if row["snapshot"] else {}
+    delegated = row["core"] == "delegation"
+    if delegated and snapshot.get("status") in DELEGATION_TERMINAL:
+        return None
+    decision = row["decision_state"] in ("pending", "starting")
+    owner = "caller" if row["continuation_owner"] == "caller" else "host"
+    states = []
+    if decision:
+        states.append("decision")
+    # A saved checkpoint awaiting continuation: the turn's own pending
+    # continuation, or the continuation snapshot a pending decision can replay.
+    if row["continuation"] == "pending" or (
+            decision and row["decision_continuation"] is not None):
+        states.append("checkpoint")
+    if delegated:
+        states.append("delegated")
+    if require and not states:
+        return None
+    if delegated:
+        origin = "delegation"
+    elif snapshot.get("profile") == CONVERSATION_PROFILE or owner == "caller":
+        origin = "mercury"
+    else:
+        origin = "ide"
+    updated = row["created"]
+    for candidate in (row["decision_created"], snapshot.get("completedAt")):
+        if isinstance(candidate, str) and isinstance(updated, str) and candidate > updated:
+            updated = candidate
+    return {
+        "id": row["id"],
+        "turnId": row["id"],
+        "conversationId": row["chat"],
+        "title": titles.get(row["chat"]) or "",
+        "question": collapse(row["question"])[:QUESTION_LIMIT],
+        "workspaceId": snapshot.get("workspace"),
+        "workspaceName": None,
+        "presetId": snapshot.get("presetId"),
+        "runtimeId": snapshot.get("runtime") or snapshot.get("runtimeName"),
+        "core": row["core"] or snapshot.get("core"),
+        "origin": origin,
+        "states": states,
+        "created": row["created"],
+        "updated": updated,
+    }
 
 
 class Conversations:
@@ -517,6 +598,150 @@ class Conversations:
             for turn in turns:
                 turn["terminal"] = resolved(turn, set())
             return {**dict(r), "turns": turns}
+
+    # One durable turn with everything the feed and discovery read: its own
+    # facts, the provenance snapshot, and its unresolved decision, when any.
+    TASK_TURNS = """
+        SELECT turns.id, turns.chat, turns.question, turns.created, turns.core,
+               turns.continuation, turns.continuation_owner,
+               turn_provenance.snapshot,
+               pending_decisions.state AS decision_state,
+               pending_decisions.created AS decision_created,
+               pending_decisions.continuation AS decision_continuation
+        FROM turns
+        LEFT JOIN turn_provenance ON turn_provenance.turn = turns.id
+        LEFT JOIN pending_decisions ON pending_decisions.turn = turns.id
+        WHERE {where}
+        ORDER BY turns.rowid
+    """
+
+    @staticmethod
+    def _readable_titles(db, chats):
+        """One readable title per conversation: its first non-empty question,
+        else the stored title with the provider prefix removed."""
+        chats = [chat for chat in dict.fromkeys(chats) if chat]
+        titles = {}
+        if not chats:
+            return titles
+        marks = ",".join("?" for _ in chats)
+        stored = {row["id"]: row["title"] for row in db.execute(
+            f"SELECT id,title FROM chats WHERE id IN ({marks})", tuple(chats))}
+        first: dict = {}
+        for row in db.execute(
+                f"SELECT chat,question FROM turns WHERE chat IN ({marks}) ORDER BY turns.rowid",
+                tuple(chats)):
+            if row["chat"] not in first:
+                text = collapse(row["question"])
+                if text:
+                    first[row["chat"]] = text
+        for chat in chats:
+            titles[chat] = readable_title(first.get(chat), stored.get(chat, ""))
+        return titles
+
+    def _task_entries(self, db, rows, *, require=True):
+        titles = self._readable_titles(db, {row["chat"] for row in rows})
+        entries = []
+        for row in rows:
+            entry = _task_entry(row, titles, require=require)
+            if entry is not None:
+                entries.append(entry)
+        return entries
+
+    def active_turns(self, scope):
+        """The durable Active Tasks feed: turns still waiting on a reader.
+
+        A pending decision, a turn whose continuation is still pending, or a
+        delegation execution whose recorded status is not terminal. One entry
+        per turn, with the states it actually carries."""
+        where = ("pending_decisions.state IN ('pending','starting')"
+                 " OR turns.continuation='pending' OR turns.core='delegation'")
+        with self.db(scope) as db:
+            rows = db.execute(self.TASK_TURNS.format(where=where)).fetchall()
+            return self._task_entries(db, rows)
+
+    def turn_entries(self, scope, turn_ids):
+        """The same entries for named turns, including a still-running one that
+        a feed filter would skip. Used to enrich a live session's own turn."""
+        turn_ids = [turn for turn in dict.fromkeys(turn_ids) if turn]
+        if not turn_ids:
+            return []
+        marks = ",".join("?" for _ in turn_ids)
+        with self.db(scope) as db:
+            rows = db.execute(self.TASK_TURNS.format(where=f"turns.id IN ({marks})"),
+                              tuple(turn_ids)).fetchall()
+            return self._task_entries(db, rows, require=False)
+
+    def chat_details(self, scope, chats):
+        """Readable title, last activity, origin and durable status for the named
+        conversations, for the IDE's saved-chat discovery.
+
+        ``status`` never reports "running": only the live runtime knows that, and
+        the caller overlays it. A conversation that is both delegated and paused
+        reports the pause, which is what a reader must act on."""
+        chats = [chat for chat in dict.fromkeys(chats) if chat]
+        if not chats:
+            return {}
+        marks = ",".join("?" for _ in chats)
+        with self.db(scope) as db:
+            titles = self._readable_titles(db, chats)
+            created = {row["id"]: row["created"] for row in db.execute(
+                f"SELECT id,created FROM chats WHERE id IN ({marks})", tuple(chats))}
+            rows = db.execute(f"""
+                SELECT turns.chat, turns.created, turns.core, turns.continuation,
+                       turns.continuation_owner, turn_provenance.snapshot,
+                       pending_decisions.state AS decision_state
+                FROM turns
+                LEFT JOIN turn_provenance ON turn_provenance.turn = turns.id
+                LEFT JOIN pending_decisions ON pending_decisions.turn = turns.id
+                WHERE turns.chat IN ({marks}) ORDER BY turns.rowid
+            """, tuple(chats)).fetchall()
+        details = {chat: {"title": titles[chat], "updated": created.get(chat), "origin": "ide",
+                          "decision": False, "checkpoint": False, "delegated": False}
+                   for chat in chats}
+        for row in rows:
+            detail = details[row["chat"]]
+            if isinstance(row["created"], str) and (
+                    detail["updated"] is None or row["created"] > detail["updated"]):
+                detail["updated"] = row["created"]
+            snapshot = json.loads(row["snapshot"]) if row["snapshot"] else {}
+            if row["core"] == "delegation":
+                detail["delegated"] = True
+                detail["origin"] = "delegation"
+            elif detail["origin"] != "delegation" and (
+                    snapshot.get("profile") == CONVERSATION_PROFILE
+                    or row["continuation_owner"] == "caller"):
+                detail["origin"] = "mercury"
+            if row["decision_state"] in ("pending", "starting"):
+                detail["decision"] = True
+            if row["continuation"] == "pending":
+                detail["checkpoint"] = True
+        for detail in details.values():
+            detail["status"] = ("decision" if detail["decision"] else
+                                "checkpoint" if detail["checkpoint"] else
+                                "delegated" if detail["delegated"] else "saved")
+        return details
+
+    def delegation_chats(self, scope, workspace):
+        """Delegation conversations recorded for one workspace grant.
+
+        A delegation execution has no conversations/conversation_providers row of
+        its own, so the workspace it ran in — recorded in its provenance by the
+        runtime that captured it — is the key a reader binds it to. A record
+        without one is not discoverable this way, and is never guessed."""
+        if not workspace:
+            return []
+        with self.db(scope) as db:
+            rows = db.execute("""SELECT turns.chat, turns.id, turns.created,
+                                        turn_provenance.snapshot
+                FROM turns LEFT JOIN turn_provenance ON turn_provenance.turn = turns.id
+                WHERE turns.core='delegation'""").fetchall()
+        found = []
+        for row in rows:
+            snapshot = json.loads(row["snapshot"]) if row["snapshot"] else {}
+            if snapshot.get("workspace") == workspace:
+                found.append({"chat": row["chat"], "turnId": row["id"],
+                              "created": row["created"], "status": snapshot.get("status")})
+        return found
 
     @staticmethod
     def check_identity(identity, expected_id):

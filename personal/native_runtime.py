@@ -14,6 +14,7 @@ import time
 import uuid
 from collections import Counter, deque
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 
@@ -36,6 +37,13 @@ MAX_ACTIVE = 4
 MAX_RETAINED = 32
 MAX_EVENTS = 256
 MAX_RPC_LINE = 4_000_000
+
+
+def created_at():
+    """A session's start stamp: UTC, sortable as text alongside stored turns."""
+    return datetime.now(timezone.utc).isoformat()
+
+
 DISPLAY_MESSAGE_CHARS = 12_000
 CHECKPOINT_SECONDS = 2
 CHECKPOINT_GROWTH_START = 256 * 1024
@@ -314,6 +322,7 @@ class _Session:
     started_turn: bool = False
     message_ids: set = field(default_factory=set)
     editor_context: str | None = None
+    created: str = field(default_factory=created_at)
     capture_messages: dict = field(default_factory=dict)
     capture_size: int = 0
     capture_revision: int = 0
@@ -670,16 +679,53 @@ class Runtime:
                    AND (p.route=? OR (p.id IS NULL AND ?))""",
                 (scope, workspace or "", str(path) if path else "", key, legacy),
             )}
-        if not ids:
-            return []
         with self._lock:
             active = {s.conversation: s.id for s in self._sessions.values()
                       if s.mycelium == scope and s.status not in TERMINAL}
+        # The registry lock is released before the store is read: discovery never
+        # holds a runtime lock across another store's I/O.
+        # A delegation execution has no conversation/provider row of its own, so
+        # it is discovered by the workspace it ran in, not by a route key.
+        delegated = {chat["chat"]: chat for chat in
+                     self._conversations.delegation_chats(scope, workspace)}
+        discovered = ids | set(delegated)
+        if not discovered:
+            return []
+        details = self._conversations.chat_details(scope, discovered)
         with self._conversations.db(scope) as db:
             rows = db.execute("""SELECT chats.id, title, created FROM chats JOIN chat_kinds
                                  ON chat_kinds.id=chats.id WHERE kind='native' ORDER BY created DESC""")
-            return [{**dict(row), "activeSessionId": active.get(row["id"])}
-                    for row in rows if row["id"] in ids]
+            saved = []
+            for row in rows:
+                if row["id"] not in discovered:
+                    continue
+                detail = details.get(row["id"], {})
+                saved.append({
+                    "id": row["id"],
+                    "title": detail.get("title") or row["title"],
+                    "created": row["created"],
+                    "updated": detail.get("updated") or row["created"],
+                    "status": "running" if active.get(row["id"]) else detail.get("status", "saved"),
+                    "origin": detail.get("origin", "ide"),
+                    "activeSessionId": active.get(row["id"]),
+                })
+        for chat, info in delegated.items():
+            if any(row["id"] == chat for row in saved):
+                continue
+            detail = details.get(chat, {})
+            saved.append({
+                "id": chat,
+                "title": detail.get("title") or "",
+                "created": info.get("created") or detail.get("updated"),
+                "updated": detail.get("updated") or info.get("created"),
+                # A delegation is the least specific state: a pause it somehow
+                # carries is still the pause a reader must act on.
+                "status": (detail.get("status") if detail.get("status") in ("decision", "checkpoint")
+                           else "delegated"),
+                "origin": "delegation",
+                "activeSessionId": None,
+            })
+        return saved
 
     def _command(self):
         command = shutil.which(os.environ.get("CONTROL_ROOM_CODEX_BIN", "").strip() or "codex")
