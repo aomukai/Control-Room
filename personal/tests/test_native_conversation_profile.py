@@ -18,17 +18,22 @@ Run with PYTHONPATH=personal python3 -B -m unittest discover -s personal/tests.
 """
 
 import json
+import shutil
+import sys
 import threading
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from acp_runtime import AgentRuntimes
+import acp_runtime
+import agent_sandbox
+from acp_runtime import ACPRuntime, AgentRuntimes, OmpWorkbenchRuntime
+from conversations import grant_expiry, migrate_conversations, now
 from host import NATIVE_ROUTE, Handler
 from memories import InputError
-from native_runtime import CONVERSATION_PROFILE, _Session
+from native_runtime import CONTINUATION_QUESTION, CONVERSATION_PROFILE, _Session
 from tests.test_pending_decisions import Library, RuntimeBase
 
 ENTRY = {"id": "e" * 32, "text": "Assistant: the granted workspace is personal/."}
@@ -409,9 +414,229 @@ class StartRouteTest(RuntimeConversations):
                     self.route(self.handler(payload, []))
 
 
+class ExecutionGrantLifetimeTest(RuntimeConversations):
+    """The grant is a bounded lease, never an immortal capability."""
+
+    def test_a_grant_carries_a_bounded_expiry(self):
+        chat = self.conversation("1" * 32)
+        grant = self.store.set_grant(self.scope, chat, "ws", self.workspace_path, "read")
+        self.assertIn("expiresAt", grant)
+        self.assertGreater(grant["expiresAt"], grant["createdAt"])
+        self.assertEqual(self.store.grant(self.scope, chat)["expiresAt"], grant["expiresAt"])
+
+    def expire(self, chat, instant="2000-01-01T00:00:00+00:00"):
+        with self.store.db(self.scope) as db:
+            db.execute("UPDATE execution_grants SET expires=? WHERE scope=? AND conversation=?",
+                       (instant, self.scope, chat))
+
+    def legacy_row(self, chat, created):
+        """The pre-expiry layout, exactly as an upgrade finds it."""
+        with self.store.db(self.scope) as db:
+            db.execute("DROP TABLE execution_grants")
+            db.execute("CREATE TABLE execution_grants(scope TEXT NOT NULL, conversation TEXT NOT NULL, "
+                       "workspace TEXT NOT NULL, path TEXT NOT NULL, mode TEXT NOT NULL, created TEXT NOT NULL, "
+                       "PRIMARY KEY (scope, conversation))")
+            db.execute("INSERT INTO execution_grants VALUES (?,?,?,?,?,?)",
+                       (self.scope, chat, "ws", self.workspace_path, "read", created))
+            migrate_conversations(db)
+            return db.execute("SELECT created, expires FROM execution_grants WHERE conversation=?",
+                              (chat,)).fetchone()
+
+    def test_an_expired_grant_is_absent_and_refuses_the_turn(self):
+        chat = self.conversation("1" * 32)
+        self.store.set_grant(self.scope, chat, "ws", self.workspace_path, "write")
+        self.expire(chat)
+        self.assertIsNone(self.store.grant(self.scope, chat))
+        with self.assertRaisesRegex(ValueError, "no execution grant"):
+            self.runtime.start(self.scope, "ws", self.workspace_path, chat, "hello", [],
+                               profile=CONVERSATION_PROFILE)
+
+    def test_a_legacy_row_is_bounded_from_its_own_creation(self):
+        chat = self.conversation("1" * 32)
+        row = self.legacy_row(chat, now())
+        self.assertEqual(row["expires"], grant_expiry(row["created"]))
+        self.assertIsNotNone(self.store.grant(self.scope, chat))
+
+    def test_an_ancient_legacy_row_expires_instead_of_being_kept_forever(self):
+        chat = self.conversation("1" * 32)
+        self.legacy_row(chat, "2000-01-01T00:00:00+00:00")
+        self.assertIsNone(self.store.grant(self.scope, chat))
+
+
+class GrantRevalidationTest(RuntimeConversations):
+    """The durable grant is re-read at every turn start, rollover and answer."""
+
+    def test_revocation_is_immediate_at_the_next_turn(self):
+        chat = self.conversation("1" * 32)
+        self.store.set_grant(self.scope, chat, "ws", self.workspace_path, "write")
+        self.runtime.start(self.scope, "ws", self.workspace_path, chat, "hello", [],
+                           profile=CONVERSATION_PROFILE)
+        self.assertTrue(self.store.clear_grant(self.scope, chat))
+        with self.assertRaisesRegex(ValueError, "no execution grant"):
+            self.runtime.start(self.scope, "ws", self.workspace_path, chat, "again", [],
+                               profile=CONVERSATION_PROFILE)
+
+    def saved(self, chat, turn_id):
+        """A live host-owned checkpoint that did not stop for the user."""
+        turn = _Session(turn_id, self.scope, "ws", self.workspace_path, chat, None)
+        turn.status, turn.rollover_enabled, turn.rollover_saved = "completed", True, True
+        turn.resume = {"runtime_id": "codex", "provider": "configured", "memory_grant": None,
+                       "profile": CONVERSATION_PROFILE}
+        self.runtime._sessions[turn.id] = turn
+        self.store.seed(chat, turn.id, state="running")
+        self.accept(turn)
+        self.finish(turn, arm=False)
+        return turn
+
+    def resume(self, session):
+        """The host's own continuation start, exactly as the scheduler replays it.
+
+        The registry consumes ``runtime_id`` and re-resolves the transport, so
+        only the runtime's own start options reach the entry point."""
+        options = {key: value for key, value in session.resume.items() if key != "runtime_id"}
+        return self.runtime.start(self.scope, session.workspace, session.path, session.conversation,
+                                  CONTINUATION_QUESTION, [], resume_from=session.id, rollover=True,
+                                  own_continuation=True, **options)
+
+    def test_a_revoked_grant_is_not_resurrected_by_a_rollover_resume(self):
+        chat = self.conversation("1" * 32)
+        self.store.set_grant(self.scope, chat, "ws", self.workspace_path, "write")
+        saved = self.saved(chat, "b" * 32)
+        self.store.clear_grant(self.scope, chat)
+        with self.assertRaisesRegex(ValueError, "no execution grant"):
+            self.resume(saved)
+
+    def test_a_revoked_grant_stops_answering_a_live_pause(self):
+        chat = self.conversation("1" * 32)
+        self.store.set_grant(self.scope, chat, "ws", self.workspace_path, "write")
+        paused = self.paused(chat, "b" * 32)
+        decision = self.store.decision(self.scope, paused.id)
+        self.store.clear_grant(self.scope, chat)
+        with self.assertRaisesRegex(ValueError, "no execution grant"):
+            self.runtime.answer_decision(self.scope, paused.id, decision["id"], "Change host.py.")
+        self.assertEqual(self.store.decision(self.scope, paused.id)["state"], "pending")
+
+    def test_a_dead_grant_in_a_snapshot_is_not_restored_by_an_answer(self):
+        chat = self.conversation("1" * 32)
+        self.store.set_grant(self.scope, chat, "ws", self.workspace_path, "write")
+        paused = self.paused(chat, "b" * 32)
+        decision = self.store.decision(self.scope, paused.id)
+        self.store.clear_grant(self.scope, chat)
+        runtime = self.restarted()
+        recovered = runtime._recovered_predecessor(self.scope, chat, decision["id"])
+        # The snapshot still rebuilds the pause, but it is evidence, not authority.
+        self.assertIsNotNone(recovered)
+        with self.assertRaisesRegex(ValueError, "no execution grant"):
+            runtime.answer_decision(self.scope, paused.id, decision["id"], "Change host.py.")
+        self.assertEqual(self.store.decision(self.scope, paused.id)["state"], "pending")
+        turns = {turn["id"] for turn in self.store.read(self.scope, chat)["turns"]}
+        self.assertEqual(turns, {paused.id})
+
+
+class ConversationWorkspaceCapabilityTest(RuntimeConversations):
+    """A transport that cannot bind a workspace refuses a conversation that
+    selects a grant, and still hosts a scopeless one."""
+
+    def test_a_granted_conversation_is_refused_where_no_workspace_can_be_bound(self):
+        chat = self.conversation("1" * 32)
+        self.store.set_grant(self.scope, chat, "ws", self.workspace_path, "write")
+        self.runtime.conversation_workspace = False
+        with self.assertRaisesRegex(ValueError, "cannot open a granted workspace"):
+            self.runtime.start(self.scope, "ws", self.workspace_path, chat, "hello", [],
+                               profile=CONVERSATION_PROFILE)
+        report = self.runtime.start(self.scope, None, None, chat, "hello", [], profile=CONVERSATION_PROFILE)
+        session = self.runtime._sessions[report["sessionId"]]
+        self.assertEqual((session.workspace, session.path, session.grant), ("", "", None))
+
+    def test_the_workbench_cannot_bind_a_workspace_and_the_acp_runtime_can(self):
+        self.assertFalse(OmpWorkbenchRuntime.conversation_workspace)
+        self.assertTrue(ACPRuntime.conversation_workspace)
+
+
+class _Capture:
+    """A connection that records its launch argv instead of spawning a child."""
+
+    def __init__(self, argv, env):
+        self.argv, self.env = argv, env
+
+
+class AcpConversationBoundaryTest(unittest.TestCase):
+    """The ACP conversation is enforced at the sandbox boundary: the grant mode
+    decides the workspace bind, and the host, never prompt text, decides the
+    profile and the approval routing."""
+
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.ws = TemporaryDirectory()
+        self.addCleanup(self.ws.cleanup)
+        self.path = str(Path(self.ws.name).resolve())
+
+    def runtime(self, **config):
+        runtime = ACPRuntime.__new__(ACPRuntime)
+        runtime._data_root = Path(self.tmp.name).resolve()
+        runtime.config = {"id": "acp-test", "name": "Test", "command": "/bin/true", "args": [],
+                          "settings": [], "mounts": [], "env": {}, **config}
+        return runtime
+
+    def session(self, profile, *, mode=None, workspace="ws", path=None):
+        return _Session("a" * 32, "b" * 32, workspace, path or "", "c" * 32, None, profile=profile,
+                        grant={"workspaceId": workspace, "mode": mode} if mode else None)
+
+    def launch(self, runtime, session):
+        with patch.object(agent_sandbox, "resolve_mounts", return_value=([], {})), \
+                patch.object(acp_runtime, "ACPConnection", _Capture):
+            return runtime._launch(session, "/bin/true")
+
+    @staticmethod
+    def bind(argv):
+        index = argv.index("/workspace")
+        return (argv[index - 1], None) if argv[index - 1] == "--tmpfs" else (argv[index - 2], argv[index - 1])
+
+    def test_conversation_support_needs_the_sandbox_boundary(self):
+        runtime = self.runtime()
+        self.assertIsInstance(ACPRuntime.supports_conversation, property)
+        with patch.object(acp_runtime.sys, "platform", "linux"), \
+                patch.object(acp_runtime.shutil, "which", return_value="/usr/bin/bwrap"):
+            self.assertTrue(runtime.supports_conversation)
+        with patch.object(acp_runtime.sys, "platform", "linux"), \
+                patch.object(acp_runtime.shutil, "which", return_value=None):
+            self.assertFalse(runtime.supports_conversation)
+        with patch.object(acp_runtime.sys, "platform", "win32"), \
+                patch.object(acp_runtime.shutil, "which", return_value="/usr/bin/bwrap"):
+            self.assertFalse(runtime.supports_conversation)
+
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("bwrap"), "Bubblewrap required")
+    def test_the_grant_mode_decides_the_workspace_bind(self):
+        runtime = self.runtime()
+        cases = (
+            ("read grant", self.session(CONVERSATION_PROFILE, mode="read", path=self.path),
+             ("--ro-bind", self.path)),
+            ("write grant", self.session(CONVERSATION_PROFILE, mode="write", path=self.path),
+             ("--bind", self.path)),
+            ("ide turn", self.session("ide", path=self.path), ("--bind", self.path)),
+            ("scopeless conversation", self.session(CONVERSATION_PROFILE, workspace=""), ("--tmpfs", None)),
+        )
+        for label, session, expected in cases:
+            with self.subTest(label=label):
+                self.assertEqual(self.bind(self.launch(runtime, session).argv), expected)
+
+    def test_a_conversation_never_inherits_yolo(self):
+        runtime = self.runtime(family="oh-my-pi")
+        conversation = self.session(CONVERSATION_PROFILE, mode="read", path=self.path)
+        ide = self.session("ide", path=self.path)
+        with patch.object(acp_runtime, "yolo_enabled", return_value=True):
+            self.assertFalse(runtime._may_auto_approve(conversation))
+            self.assertTrue(runtime._may_auto_approve(ide))
+            self.assertEqual(runtime._approval_args(conversation), [])
+            self.assertEqual(runtime._approval_args(ide), ["--approval-mode=yolo"])
+        with patch.object(acp_runtime, "yolo_enabled", return_value=False):
+            self.assertEqual(runtime._approval_args(ide), [])
+
+
 class AcpConversationRefusalTest(unittest.TestCase):
-    """An ACP agent owns its session and has no grant path yet, so only an
-    explicit conversation is refused; card chat still starts."""
+    """A transport that does not support conversations refuses only an explicit
+    conversation; card chat still starts."""
 
     def registry(self):
         registry = AgentRuntimes.__new__(AgentRuntimes)

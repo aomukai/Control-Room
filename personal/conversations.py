@@ -1,7 +1,7 @@
 """Scoped direct and Codex transcripts with a restartable capture outbox."""
 
 from contextlib import closing, contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import sys
 if sys.platform == "win32":
     import msvcrt
@@ -50,13 +50,16 @@ LIFECYCLE_KINDS = (
     # The live agent reported the steering message failed, or never answered.
     "steer.failed",
 )
-# The execution grant: one capability, for one conversation. The table is kept
-# separate from the schema literal so the store can recreate it if an early
-# layout keyed a grant by mind alone (see migrate_conversations).
+# The execution grant: one capability, for one conversation, for a bounded
+# time. A grant is a lease, never an immortal capability: a leaked or abandoned
+# one must stop working on its own, exactly as if it had been revoked. The table
+# is kept separate from the schema literal so the store can recreate it if an
+# early layout keyed a grant by mind alone (see migrate_conversations).
+GRANT_TTL = 24 * 60 * 60
 EXECUTION_GRANTS = """
 CREATE TABLE IF NOT EXISTS execution_grants(
  scope TEXT NOT NULL, conversation TEXT NOT NULL, workspace TEXT NOT NULL, path TEXT NOT NULL,
- mode TEXT NOT NULL, created TEXT NOT NULL, PRIMARY KEY (scope, conversation));
+ mode TEXT NOT NULL, created TEXT NOT NULL, expires TEXT NOT NULL, PRIMARY KEY (scope, conversation));
 """
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY,title TEXT NOT NULL,created TEXT NOT NULL);
@@ -117,6 +120,23 @@ CREATE UNIQUE INDEX IF NOT EXISTS pending_decision_turn ON pending_decisions(sco
 
 def now():
     return datetime.now(timezone.utc).isoformat()
+
+
+def grant_expiry(created=None):
+    """The instant a grant stops being in force, bounded from its creation.
+
+    Called with ``None`` for a grant written now, or with a stored ``created``
+    when an old row without an expiry has to be bounded from when it was made.
+    An unreadable creation time yields an already-expired lease: a legacy grant
+    is never silently kept forever."""
+    if created is None:
+        base = datetime.now(timezone.utc)
+    else:
+        try:
+            base = datetime.fromisoformat(utc_timestamp(created))
+        except InputError:
+            base = datetime.now(timezone.utc) - timedelta(seconds=GRANT_TTL)
+    return (base + timedelta(seconds=GRANT_TTL)).isoformat()
 
 
 def utc_timestamp(value):
@@ -200,9 +220,19 @@ def migrate_conversations(db):
     # which conversation the capability belonged to. A grant is revocable consent
     # re-read on every turn, so the mis-shaped table is dropped, not guessed at.
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_grants'").fetchone():
-        if "conversation" not in {row["name"] for row in db.execute("PRAGMA table_info(execution_grants)")}:
+        grant_columns = {row["name"] for row in db.execute("PRAGMA table_info(execution_grants)")}
+        if "conversation" not in grant_columns:
             db.execute("DROP TABLE execution_grants")
             db.executescript(EXECUTION_GRANTS)
+        elif "expires" not in grant_columns:
+            # A grant recorded before expiries existed becomes a bounded lease
+            # from its own creation, so a fresh one keeps working and an ancient
+            # one stops, instead of being silently kept forever.
+            db.execute("ALTER TABLE execution_grants ADD COLUMN expires TEXT")
+            for row in db.execute("SELECT rowid, created FROM execution_grants "
+                                  "WHERE expires IS NULL").fetchall():
+                db.execute("UPDATE execution_grants SET expires=? WHERE rowid=?",
+                           (grant_expiry(row["created"]), row["rowid"]))
 
 
 class Conversations:
@@ -524,17 +554,20 @@ class Conversations:
 
         The grant is a capability for one conversation, never for the mind at
         large: it is the only path from that conversation to execution, it is
-        read on every turn, and a revocation or a narrower mode takes effect at
-        the next start. A rollover continues the same conversation id, so a
-        legitimate handover keeps the grant; a different conversation never
-        inherits one."""
+        read on every turn, and a revocation, a narrower mode or an elapsed
+        lease takes effect at the next start. A rollover continues the same
+        conversation id, so a legitimate handover keeps the grant while it is
+        still in force; a different conversation never inherits one. An expired
+        grant is absent, so a caller never has to special-case a dead row."""
         with self.db(scope) as db:
             row = db.execute(
-                "SELECT workspace, path, mode, created FROM execution_grants "
-                "WHERE scope=? AND conversation=?", (scope, conversation_id)).fetchone()
+                "SELECT workspace, path, mode, created, expires FROM execution_grants "
+                "WHERE scope=? AND conversation=? AND expires > ?",
+                (scope, conversation_id, now())).fetchone()
         return None if row is None else {"scopeId": scope, "conversationId": conversation_id,
                                          "workspaceId": row["workspace"], "path": row["path"],
-                                         "mode": row["mode"], "createdAt": row["created"]}
+                                         "mode": row["mode"], "createdAt": row["created"],
+                                         "expiresAt": row["expires"]}
 
     def set_grant(self, scope, conversation_id, workspace, path, mode):
         """Record (or replace) one conversation's execution grant.
@@ -542,7 +575,8 @@ class Conversations:
         Only a native conversation this mind owns may hold a grant, so an id
         from another mind (or a chat of another kind) is refused here rather than
         at the turn that would have used it. Replacing a grant never rewrites a
-        conversation: the next turn re-reads whatever is granted now."""
+        conversation: the next turn re-reads whatever is granted now. The lease
+        is bounded from this write, so a grant never outlives its own TTL."""
         if not isinstance(conversation_id, str) or not re.fullmatch(ID, conversation_id):
             raise InputError("Invalid conversation for an execution grant.")
         if mode not in ("read", "write"):
@@ -554,13 +588,14 @@ class Conversations:
             if not db.execute("SELECT 1 FROM chat_kinds WHERE id=? AND kind='native'",
                               (conversation_id,)).fetchone():
                 raise InputError("Unknown conversation for this Mycelium.")
+            created = now()
             db.execute("BEGIN IMMEDIATE")
             db.execute(
-                "INSERT INTO execution_grants(scope,conversation,workspace,path,mode,created) "
-                "VALUES (?,?,?,?,?,?) ON CONFLICT(scope,conversation) DO UPDATE SET "
+                "INSERT INTO execution_grants(scope,conversation,workspace,path,mode,created,expires) "
+                "VALUES (?,?,?,?,?,?,?) ON CONFLICT(scope,conversation) DO UPDATE SET "
                 "workspace=excluded.workspace, path=excluded.path, mode=excluded.mode, "
-                "created=excluded.created",
-                (scope, conversation_id, workspace, path, mode, now()))
+                "created=excluded.created, expires=excluded.expires",
+                (scope, conversation_id, workspace, path, mode, created, grant_expiry(created)))
         return self.grant(scope, conversation_id)
 
     def clear_grant(self, scope, conversation_id):

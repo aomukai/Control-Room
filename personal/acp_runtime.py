@@ -550,10 +550,12 @@ class _OmpUsage:
 
 
 class ACPRuntime(Runtime):
-    # An ACP agent owns its own session, sandbox and permissions: it has no
-    # execution-grant path from an attribute-only conversation to a workspace
-    # yet, so a conversational turn is refused rather than run without one.
-    supports_conversation = False
+    # An ACP agent runs inside the same Bubblewrap sandbox as the native runtime,
+    # so a conversation's execution grant is enforced at that boundary: the
+    # granted workspace is bound read-only or read-write, and the runtime's own
+    # permission requests are routed to the host instead of auto-granted. Without
+    # Bubblewrap there is no boundary to enforce a grant, so the profile is
+    # refused deterministically here rather than run on prompt-level trust.
     _approval_supported = True
     _turn_error = "The ACP agent could not complete this turn. Check its executable, model and isolated settings."
 
@@ -562,6 +564,16 @@ class ACPRuntime(Runtime):
         self.config = config
         self._database = root / f"acp-{config['id']}.sqlite3"
         self.workbench = None
+
+    @property
+    def supports_conversation(self):
+        """A conversation needs a sandbox boundary for its execution grant.
+
+        The grant is enforced by the sandbox bind and the host's approval
+        routing, never by prompt text, so the profile is offered only where that
+        boundary exists: Linux with Bubblewrap. Elsewhere it is refused, not run
+        with the grant silently ignored."""
+        return sys.platform == "linux" and shutil.which("bwrap") is not None
 
     def _command(self):
         return self.config["command"]
@@ -803,18 +815,37 @@ class ACPRuntime(Runtime):
             settings.extend(mounts)
         else:
             argv_prefix = []
+        # A conversation's grant decides whether its workspace is writable: a
+        # read grant binds read-only, so a write fails at the sandbox boundary.
+        # Every other profile keeps the writable workspace it always had.
+        readonly = (session.profile == CONVERSATION_PROFILE
+                    and (session.grant or {}).get("mode") != "write")
         args = sandbox_command(profile, session.path, command, "/agent", settings=settings,
-                               workspace_id=session.workspace or None, data_root=self._data_root)
-        return ACPConnection([*args, *argv_prefix, *self.config["args"], *self._approval_args()], env)
+                               workspace_id=session.workspace or None, data_root=self._data_root,
+                               readonly=readonly)
+        return ACPConnection([*args, *argv_prefix, *self.config["args"], *self._approval_args(session)], env)
 
-    def _approval_args(self):
+    def _may_auto_approve(self, session):
+        """Whether YOLO may grant the runtime's own permission request outright.
+
+        YOLO: approve every runtime request without surfacing a card. A
+        conversation never inherits the operator's shortcut: its grant, not a
+        configured mode, is what authorises it, so its requests route to the
+        host for approval even when YOLO is on."""
+        return session.profile != CONVERSATION_PROFILE and yolo_enabled(self._data_root)
+
+    def _approval_args(self, session):
         # YOLO (auto-approve) for Oh My Pi: tell the CLI to never prompt, the way
         # the Codex path sets approvalPolicy "never" (native_runtime.py). Without
         # this, omp still raises a session/request_permission that the dispatcher
         # must grant on the client's behalf; passing the mode skips that round
         # trip so a live turn never waits on an approval. Non-OMP ACP runtimes do
-        # not understand the flag, so it is scoped to the oh-my-pi family.
-        if self.config.get("family") == "oh-my-pi" and yolo_enabled(self._data_root):
+        # not understand the flag, so it is scoped to the oh-my-pi family. A
+        # conversation never inherits the operator's shortcut: its grant, not a
+        # configured mode, is what authorises it, so its requests keep routing to
+        # the host for approval.
+        if (self.config.get("family") == "oh-my-pi" and session.profile != CONVERSATION_PROFILE
+                and yolo_enabled(self._data_root)):
             return ["--approval-mode=yolo"]
         return []
 
@@ -915,7 +946,9 @@ class ACPRuntime(Runtime):
                         self._update(session, update)
                         if (update.get("sessionUpdate") == "usage_update" and session.status == "running"
                                 and not session.closing and getattr(session, "rollover_enabled", False)
-                                and session.workspace and session.path and self._approval_supported
+                                and (session.workspace and session.path
+                                     or session.profile == CONVERSATION_PROFILE)
+                                and self._approval_supported
                                 and session.steering_supported and self._uses_omp_memory_skill()):
                             used, size = update.get("used"), update.get("size")
                             level = rollover.tier(used, size)
@@ -931,8 +964,7 @@ class ACPRuntime(Runtime):
                         options = {o.get("kind"): o.get("optionId") for o in params.get("options", []) if isinstance(o, dict)}
                         active = (session.started_turn and params.get("sessionId") == session.thread_id
                                   and not session.ripcord_payload and options.get("allow_once"))
-                        if active and yolo_enabled(self._data_root):
-                            # YOLO: grant the runtime's own request outright, no card.
+                        if active and self._may_auto_approve(session):
                             server.send({"id": message["id"], "result": {
                                 "outcome": {"outcome": "selected", "optionId": options["allow_once"]}}})
                         elif self._approval_supported and active:
@@ -1199,6 +1231,10 @@ class OmpWorkbenchRuntime(ACPRuntime):
     """Use the actual OMP SDK for conversation without an IDE workspace."""
 
     _approval_supported = False
+    # The Workbench chat opens no workspace, so it hosts a scopeless
+    # conversation but refuses one that selects an execution grant (see
+    # Runtime.start): a grant it cannot bind is never silently ignored.
+    conversation_workspace = False
     _turn_error = "The core could not complete this chat turn. Check that the selected model and its endpoint are available."
     _cleanup_kind = "workbench"
 

@@ -220,5 +220,32 @@ class PerWorkspaceMountsTest(unittest.TestCase):
         self.assertIn("/java/jdk", argv)
 
 
+class ReadOnlyWorkspaceTest(unittest.TestCase):
+    """A read-only grant binds the workspace read-only; every other mode binds
+    it read-write, exactly as before."""
+
+    def setUp(self):
+        from unittest.mock import patch
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.workspace = self.root / "workspace"
+        self.workspace.mkdir()
+        self.patch = patch("agent_sandbox.resolve_mounts", return_value=([], {}))
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+
+    def bind(self, **options):
+        argv = sandbox_command(self.root / "profile", str(self.workspace), "/bin/true", "/agent", **options)
+        index = argv.index("/workspace")
+        return argv[index - 2], argv[index - 1]
+
+    def test_readonly_binds_the_workspace_read_only(self):
+        self.assertEqual(self.bind(readonly=True), ("--ro-bind", str(self.workspace)))
+
+    def test_the_default_stays_a_read_write_bind(self):
+        self.assertEqual(self.bind(), ("--bind", str(self.workspace)))
+
+
 if __name__ == "__main__":
     unittest.main()

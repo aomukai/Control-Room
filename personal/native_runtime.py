@@ -465,6 +465,11 @@ class Runtime:
     # ``conversation``. An ACP-backed runtime overrides this False, and the
     # registry refuses an explicit conversation profile on it.
     supports_conversation = True
+    # Whether this runtime can open a conversation's granted workspace (the
+    # execution grant bound into its sandbox). A runtime that cannot bind a
+    # workspace still hosts a scopeless conversation, but refuses one that
+    # selects a grant rather than run it without the boundary the grant needs.
+    conversation_workspace = True
 
     def __init__(self, data_root, *, conversations=None, plan=None, runtime_name="Codex", runtime_id="codex"):
         self._lock = threading.RLock()
@@ -811,6 +816,10 @@ class Runtime:
             workspace_id = path = ""
         else:
             grant = None
+        # A runtime that cannot bind a workspace refuses a conversation that
+        # selects a grant here, in the host, before any agent is launched.
+        if profile == CONVERSATION_PROFILE and execution_path and not self.conversation_workspace:
+            raise ValueError("This agent runtime cannot open a granted workspace for a conversation.")
         identity_text = identity_anchor(identity)
         effort = self._selected_effort(provider, model, effort, core_preset)
         if self._conversations is not None and conversation_id is not None:

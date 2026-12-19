@@ -172,7 +172,7 @@ def resolve_mounts(workspace_id=None, *, data_root=None, path=None):
 
 
 def sandbox_command(profile, workspace, command, target, *, settings=(),
-                    workspace_id=None, data_root=None, confined=None):
+                    workspace_id=None, data_root=None, confined=None, readonly=False):
     bwrap = shutil.which("bwrap")
     if sys.platform != "linux" or not bwrap:
         raise RuntimeError("Local agent runtimes require Linux Bubblewrap.")
@@ -216,7 +216,9 @@ def sandbox_command(profile, workspace, command, target, *, settings=(),
         args.extend(("--bind", "/home", "/home"))
     args.extend(("--bind", str(profile), "/profile"))
     if workspace:
-        args.extend(("--bind", workspace, "/workspace"))
+        # A read-only grant binds the workspace read-only: the boundary, not
+        # prompt text, is what refuses a write the grant never gave.
+        args.extend(("--ro-bind" if readonly else "--bind", workspace, "/workspace"))
     else:
         args.extend(("--tmpfs", "/workspace"))
     for source, destination in settings:
