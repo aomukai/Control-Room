@@ -336,7 +336,7 @@ class ContinuationOwnershipTest(Base):
         self.runtime._recall_access = lambda *args: (True, None, None)
         with self.runtime._conversation_db() as db:
             self.runtime._initialize_db(db)
-            db.execute("INSERT INTO conversations VALUES (?,?,?,?,NULL)",
+            db.execute("INSERT INTO conversations(id,mycelium,workspace,path,thread_id) VALUES (?,?,?,?,NULL)",
                        (self.chat, self.scope, "ws", self.workspace_path))
 
     def predecessor(self, turn_id, owner):

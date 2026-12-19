@@ -26,7 +26,7 @@ from omp_tunnel import prepare_tunnel
 from native_runtime import (Runtime, _AppServer, DISPLAY_MESSAGE_CHARS, MAX_EVENTS, TURN_TIMEOUT,
                             TIMEOUT_EXTENSION, MAX_TIMEOUT_RECOVERIES, TIME_WARNING_SECONDS,
                             TIME_FINAL_WARNING_SECONDS, timeout_warning, time_warning,
-                            CANCEL_TIMEOUT, TERMINAL, CONTINUATION_QUESTION)
+                            CANCEL_TIMEOUT, TERMINAL, CONTINUATION_QUESTION, CONVERSATION_PROFILE)
 from runtime_discovery import RUNTIME_ID, RuntimeSettings, custom_row, discovered, executable
 from transcript import render_records, transcript_records
 
@@ -550,6 +550,10 @@ class _OmpUsage:
 
 
 class ACPRuntime(Runtime):
+    # An ACP agent owns its own session, sandbox and permissions: it has no
+    # execution-grant path from an attribute-only conversation to a workspace
+    # yet, so a conversational turn is refused rather than run without one.
+    supports_conversation = False
     _approval_supported = True
     _turn_error = "The ACP agent could not complete this turn. Check its executable, model and isolated settings."
 
@@ -1330,7 +1334,8 @@ class OmpWorkbenchRuntime(ACPRuntime):
         with self._conversation_db() as db:
             self._initialize_db(db)
             for chat in ids:
-                change = db.execute("INSERT OR IGNORE INTO conversations VALUES (?,?,'','',NULL)", (chat, scope))
+                change = db.execute("INSERT OR IGNORE INTO conversations(id,mycelium,workspace,path,thread_id) "
+                                    "VALUES (?,?,'','',NULL)", (chat, scope))
                 if change.rowcount:
                     db.execute("INSERT INTO conversation_providers VALUES (?,?)", (chat, route))
 
@@ -1607,7 +1612,13 @@ class AgentRuntimes:
                     with other._lock:
                         if any(turn.path == str(path) and turn.status not in TERMINAL for turn in other._sessions.values()):
                             raise RuntimeError("An agent turn is still active in this workspace.")
-            return self._transport(agent, workspace, path).start(
+            transport = self._transport(agent, workspace, path)
+            # Only an explicitly conversational turn is refused: card chat and
+            # workspace turns send no profile and keep working unchanged.
+            if options.get("profile") == CONVERSATION_PROFILE and not transport.supports_conversation:
+                raise ValueError("This agent runtime cannot run a conversation yet. "
+                                 "Choose the Codex runtime for this conversation.")
+            return transport.start(
                 scope, workspace, path, conversation, question, memories, **options
             )
 

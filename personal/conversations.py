@@ -50,6 +50,14 @@ LIFECYCLE_KINDS = (
     # The live agent reported the steering message failed, or never answered.
     "steer.failed",
 )
+# The execution grant: one capability, for one conversation. The table is kept
+# separate from the schema literal so the store can recreate it if an early
+# layout keyed a grant by mind alone (see migrate_conversations).
+EXECUTION_GRANTS = """
+CREATE TABLE IF NOT EXISTS execution_grants(
+ scope TEXT NOT NULL, conversation TEXT NOT NULL, workspace TEXT NOT NULL, path TEXT NOT NULL,
+ mode TEXT NOT NULL, created TEXT NOT NULL, PRIMARY KEY (scope, conversation));
+"""
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY,title TEXT NOT NULL,created TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS turns(
@@ -104,7 +112,7 @@ CREATE TABLE IF NOT EXISTS pending_decisions(
  question TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending',successor TEXT,reason TEXT,
  created TEXT NOT NULL,resolved TEXT,continuation TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS pending_decision_turn ON pending_decisions(scope, turn);
-""" + PROCESSING_SCHEMA
+""" + EXECUTION_GRANTS + PROCESSING_SCHEMA
 
 
 def now():
@@ -173,6 +181,9 @@ def migrate_conversations(db):
         "continued_into": "TEXT",
         "continuation_owner": "TEXT",
         "continuation_error": "TEXT",
+        # The turn this one continues (a rollover or an answered decision). The
+        # chain is structural, so a reader never has to infer it from prose.
+        "predecessor": "TEXT",
     }
     columns = {row["name"] for row in db.execute("PRAGMA table_info(turns)")}
     for name, declaration in added.items():
@@ -185,6 +196,13 @@ def migrate_conversations(db):
         decision_columns = {row["name"] for row in db.execute("PRAGMA table_info(pending_decisions)")}
         if "continuation" not in decision_columns:
             db.execute("ALTER TABLE pending_decisions ADD COLUMN continuation TEXT")
+    # An early execution grant was keyed by mind alone, so its row cannot say
+    # which conversation the capability belonged to. A grant is revocable consent
+    # re-read on every turn, so the mis-shaped table is dropped, not guessed at.
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_grants'").fetchone():
+        if "conversation" not in {row["name"] for row in db.execute("PRAGMA table_info(execution_grants)")}:
+            db.execute("DROP TABLE execution_grants")
+            db.executescript(EXECUTION_GRANTS)
 
 
 class Conversations:
@@ -500,6 +518,60 @@ class Conversations:
                 self.bind_identity(db, conversation_id, identity, persist=False)
             return identity
 
+    def grant(self, scope, conversation_id):
+        """This conversation's execution grant: the one workspace a turn of it
+        may act in, and whether it may write there.
+
+        The grant is a capability for one conversation, never for the mind at
+        large: it is the only path from that conversation to execution, it is
+        read on every turn, and a revocation or a narrower mode takes effect at
+        the next start. A rollover continues the same conversation id, so a
+        legitimate handover keeps the grant; a different conversation never
+        inherits one."""
+        with self.db(scope) as db:
+            row = db.execute(
+                "SELECT workspace, path, mode, created FROM execution_grants "
+                "WHERE scope=? AND conversation=?", (scope, conversation_id)).fetchone()
+        return None if row is None else {"scopeId": scope, "conversationId": conversation_id,
+                                         "workspaceId": row["workspace"], "path": row["path"],
+                                         "mode": row["mode"], "createdAt": row["created"]}
+
+    def set_grant(self, scope, conversation_id, workspace, path, mode):
+        """Record (or replace) one conversation's execution grant.
+
+        Only a native conversation this mind owns may hold a grant, so an id
+        from another mind (or a chat of another kind) is refused here rather than
+        at the turn that would have used it. Replacing a grant never rewrites a
+        conversation: the next turn re-reads whatever is granted now."""
+        if not isinstance(conversation_id, str) or not re.fullmatch(ID, conversation_id):
+            raise InputError("Invalid conversation for an execution grant.")
+        if mode not in ("read", "write"):
+            raise InputError("Invalid execution grant mode.")
+        workspace, path = transcript_text(workspace, 128), transcript_text(path, 4096)
+        if not workspace or not path:
+            raise InputError("Invalid execution grant workspace.")
+        with self.db(scope) as db:
+            if not db.execute("SELECT 1 FROM chat_kinds WHERE id=? AND kind='native'",
+                              (conversation_id,)).fetchone():
+                raise InputError("Unknown conversation for this Mycelium.")
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                "INSERT INTO execution_grants(scope,conversation,workspace,path,mode,created) "
+                "VALUES (?,?,?,?,?,?) ON CONFLICT(scope,conversation) DO UPDATE SET "
+                "workspace=excluded.workspace, path=excluded.path, mode=excluded.mode, "
+                "created=excluded.created",
+                (scope, conversation_id, workspace, path, mode, now()))
+        return self.grant(scope, conversation_id)
+
+    def clear_grant(self, scope, conversation_id):
+        """Revoke one conversation's execution grant, reporting whether one
+        existed. The next turn of that conversation starts with no execution
+        scope instead of the workspace just revoked."""
+        with self.db(scope) as db:
+            db.execute("BEGIN IMMEDIATE")
+            return bool(db.execute("DELETE FROM execution_grants WHERE scope=? AND conversation=?",
+                                   (scope, conversation_id)).rowcount)
+
     @staticmethod
     def record_provenance(db, scope, chat, turn, origin, identity, **details):
         snapshot = {key: value for key, value in details.items() if value is not None}
@@ -754,10 +826,12 @@ class Conversations:
                            (op, key, role, i, f"{role.capitalize()}: {part}"))
 
     def begin_native(self, scope, conversation_id, turn_id, question, *, runtime_name="Codex",
-                     provenance=None, identity=UNSET, continuation_owner=None):
+                     provenance=None, identity=UNSET, continuation_owner=None, predecessor=None):
         if not all(isinstance(value, str) and re.fullmatch(ID, value)
                    for value in (conversation_id, turn_id)):
             raise InputError("Invalid conversation or turn ID.")
+        if predecessor is not None and not isinstance(predecessor, str):
+            raise InputError("Invalid predecessor turn.")
         question = clean_text(question, label="Message", max_bytes=MAX_MESSAGE_BYTES, strip=False)
         runtime_name = transcript_text(runtime_name, 64) or "Codex"
         at = now()
@@ -778,10 +852,10 @@ class Conversations:
             core = "codex-native" if runtime_name == "Codex" else runtime_name
             provenance = dict(provenance or {})
             initial_retrieval = list(dict.fromkeys(provenance.get("retrievalIds") or []))
-            db.execute("INSERT INTO turns(id,chat,created,question,core,state,capture,evidence,continuation_owner) "
-                       "VALUES(?,?,?,?,?,'running',1,?,?)",
+            db.execute("INSERT INTO turns(id,chat,created,question,core,state,capture,evidence,continuation_owner,"
+                       "predecessor) VALUES(?,?,?,?,?,'running',1,?,?,?)",
                        (turn_id, conversation_id, at, question, core, json.dumps(initial_retrieval),
-                        continuation_owner))
+                        continuation_owner, predecessor))
             db.execute("INSERT INTO native_details VALUES (?,NULL)", (turn_id,))
             self.record_provenance(
                 db, scope, conversation_id, turn_id, "native", selected_identity,
@@ -794,6 +868,8 @@ class Conversations:
                 presetId=provenance.get("presetId"), corePreset=provenance.get("corePreset"), startedAt=at,
                 openaiRecall=provenance.get("openaiRecall") if type(provenance.get("openaiRecall")) is bool else None,
                 memoryDestination=provenance.get("memoryDestination"),
+                profile=provenance.get("profile"), predecessor=provenance.get("predecessor"),
+                executionGrant=provenance.get("executionGrant"),
             )
             self._record_memory_events(
                 db, turn_id,

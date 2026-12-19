@@ -38,7 +38,7 @@ PROVIDER_TEMPLATE_ROUTE = re.compile(r"/api/provider-templates(?:/([a-f0-9]{32})
 EXPLORE_ROUTE = re.compile(r"/api/mycelia/([a-f0-9]{32})/memories/([^/]{1,2048})")
 WORKSPACE_ROUTE = re.compile(r"/api/workspaces/([a-zA-Z0-9_-]{1,128})/(files|file|search)")
 NATIVE_ROUTE = re.compile(
-    r"/api/mycelia/([a-f0-9]{32})/native/(start|history|([a-zA-Z0-9_-]{1,128})/(events|decide|cancel|steer|rollover|ripcord|answer))"
+    r"/api/mycelia/([a-f0-9]{32})/native/(start|history|([a-zA-Z0-9_-]{1,128})/(events|decide|cancel|steer|rollover|ripcord|answer|grant))"
 )
 # The durable, ordered lifecycle log of one mind (see Conversations.lifecycle):
 # GET a page of checkpoint/continuation/steering facts, oldest first by default.
@@ -545,7 +545,8 @@ class Handler(BaseHTTPRequestHandler):
                 data = self.body(("workspaceId",), options)
             else:
                 data = self.body(("workspaceId", "question"), options + ("conversationId", "editorContext",
-                                                                        "rollover", "resumeFrom", "continuationOwner"))
+                                                                        "rollover", "resumeFrom", "continuationOwner",
+                                                                        "profile", "recallIds"))
             workspace_id = data["workspaceId"]
             if workspace_id is not None:
                 workspace_id = clean_text(workspace_id, label="Workspace ID", max_bytes=128)
@@ -571,6 +572,19 @@ class Handler(BaseHTTPRequestHandler):
                 clean_text(attachment["text"], label="Editor context", max_bytes=12 * 1024, strip=False)
                 editor_context = "User-attached editor context (quoted source):\n" + json.dumps(attachment, ensure_ascii=False)
             memories = [] if config["identity"] else self.server.library.memories(mycelium_id, _split_inline_images(question)[0], limit=4)
+            # The host resolves the profile and validates the caller's per-turn
+            # recall selection, so the runtime never infers either from the
+            # request. Only an explicit conversation is named: a card chat
+            # sends neither field and keeps its published behaviour.
+            if data.get("profile") not in (None, "conversation"):
+                raise InputError("A turn may only be narrowed to a conversation.")
+            recall_ids = data.get("recallIds")
+            if recall_ids is not None and (
+                    not isinstance(recall_ids, list) or len(recall_ids) > 16
+                    or not all(isinstance(item, str) and re.fullmatch(r"[a-f0-9]{32}", item)
+                               for item in recall_ids)):
+                raise InputError("Recall ids name at most 16 memory IDs.")
+            config = {**config, "profile": data.get("profile"), "recall_ids": recall_ids}
             # Who manages this turn's continuation: the host, or a caller (e.g.
             # Mercury) that starts it itself. Defaults to the host. Only a turn
             # that asks for a checkpoint has a continuation to own, so the owner
@@ -586,6 +600,31 @@ class Handler(BaseHTTPRequestHandler):
             self.json(201, self.server.agents.start(runtime_id, mycelium_id, workspace_id, workspace_path, conversation_id,
                                          question, memories, editor_context=editor_context, **config))
             return
+        if operation == "grant":
+            # The execution grant is a property of one conversation, not of a
+            # live turn, so it is resolved before the session lookup: a granted
+            # workspace survives a restart and a rollover of that conversation,
+            # and is never reachable by any other conversation.
+            service = self.server.conversations
+            if self.command == "GET":
+                self.json(200, {"grant": service.grant(mycelium_id, session_id)})
+                return
+            if self.command == "POST":
+                data = self.body(("workspaceId", "mode"))
+                workspace_id = clean_text(data["workspaceId"], label="Workspace ID", max_bytes=128)
+                if data["mode"] not in ("read", "write"):
+                    raise InputError("Choose read or write for this grant.")
+                try:
+                    path = str(self.server.workspaces.root(workspace_id))
+                except KeyError:
+                    raise InputError("Choose a granted workspace.") from None
+                self.json(200, {"grant": service.set_grant(mycelium_id, session_id, workspace_id,
+                                                          path, data["mode"])})
+                return
+            if self.command == "DELETE":
+                self.json(200, {"revoked": service.clear_grant(mycelium_id, session_id)})
+                return
+            raise KeyError(target.path)
         runtime = self.server.agents.owns(mycelium_id, session_id)
         if runtime is None:
             # No live session holds this turn: a checkpoint paused across a

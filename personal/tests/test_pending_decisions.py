@@ -238,7 +238,7 @@ class RuntimeBase(Base):
         self.runtime.continuation = self.continue_turn
         with self.runtime._conversation_db() as db:
             self.runtime._initialize_db(db)
-            db.execute("INSERT INTO conversations VALUES (?,?,?,?,NULL)",
+            db.execute("INSERT INTO conversations(id,mycelium,workspace,path,thread_id) VALUES (?,?,?,?,NULL)",
                        (self.chat, self.scope, "ws", self.workspace_path))
 
     def session(self, turn_id, *, prose=True, **fields):
