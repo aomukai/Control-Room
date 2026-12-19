@@ -299,6 +299,7 @@ class _Session:
     plan_metadata: dict = field(default_factory=dict, repr=False)
     plan_token: str | None = field(default=None, repr=False)
     plan_proxy: object | None = field(default=None, repr=False)
+    identity_bridge: object | None = field(default=None, repr=False)
     turn_id: str | None = None
     status: str = "queued"
     final_status: str | None = None

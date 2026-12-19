@@ -549,6 +549,24 @@ class _OmpUsage:
         return None
 
 
+def _redirect_card_provider(document, endpoint, key_env, base_url):
+    """Point the card's own provider at the bridge, and leave every other one alone.
+
+    The card profile names its provider by the shared ``key_env``; a delegated
+    provider has its own key env and stays on its real endpoint."""
+    from identity_bridge import CAPABILITY_ENV
+    providers = document.get("providers") if isinstance(document, dict) else None
+    if not isinstance(providers, dict):
+        return False
+    for profile in providers.values():
+        if (isinstance(profile, dict) and profile.get("baseUrl") == endpoint
+                and profile.get("apiKey") == key_env):
+            profile["baseUrl"] = base_url
+            profile["apiKey"] = CAPABILITY_ENV
+            return True
+    return False
+
+
 class ACPRuntime(Runtime):
     # An ACP agent runs inside the same Bubblewrap sandbox as the native runtime,
     # so a conversation's execution grant is enforced at that boundary: the
@@ -779,6 +797,8 @@ class ACPRuntime(Runtime):
                                        "maxTokens": 8192, **thinking}],
                                      "control-plan/" + session.model)
             settings.extend((Path(source), target) for target, source in files.items())
+        elif session.profile == CONVERSATION_PROFILE:
+            self._identity_bridge(session, settings, env)
         # The declared extra mounts (shared, read-only host directories such as
         # the .NET toolchain cache) and their environment redirections are
         # applied centrally inside sandbox_command(), so every sandboxed core
@@ -824,6 +844,42 @@ class ACPRuntime(Runtime):
                                workspace_id=session.workspace or None, data_root=self._data_root,
                                readonly=readonly)
         return ACPConnection([*args, *argv_prefix, *self.config["args"], *self._approval_args(session)], env)
+
+    def _identity_bridge(self, session, settings, env):
+        """Route a conversation turn through a host-owned identity bridge.
+
+        The sandbox receives only the per-turn capability; the endpoint bearer
+        stays host-side and is stamped into the signed identity of the admitted
+        mycelium, conversation and turn. A card with no bearer has no shared
+        secret to sign with and no credential to withhold, so it keeps its
+        direct route unchanged."""
+        from identity_bridge import CAPABILITY_ENV, ConversationIdentityBridge
+        from omp_catalog import KEY_ENV
+        endpoint = self.config.get("endpoint")
+        key = (self.config.get("env") or {}).get(KEY_ENV)
+        if not isinstance(endpoint, str) or not key:
+            return None
+        target = "/profile/.omp/agent/models.yml"
+        for index, (source, mounted) in enumerate(settings):
+            if mounted != target:
+                continue
+            bridge = None
+            try:
+                document = json.loads(Path(source).read_text())
+                bridge = ConversationIdentityBridge(endpoint, key, mycelium=session.mycelium,
+                                                    conversation=session.conversation, turn=session.id)
+                if not _redirect_card_provider(document, endpoint, KEY_ENV, bridge.base_url):
+                    raise ValueError("The card provider is absent from its generated profile.")
+                settings[index] = (bridge.profile_file(document), target)
+            except (OSError, ValueError):
+                if bridge is not None:
+                    bridge.close()
+                return None
+            env[CAPABILITY_ENV] = bridge.capability
+            env.pop(KEY_ENV, None)
+            session.identity_bridge = bridge
+            return bridge
+        return None
 
     def _may_auto_approve(self, session):
         """Whether YOLO may grant the runtime's own permission request outright.
@@ -1172,6 +1228,9 @@ class ACPRuntime(Runtime):
                             session.plan_proxy.close()
                         if getattr(session, "plan_profile", None):
                             session.plan_profile.cleanup()
+                    if session.identity_bridge is not None:
+                        session.identity_bridge.close()
+                        session.identity_bridge = None
                     self._close_recall(session)
                 finally:
                     self._finish_capture(session, status)
