@@ -22,7 +22,7 @@ class CleanupTest(unittest.TestCase):
             path.write_text("data")
         return path
 
-    def test_acp_profile_drops_cache_and_logs_but_keeps_sessions_and_skills(self):
+    def test_acp_profile_drops_cache_and_logs_but_keeps_sessions_skills_and_scratch(self):
         profile = self.root / "acp-profiles" / "omp" / "chat1"
         volatile = [
             self.make("acp-profiles/omp/chat1/.omp/natives/19.4.4/pi.node"),
@@ -30,11 +30,12 @@ class CleanupTest(unittest.TestCase):
             self.make("acp-profiles/omp/chat1/.omp/agent/cache/touch.json"),
             self.make("acp-profiles/omp/chat1/.omp/agent/models.db"),
             self.make("acp-profiles/omp/chat1/.cache/mesa/index"),
-            self.make("acp-profiles/omp/chat1/ide-tmp/package.json"),
         ]
         keep = [
             self.make("acp-profiles/omp/chat1/.omp/agent/sessions/--w--/s.jsonl"),
             self.make("acp-profiles/omp/chat1/.omp/agent/skills/mind-memory/SKILL.md"),
+            # Conversation-scoped IDE scratch (/tmp symlink target): persists.
+            self.make("acp-profiles/omp/chat1/ide-tmp/package.json"),
         ]
         clean_profile(profile, kind="acp")
         for path in volatile:
@@ -64,6 +65,7 @@ class CleanupTest(unittest.TestCase):
 
     def test_workbench_and_native_profiles_keep_their_journals(self):
         self.make("omp-sdk-profiles/omp/chat/.bun/install/cache/blob")
+        self.make("omp-sdk-profiles/omp/chat/ide-tmp/state")
         self.make("omp-sdk-profiles/omp/chat/.omp/logs/omp.log")
         self.make("omp-sdk-profiles/omp/chat/workbench-sessions/recall/s.jsonl")
         self.make("native-profiles/chat/.codex/cache/tool.json")
@@ -74,6 +76,7 @@ class CleanupTest(unittest.TestCase):
         self.assertFalse((self.root / "omp-sdk-profiles/omp/chat/.bun").exists())
         self.assertFalse((self.root / "omp-sdk-profiles/omp/chat/.omp/logs").exists())
         self.assertTrue((self.root / "omp-sdk-profiles/omp/chat/workbench-sessions/recall/s.jsonl").exists())
+        self.assertTrue((self.root / "omp-sdk-profiles/omp/chat/ide-tmp/state").exists())
         self.assertFalse((self.root / "native-profiles/chat/.codex/cache").exists())
         self.assertFalse((self.root / "native-profiles/chat/.codex/logs_2.sqlite-wal").exists())
         self.assertFalse((self.root / "native-profiles/chat/.codex/models_cache.json").exists())

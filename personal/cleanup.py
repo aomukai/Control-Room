@@ -9,15 +9,19 @@ from pathlib import Path
 import shutil
 
 
+# "ide-tmp" is deliberately absent from both tuples: it holds the conversation-
+# scoped scratch that /tmp symlinks to inside the sandbox (agent_sandbox), so
+# turn cleanup, continuation and startup sweeps must preserve it. Isolation
+# comes from the per-conversation profile directory, never from deletion.
 ACP_VOLATILE = (
     ".omp/natives", ".omp/cache", ".omp/logs", ".omp/run",
     ".omp/agent/cache", ".omp/agent/models.db", ".omp/agent/models.db-shm",
-    ".omp/agent/models.db-wal", ".cache", ".dotnet", ".o2", "ide-tmp",
+    ".omp/agent/models.db-wal", ".cache", ".dotnet", ".o2",
 )
 WORKBENCH_VOLATILE = (
     ".bun", ".cache", ".omp/cache", ".omp/logs", ".omp/run",
     ".omp/agent/cache", ".omp/agent/models.db", ".omp/agent/models.db-shm",
-    ".omp/agent/models.db-wal", "ide-tmp",
+    ".omp/agent/models.db-wal",
 )
 NATIVE_VOLATILE = (
     ".codex/cache", ".codex/logs_2.sqlite", ".codex/logs_2.sqlite-shm",
