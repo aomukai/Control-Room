@@ -723,11 +723,19 @@ class Handler(BaseHTTPRequestHandler):
                 raise InputError("Invalid event cursor.")
             self.json(200, runtime.events(mycelium_id, session_id, int(after)))
         elif operation == "decide" and self.command == "POST":
-            data = self.body(("requestId", "decision"))
+            data = self.body(("requestId", "decision"), ("approval",))
             request_id = clean_text(data["requestId"], label="Request ID", max_bytes=128)
             if data["decision"] not in ("approve", "decline"):
                 raise InputError("Decision must be approve or decline.")
-            self.json(200, runtime.decide(mycelium_id, session_id, request_id, data["decision"]))
+            # ``approval`` defaults to "operator" for existing IDE and client
+            # callers. "auto" is the persistent, operator-scoped YOLO window
+            # (Mercury); the runtime refuses it for any request the host did not
+            # mark auto-approvable, so a client cannot widen it here.
+            approval = data.get("approval", "operator")
+            if approval not in ("operator", "auto"):
+                raise InputError("Approval source must be operator or auto.")
+            self.json(200, runtime.decide(mycelium_id, session_id, request_id, data["decision"],
+                                          approval=approval))
         elif operation == "cancel" and self.command == "POST":
             self.body()
             self.json(200, runtime.cancel(mycelium_id, session_id))

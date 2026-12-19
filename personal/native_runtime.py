@@ -131,6 +131,36 @@ APPROVAL_METHODS = {
     "item/commandExecution/requestApproval": "command",
     "item/fileChange/requestApproval": "file change",
 }
+# Host policy for the native approval contract's ``autoApprovable`` verdict.
+# The set of runtime approval methods the host treats as an ordinary,
+# in-boundary tool approval; an unknown method (or one a future runtime adds) is
+# never eligible until the host adds it here. The verdict is a host determination
+# keyed on this allowlist plus the request's structural escalation declarations —
+# never on the model's prose, on command text, or on any field a client can set to
+# claim its request is safe.
+AUTO_APPROVABLE_METHODS = frozenset(APPROVAL_METHODS)
+# The runtime's own declaration that the request widens the sandbox boundary
+# (a new workspace root, or network reach), which a persistent, operator-scoped
+# YOLO window may never auto-approve: it is a mandatory human confirmation. The
+# runtime's sandbox layer emits these, not the model, and either field can only
+# make a request *less* auto-approvable — the enforcement boundary is unchanged.
+BOUNDARY_ESCALATIONS = ("grantRoot", "networkApprovalContext")
+
+
+def auto_approvable(method, params):
+    """Whether the host will let a persistent, operator-scoped YOLO window
+    auto-approve this native approval request.
+
+    Defaults to False for anything the host does not positively recognise as an
+    ordinary, in-boundary tool approval: an unknown method is ineligible, and a
+    request that declares a boundary escalation is a mandatory human
+    confirmation. The value is the host's own verdict, so a client (Mercury)
+    may trust it without re-deriving eligibility from the request."""
+    if method not in AUTO_APPROVABLE_METHODS or not isinstance(params, dict):
+        return False
+    return not any(params.get(field) for field in BOUNDARY_ESCALATIONS)
+
+
 TOOL_NAMES = {
     "commandExecution": "Command",
     "fileChange": "File changes",
@@ -311,6 +341,17 @@ class _SavedMessage:
 
 
 @dataclass
+class _Approval:
+    """A pending native approval the operator can answer from here.
+
+    ``auto_approvable`` is the host's own eligibility verdict, frozen when the
+    request arrived (see ``auto_approvable``), so the decide route can refuse an
+    automatic approval without re-reading the request."""
+    rpc_id: int
+    auto_approvable: bool
+
+
+@dataclass
 class _Session:
     id: str
     mycelium: str
@@ -337,7 +378,7 @@ class _Session:
     final_status: str | None = None
     cursor: int = 0
     events: deque = field(default_factory=lambda: deque(maxlen=MAX_EVENTS))
-    approvals: dict = field(default_factory=dict)
+    approvals: dict = field(default_factory=dict)  # request id -> _Approval
     decisions: deque = field(default_factory=deque)
     closing: bool = False
     interrupt_deadline: float | None = None
@@ -1494,19 +1535,41 @@ class Runtime:
                 "truncated": bool(items and items[0]["cursor"] != after + 1),
             }
 
-    def decide(self, mycelium_id, session_id, request_id, decision):
+    def decide(self, mycelium_id, session_id, request_id, decision, *, approval="operator"):
+        """Answer a pending approval.
+
+        ``approval`` names who answered: ``"operator"`` (the default, so existing
+        IDE and client callers are unchanged and a human or the operator's own
+        channel acted) or ``"auto"`` (a persistent, operator-scoped YOLO window
+        acting on its own). Only ``"auto"`` is gated: the host refuses it unless
+        its frozen ``autoApprovable`` verdict is true, so a Mercury auto-approval
+        can never reach a request the host marked a mandatory human confirmation.
+        The label is a self-declaration, not proof of human authorisation: it
+        never widens what an authenticated caller may approve, and it never
+        narrows the ownership checks above it."""
         if decision not in ("approve", "decline"):
             raise ValueError("Choose approve or decline.")
+        if approval not in ("operator", "auto"):
+            raise ValueError("Approval source must be operator or auto.")
+        if approval == "auto" and decision != "approve":
+            raise ValueError("An automatic decision can only approve.")
         if not isinstance(request_id, str):
             raise ValueError("This approval is no longer pending.")
         with self._lock:
             session = self._get(mycelium_id, session_id)
             if session.status != "approval" or request_id not in session.approvals:
                 raise ValueError("This approval is no longer pending.")
-            rpc_id = session.approvals.pop(request_id)
-            session.decisions.append((rpc_id, decision))
-            session.capture_approvals["approved" if decision == "approve" else "declined"] += 1
-            session.emit("approvalResolved", requestId=request_id, decision=decision)
+            pending = session.approvals[request_id]
+            if approval == "auto" and not pending.auto_approvable:
+                # Refuse before popping: the request stays pending for a human.
+                raise ValueError("This request requires a human operator; it cannot be auto-approved.")
+            del session.approvals[request_id]
+            session.decisions.append((pending.rpc_id, decision))
+            if decision == "approve":
+                session.capture_approvals["auto-approved" if approval == "auto" else "approved"] += 1
+            else:
+                session.capture_approvals["declined"] += 1
+            session.emit("approvalResolved", requestId=request_id, decision=decision, approval=approval)
             if not session.approvals:
                 session.set_status("running")
             return {"status": session.status}
@@ -2352,8 +2415,10 @@ class Runtime:
             session.emit("error", message="The runtime requested a permission that could not be displayed for review.")
             return
         detail = "\n".join(f"{name} · {value}" for name, value in details.items() if value)
-        session.approvals[request_id] = rpc_id
-        session.emit("approval", requestId=request_id, kind=APPROVAL_METHODS[method], detail=detail)
+        eligible = auto_approvable(method, params)
+        session.approvals[request_id] = _Approval(rpc_id, eligible)
+        session.emit("approval", requestId=request_id, kind=APPROVAL_METHODS[method], detail=detail,
+                     autoApprovable=eligible)
         # The card is visible in the UI; the desktop notification reaches the
         # operator who is not looking at it.
         self._notify_approval(session, request_id, APPROVAL_METHODS[method], detail)
@@ -2407,8 +2472,8 @@ class Runtime:
                     for start in range(0, len(text), DISPLAY_MESSAGE_CHARS):
                         session.emit("message", text=text[start:start + DISPLAY_MESSAGE_CHARS])
         elif method == "serverRequest/resolved":
-            for request_id, rpc_id in list(session.approvals.items()):
-                if rpc_id == params.get("requestId"):
+            for request_id, pending in list(session.approvals.items()):
+                if pending.rpc_id == params.get("requestId"):
                     del session.approvals[request_id]
                     session.emit("approvalResolved", requestId=request_id, decision="expired")
             if not session.approvals and session.status == "approval":
