@@ -14,6 +14,7 @@ its signature verifies. The signing shape mirrors ``pairing.Pairing.sign``
 (colon-separated purpose-prefixed data, ``hmac.digest`` SHA-256 hex).
 """
 
+import hashlib
 import hmac
 import json
 import re
@@ -27,7 +28,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
-IDENTITY_VERSION = "2"
+IDENTITY_VERSION = "3"
 # The env-var name the generated per-turn models.yml references as the provider
 # ``apiKey``. Its value is the per-turn capability, not the endpoint bearer.
 CAPABILITY_ENV = "CONTROL_ROOM_TURN_CAPABILITY"
@@ -40,12 +41,17 @@ ISSUED_HEADER = "X-Control-Room-Issued"
 # are empty for a personal card. The values are ids, never credentials.
 REGISTRY_HEADER = "X-Control-Room-Core-Registry"
 ENDPOINT_HEADER = "X-Control-Room-Core-Endpoint"
+# The sha256 hex of the trusted upstream base URL the route resolves to, so the
+# intermediary posts a turn only to the destination the host signed at binding.
+# Empty for a personal card. A hash, never the URL and never a credential.
+DESTINATION_HEADER = "X-Control-Room-Core-Destination"
 SIGNATURE_HEADER = "X-Control-Room-Signature"
 IDENTITY_HEADERS = (MYCELIUM_HEADER, CONVERSATION_HEADER, TURN_HEADER, ISSUED_HEADER,
-                    REGISTRY_HEADER, ENDPOINT_HEADER)
+                    REGISTRY_HEADER, ENDPOINT_HEADER, DESTINATION_HEADER)
 IDENTITY_PREFIX = "x-control-room-"
 IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,128}")
 ROUTE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+DESTINATION = re.compile(r"[a-f0-9]{64}")
 LOOPBACK = frozenset({"127.0.0.1", "::1", "localhost"})
 
 MAX_BODY = 64 * 1024 * 1024
@@ -61,14 +67,25 @@ HOP_BY_HOP = frozenset({
 
 
 def identity_payload(mycelium, conversation, turn, issued, registry="", endpoint="",
-                     version=IDENTITY_VERSION):
+                     destination="", version=IDENTITY_VERSION):
     """The versioned canonical string an identity signature covers.
 
-    Version 2 covers the registry route as well, so the endpoint id a turn is
-    routed by cannot be changed without invalidating the host's signature.
+    Version 3 covers the registry route and the destination fingerprint as well,
+    so neither the endpoint id a turn is routed by nor the trusted upstream it
+    resolves to can be changed without invalidating the host's signature.
     """
     return (f"control-room-identity:{version}:{mycelium}:{conversation}:{turn}:{issued}:"
-            f"{registry}:{endpoint}")
+            f"{registry}:{endpoint}:{destination}")
+
+
+def destination_fingerprint(url):
+    """The sha256 hex of a trusted upstream base URL, as both ends compute it.
+
+    The hash is over the URL with a single trailing slash removed, so an
+    intermediary resolves the same route URL and settles the same fingerprint.
+    Identical to Mercury's ``mercury.core_routes.fingerprint``.
+    """
+    return hashlib.sha256(url.rstrip("/").encode("utf-8")).hexdigest()
 
 
 def loopback(base_url):
@@ -91,43 +108,73 @@ def card_route(card):
     return None
 
 
+def card_destination(card):
+    """The trusted upstream fingerprint a projected registry card carries, or None.
+
+    ``registryDestination`` is the sha256 hex Control Room computed from the
+    registry's own provider store when the card was resolved for a turn. It is
+    a hash, never a URL or a credential.
+    """
+    value = (card or {}).get("registryDestination")
+    if isinstance(value, str) and DESTINATION.fullmatch(value):
+        return value
+    return None
+
+
 def turn_route(base_url, card):
-    """The route one turn must carry to *base_url*, or None.
+    """The route one turn must carry to *base_url*, or None for a personal card.
 
     Only a loopback intermediary — the local tool proxy — has to be told the
-    turn's real upstream. A remote endpoint is the destination itself, so no
-    route is carried to it and no internal id leaves this machine.
+    turn's real upstream. A card resolved from a trusted registry MUST be routed
+    through such an intermediary: executed directly against a remote endpoint it
+    would carry no identity the endpoint could verify, so the turn fails closed
+    here instead of running unproxied and unauthenticated.
     """
     route = card_route(card)
-    if route is None or not loopback(base_url):
+    if route is None:
         return None
+    if not loopback(base_url):
+        raise ValueError(
+            "This core is a trusted registry's card, but its endpoint is not a local tool proxy "
+            "to route the turn through; it cannot be run without a verifiable identity.")
     return route
 
 
-def signed_identity_headers(key, *, mycelium, conversation, turn, route=None, issued=None):
-    """The signed version 2 identity headers for one turn.
+def signed_identity_headers(key, *, mycelium, conversation, turn, route=None, destination="",
+                            issued=None):
+    """The signed version 3 identity headers for one turn.
 
-    Shared by the sandbox bridge and the host's own chat path so both present
-    the same claim for a turn. ``route`` is ``(registry, endpoint)`` or None.
+    Shared by the sandbox bridge and the host's own chat path so both present the
+    same claim for a turn. ``route`` is ``(registry, endpoint)`` or None, and
+    ``destination`` is the trusted upstream fingerprint that route resolves to:
+    both are present together for a routed turn and empty together for a personal
+    card, so a routed turn can never be signed without its destination.
     """
     for name, value in (("mycelium", mycelium), ("conversation", conversation),
                         ("turn", turn)):
         if not isinstance(value, str) or not IDENTIFIER.fullmatch(value):
             raise ValueError(f"The {name} identity is invalid.")
     registry, endpoint = ("", "") if route is None else route
-    if route is not None:
+    if route is None:
+        if destination:
+            raise ValueError("A personal card cannot carry a core destination.")
+        destination = ""
+    else:
         for name, value in (("registry", registry), ("endpoint", endpoint)):
             if not isinstance(value, str) or not ROUTE.fullmatch(value):
                 raise ValueError(f"The core route {name} is invalid.")
+        if not isinstance(destination, str) or DESTINATION.fullmatch(destination) is None:
+            raise ValueError("The core destination fingerprint is invalid.")
     if (not isinstance(key, str) or not key or not key.isascii()
             or any(character < " " for character in key)):
         raise ValueError("The endpoint credentials cannot sign an identity.")
     issued = str(int(time.time())) if issued is None else issued
     signature = identity_signature(
-        key, identity_payload(mycelium, conversation, turn, issued, registry, endpoint))
+        key, identity_payload(mycelium, conversation, turn, issued, registry, endpoint,
+                              destination))
     return {MYCELIUM_HEADER: mycelium, CONVERSATION_HEADER: conversation, TURN_HEADER: turn,
             ISSUED_HEADER: issued, REGISTRY_HEADER: registry, ENDPOINT_HEADER: endpoint,
-            SIGNATURE_HEADER: signature}
+            DESTINATION_HEADER: destination, SIGNATURE_HEADER: signature}
 
 
 def identity_signature(key, payload):
@@ -295,7 +342,8 @@ class ConversationIdentityBridge:
     ``capability``, which is proven here and stripped before forwarding.
     """
 
-    def __init__(self, endpoint, key, *, mycelium, conversation, turn, route=None):
+    def __init__(self, endpoint, key, *, mycelium, conversation, turn, route=None,
+                 destination=""):
         upstream = urlsplit(endpoint) if isinstance(endpoint, str) else None
         if (upstream is None or upstream.scheme not in ("http", "https") or not upstream.hostname
                 or upstream.username is not None or upstream.password is not None
@@ -311,8 +359,10 @@ class ConversationIdentityBridge:
         self._token = key
         self.mycelium, self.conversation, self.turn = mycelium, conversation, turn
         self.route = tuple(route) if route else None
+        self.destination = destination if self.route else ""
         self._identity = signed_identity_headers(
-            key, mycelium=mycelium, conversation=conversation, turn=turn, route=self.route)
+            key, mycelium=mycelium, conversation=conversation, turn=turn, route=self.route,
+            destination=self.destination)
         self.issued = self._identity[ISSUED_HEADER]
         self.signature = self._identity[SIGNATURE_HEADER]
         self._prefix = upstream.path if upstream.path.startswith("/") else ""

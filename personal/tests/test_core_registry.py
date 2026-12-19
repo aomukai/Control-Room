@@ -32,7 +32,7 @@ from conversations import Conversations
 from core_presets import CorePresets
 from core_registry import CoreRegistryHub, RegistryPresets, execution_digest, load_registries
 from host import CORE_REGISTRY_ROUTE, NATIVE_ROUTE, SIMPLE_CHAT_ROUTE, Handler
-from identity_bridge import card_route
+from identity_bridge import card_route, destination_fingerprint
 from memory_access import MemoryAccess
 from memories import InputError, Library
 from native_runtime import Runtime
@@ -239,6 +239,12 @@ class RegistryHost(TestCase):
         self.assertEqual(card_route(card), ("main", self.main_endpoint["id"]))
         self.assertEqual(card_route(self.hub.resolve(self.shared["id"], registry="main")),
                          ("main", self.main_endpoint["id"]))
+        # A listed card carries no bound destination; a resolved selection binds the
+        # fingerprint of the upstream the registry's own provider store gives the endpoint,
+        # so the tool proxy can refuse to post the turn anywhere else.
+        self.assertIsNone(card["registryDestination"])
+        self.assertEqual(self.hub.resolve(self.shared["id"], registry="main")["registryDestination"],
+                         destination_fingerprint("https://registry.invalid/v1"))
         self.assertEqual(self.cards.list(), [])  # nothing was copied in
         self.assertEqual(self.presets.get(self.shared["id"])["id"], self.shared["id"])
         self.assertEqual(self.handler.server.library.personal_ai(), mind)

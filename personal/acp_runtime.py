@@ -875,11 +875,13 @@ class ACPRuntime(Runtime):
         mycelium, conversation and turn. A card with no bearer has no shared
         secret to sign with and no credential to withhold, so it keeps its
         direct route unchanged."""
-        from identity_bridge import CAPABILITY_ENV, ConversationIdentityBridge, turn_route
+        from identity_bridge import (CAPABILITY_ENV, ConversationIdentityBridge, card_destination,
+                                     turn_route)
         from omp_catalog import KEY_ENV
         endpoint = self.config.get("endpoint")
         key = (self.config.get("env") or {}).get(KEY_ENV)
         route = turn_route(endpoint, self.config)
+        destination = card_destination(self.config) if route is not None else ""
         if not isinstance(endpoint, str) or not key:
             if route is not None:
                 raise ValueError(
@@ -895,7 +897,8 @@ class ACPRuntime(Runtime):
                 document = json.loads(Path(source).read_text())
                 bridge = ConversationIdentityBridge(endpoint, key, mycelium=session.mycelium,
                                                     conversation=session.conversation,
-                                                    turn=session.id, route=route)
+                                                    turn=session.id, route=route,
+                                                    destination=destination)
                 if not _redirect_card_provider(document, endpoint, KEY_ENV, bridge.base_url):
                     raise ValueError("The card provider is absent from its generated profile.")
                 settings[index] = (bridge.profile_file(document), target)
@@ -1713,10 +1716,11 @@ class AgentRuntimes:
                 raise InputError("The card runtime ID conflicts with a configured agent.")
             row["id"] = key
             config = {**self._prepare(row, required=required, env=metadata.pop("env", None)), **metadata}
-            from identity_bridge import card_route
+            from identity_bridge import card_destination, card_route
             route = card_route(card)
             if route is not None:
                 config["registry"], config["registryEndpoint"] = route
+                config["registryDestination"] = card_destination(card)
             if required and not config["command"]:
                 raise InputError("Install Oh My Pi to use this card in a workspace.")
             agent = self.card_items.get(key)

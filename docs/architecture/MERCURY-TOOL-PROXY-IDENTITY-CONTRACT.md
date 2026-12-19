@@ -43,13 +43,15 @@ The bridge adds exactly these headers to every forwarded request:
 | `X-Control-Room-Issued` | Unix seconds at issuance, as decimal digits. |
 | `X-Control-Room-Core-Registry` | The trusted core registry id to route by, or empty for a personal card. |
 | `X-Control-Room-Core-Endpoint` | That registry's own endpoint id to route by, or empty for a personal card. |
+| `X-Control-Room-Core-Destination` | The sha256 hex of the trusted upstream base URL that route resolves to, or empty for a personal card. |
 | `X-Control-Room-Signature` | Lowercase hex HMAC-SHA256 (see below). |
 
-All six identity fields and the signature are always present together, including
-both core-route fields — they are sent **even when empty** (a personal card),
-so an empty pair is a version 2 claim and never the version 1 five-header form.
-There is no partially-signed form, and one core-route field without the other is
-refused. The bridge **drops** every inbound header whose name
+All seven identity fields and the signature are always present together,
+including both core-route fields and the destination fingerprint — they are sent
+**even when empty** (a personal card), so an empty route-and-destination triple
+is a version 3 claim and never the version 2 or version 1 form. There is no
+partially-signed form: one core-route field without the other, or a route without
+its destination, is refused. The bridge **drops** every inbound header whose name
 starts with `x-control-room-`, plus the capability, `Authorization`, `Host`,
 `x-forwarded-*`, `Forwarded` and the hop-by-hop set, before forwarding — an
 identity that arrives from the sandbox never reaches the endpoint. The bridge
@@ -62,16 +64,22 @@ to the bridge as `Authorization: Bearer <capability>`, proven with
 ## Canonical string and signature
 
 ```
-control-room-identity:<version>:<mycelium>:<conversation>:<turn>:<issued>:<registry>:<endpoint>
+control-room-identity:<version>:<mycelium>:<conversation>:<turn>:<issued>:<registry>:<endpoint>:<destination>
 ```
 
-- `version` is `2` (`IDENTITY_VERSION`).
+- `version` is `3` (`IDENTITY_VERSION`).
 - The fields are the header values, verbatim; `<registry>` and `<endpoint>` are
   `[A-Za-z0-9_.-]{0,64}`, both empty for a personal card, both non-empty for a
-  routed turn.
+  routed turn. `<destination>` is `[a-f0-9]{64}` for a routed turn and empty for
+  a personal card: a route and its destination are present together or absent
+  together, never one without the other.
+- `destination` is the sha256 hex of the base URL with a single trailing slash
+  removed, so the host and the proxy settle the same fingerprint whatever the
+  store's URL formatting.
 - The string is encoded ASCII.
-- Version `1` — the five headers without the core-route fields — is **no longer
-  accepted**: the proxy refuses it `401` naming the required version, so an
+- Version `1` — the five headers without the core-route fields — and version `2`
+  — the route fields without the destination fingerprint — are **no longer
+  accepted**: the proxy refuses each `401` naming the required version, so an
   un-upgraded Control Room fails explicitly instead of running unrouted.
 
 The signature is:
@@ -91,17 +99,30 @@ SHA-256, hex).
 A core card resolved from a trusted core registry keeps its real upstream while
 its turn runs through a loopback tool proxy: the host does not duplicate the
 registry's credentials, it tells the proxy which registry endpoint the turn
-belongs to. The route is `(registry id, that registry's endpoint id)` and is
-carried **only to a loopback intermediary** — a remote endpoint is the
+belongs to. The route is `(registry id, that registry's endpoint id)`, and it is
+signed together with the **destination fingerprint** — the sha256 hex of the base
+URL that endpoint resolves to. The host reads that base URL from the registry's
+own read-only provider store (`<data_root>/openai-compatible.json`) when the card
+is resolved for a turn (its `registryDestination`), so signing a route pins the
+exact trusted upstream the turn must reach. Both the route and its destination
+are carried **only to a loopback intermediary** — a remote endpoint is the
 destination itself, so no internal registry id ever leaves the machine.
 
+A registry card resolved against a remote endpoint has no local intermediary to
+carry a verifiable identity to, so the turn fails closed at signing rather than
+running unproxied and unauthenticated.
+
 The proxy resolves `base_url` + `api_key` from that registry's own read-only
-provider store (`<data_root>/openai-compatible.json`) and posts the turn there.
-A named route that does not resolve — unknown registry or endpoint, an unreadable
+provider store (`<data_root>/openai-compatible.json`) and, before it builds the
+request, recomputes `sha256(base_url)` and compares it to the signed
+`destination`. A store that changed between signing and posting — the endpoint
+now resolves to a different upstream — is refused `502` **before any upstream
+request**, so a mid-flight registry edit cannot redirect an admitted turn. A
+named route that does not resolve — unknown registry or endpoint, an unreadable
 or malformed store, a missing base URL or key, an unusable URL, or a route back
-to the proxy's own port — is an explicit `502` that **never** falls back to the
-default upstream. Both route fields empty selects the default upstream, as does a
-request with no identity claim at all.
+to the proxy's own port — is likewise an explicit `502` that **never** falls back
+to the default upstream. Both route fields and the destination empty selects the
+default upstream, as does a request with no identity claim at all.
 
 A registry card behind a loopback proxy whose identity cannot be issued (its
 endpoint bearer is unavailable) fails the turn explicitly rather than running
@@ -123,6 +144,10 @@ turns: they never enter the bridge and carry no identity headers.
   **distinct turn id**, hence a distinct canonical string and a distinct
   signature. A proxy that binds identity per conversation therefore sees a new
   turn on the same conversation at rollover, never a reused turn id.
+- **The destination is pinned per conversation.** The fingerprint a conversation
+  first bound is recorded with it; a successor turn that resolves to a different
+  upstream is refused `403`, so a provider-store change after binding cannot
+  redirect an established conversation.
 - **Replay after close is refused.** A closed bridge refuses further requests
   (its sockets are drained and its per-turn request budget spent); the capability
   does not outlive its turn.
@@ -146,16 +171,23 @@ The proxy verifies before it trusts any field. It **MUST reject**:
 6. **Stale or malformed fields** — a missing/blank field, a field that is not
    `[A-Za-z0-9_-]{1,128}`, a non-digit `X-Control-Room-Issued`, or an `Issued`
    outside the accepted clock window.
-7. **Version 1 claim** — the five original headers with neither core-route
-   header. The proxy answers `401` naming version 2, so an un-upgraded host fails
-   explicitly instead of being routed to the default upstream.
+7. **Version 1 or version 2 claim** — the five original headers with neither
+   core-route header, or the route headers with no destination fingerprint. The
+   proxy answers `401` naming version 3, so an un-upgraded host fails explicitly
+   instead of being routed to the default upstream.
 8. **Incomplete or malformed route** — only one of the two core-route fields
-   named (empty values count as named), or a value outside `[A-Za-z0-9_.-]{0,64}`.
+   named (empty values count as named), a value outside `[A-Za-z0-9_.-]{0,64}`,
+   a destination that is neither empty nor `[a-f0-9]{64}`, or a route without its
+   destination (a destination without a route is the same refusal).
+9. **Destination mismatch** — the route resolves, through the registry's own
+   provider store, to a base URL whose fingerprint is not the signed
+   `destination`. The proxy answers `502` before any upstream request, so a
+   registry edited between signing and posting cannot redirect the turn.
 
 A request that carries no identity headers at all is **not** an identity claim:
 a keyless endpoint still accepts its direct route. The proxy treats the identity
 headers as an assertion that must verify, not as optional metadata — presenting
-any of them obliges the sender to satisfy rules 1–8.
+any of them obliges the sender to satisfy rules 1–9.
 
 ## Boundary guarantees (host side)
 

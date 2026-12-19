@@ -24,6 +24,7 @@ from pathlib import Path
 import re
 import sqlite3
 
+from identity_bridge import destination_fingerprint
 from memories import InputError
 from openai_provider import vision_for
 
@@ -133,6 +134,33 @@ class CoreRegistryClient:
     def card(self, preset_id):
         return self.request(f"/api/core-presets/{preset_id}")
 
+    def destination(self, endpoint):
+        """The trusted upstream base URL one endpoint id resolves to in this registry.
+
+        Read read-only from the registry's own provider store
+        (``openai-compatible.json``) — the same file the tool proxy resolves a
+        routed turn from, so both ends settle the same upstream and the same
+        fingerprint. The store is never logged, returned or copied.
+        """
+        store = self.data_root / "openai-compatible.json"
+        try:
+            data = json.loads(store.read_text(encoding="utf-8"))
+        except OSError as error:
+            raise RegistryError(f"The core registry's provider store is unreadable: {error}") from None
+        except ValueError:
+            raise RegistryError("The core registry's provider store is malformed.") from None
+        providers = data.get("providers") if isinstance(data, dict) else None
+        if not isinstance(providers, dict):
+            raise RegistryError("The core registry's provider store is malformed.")
+        provider = providers.get(endpoint)
+        if not isinstance(provider, dict):
+            raise RegistryError(f"The core endpoint {endpoint!r} is not a saved provider in its "
+                                "registry.")
+        base_url = str(provider.get("base_url") or "").rstrip("/")
+        if not base_url:
+            raise RegistryError(f"The core endpoint {endpoint!r} in its registry has no base URL.")
+        return base_url
+
 
 class CoreRegistryHub:
     """The host's trusted registries, and the resolution of one turn's core.
@@ -210,7 +238,7 @@ class CoreRegistryHub:
             ) from None
         return local
 
-    def _project(self, registry, card, digest):
+    def _project(self, registry, card, digest, destination=None):
         endpoint = card.get("endpoint")
         runtime_id = card.get("runtimeId")
         provider = card.get("provider")
@@ -230,6 +258,7 @@ class CoreRegistryHub:
             "vision": (vision_for(self.providers.get(local), card.get("model"))
                        if local and card.get("model") else None),
             "registry": registry["id"], "digest": digest, "registryEndpoint": endpoint,
+            "registryDestination": destination,
         }
 
     def cards(self):
@@ -291,7 +320,15 @@ class CoreRegistryHub:
             raise InputError("That core card changed after it was selected. Select it again.")
         if card.get("archived") and not allow_archived:
             raise InputError("This core is archived. Select an active card.")
-        return self._project(entry, card, current)
+        # Bind the trusted upstream at selection: the fingerprint of the base URL
+        # the registry's own provider store gives this endpoint, exactly what the
+        # tool proxy resolves a routed turn from. A store that cannot be read, or
+        # that no longer holds the endpoint, fails the selection here.
+        destination = None
+        if card.get("provider") == "openai-compatible" and card.get("endpoint"):
+            destination = destination_fingerprint(
+                self.clients[entry["id"]].destination(card["endpoint"]))
+        return self._project(entry, card, current, destination=destination)
 
 
 class RegistryPresets:

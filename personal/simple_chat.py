@@ -431,18 +431,23 @@ class SimpleChat:
         whose route cannot be signed fails the turn instead of silently
         running on whatever upstream the proxy would otherwise default to.
         """
-        from identity_bridge import IDENTIFIER, signed_identity_headers, turn_route
+        from identity_bridge import (IDENTIFIER, card_destination, signed_identity_headers,
+                                     turn_route)
 
-        route = turn_route(base_url, preset)
+        try:
+            route = turn_route(base_url, preset)
+        except ValueError as error:
+            raise InputError("This core's registry route could not be signed: " + str(error)) from None
         if route is None:
             return None
+        destination = card_destination(preset) or ""
         conversation = thread if isinstance(thread, str) and IDENTIFIER.fullmatch(thread) else None
         if conversation is None:
             # The endpoint only needs a stable key for its own turn state.
             conversation = sha256((thread or "").encode("utf-8")).hexdigest()
         try:
             return signed_identity_headers(api_key, mycelium=scope, conversation=conversation,
-                                           turn=turn, route=route)
+                                           turn=turn, route=route, destination=destination)
         except ValueError as error:
             raise InputError("This core's registry route could not be signed: " + str(error)) from None
 
