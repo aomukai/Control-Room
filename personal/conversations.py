@@ -41,6 +41,8 @@ LIFECYCLE_KINDS = (
     # The runtime accepted and validated a handover. Not the save: the turn row
     # written by the terminal capture is what makes the checkpoint durable.
     "checkpoint.accepted",
+    # The runtime refused a handoff in this turn, with the reason it refused it.
+    "checkpoint.rejected",
     # A saved checkpoint the host is holding for the user's reply.
     "checkpoint.decision_requested",
     # The user's answer was accepted and its single successor started.
@@ -52,6 +54,9 @@ LIFECYCLE_KINDS = (
     # The host resolved a continuation with no successor (failed, cancelled, or
     # a restart). Never emitted for a plain clear, which starts nothing.
     "continuation.failed",
+    # A verified checkpoint the host deliberately did not continue, with the
+    # reason. Never a pause: a held decision is reported as the decision it is.
+    "continuation.skipped",
     # The live turn accepted a steering message into its queue.
     "steer.accepted",
     # The live agent reported it injected the steering message.

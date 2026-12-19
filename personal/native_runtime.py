@@ -193,6 +193,10 @@ def _text(value, maximum=2000):
     return value[:maximum] if isinstance(value, str) else ""
 
 
+class _HandoffRefused(ValueError):
+    """A handoff this turn refused, carrying the reason so it is recorded, not lost."""
+
+
 def _capture_text(text, *, token=None):
     key = os.environ.get("CONTROL_ROOM_CODEX_API_KEY", "")
     if key:
@@ -1257,19 +1261,40 @@ class Runtime:
         return {"state": session.continuation, "owner": session.continuation_owner,
                 "sessionId": session.continuation_session, "message": session.continuation_error}
 
-    def _can_arm_continuation(self, session):
-        """Whether the host may arm a continuation for this turn (call under the lock).
+    def _continuation_block(self, session):
+        """Why this turn's saved checkpoint cannot arm a continuation, or None
+        when it can (call under the lock).
 
         The verified checkpoint payload is the gate, never the turn's incidental
         assistant prose: a genuine accepted handover may emit no prose at all,
-        and the caller has already validated the payload carried here."""
-        return bool(self.continuation is not None and session.continuation is None
-                    and session.continuation_owner == "host"
-                    and session.rollover_enabled
-                    and session.ripcord_payload
-                    and not session.ripcord_wait and not session.closing and not self._closing
-                    and session.status != "cancelling"
-                    and (session.workspace or session.profile == CONVERSATION_PROFILE))
+        and the caller has already validated the payload carried here. Every
+        reason is a fact about this turn, so a checkpoint the host saves but does
+        not continue is reported and recorded rather than left as a bare
+        ``continuation=None``. A held pause is the operator's decision, not a
+        blocked continuation, and stays the decision it is."""
+        if self.continuation is None:
+            return "This runtime starts no continuation of its own."
+        if session.continuation is not None:
+            return f"A continuation is already {session.continuation} for this turn."
+        if session.continuation_owner != "host":
+            return "This checkpoint's continuation is owned by its caller."
+        if not session.rollover_enabled:
+            return "Rollover is disabled for this turn."
+        if not session.ripcord_payload:
+            return "No verified checkpoint was accepted for this turn."
+        if session.ripcord_wait:
+            return "The turn is waiting for the user's reply."
+        if session.closing or self._closing:
+            return "The host is closing this turn."
+        if session.status == "cancelling":
+            return "The turn was cancelled."
+        if not (session.workspace or session.profile == CONVERSATION_PROFILE):
+            return "This turn has no workspace to continue in."
+        return None
+
+    def _can_arm_continuation(self, session):
+        """Whether the host may arm a continuation for this turn (call under the lock)."""
+        return self._continuation_block(session) is None
 
     def _record_continuation(self, session, *, state, session_id=None, error=None):
         """Write a host-owned continuation to its turn row. Best effort: the
@@ -1328,7 +1353,22 @@ class Runtime:
                     session.continuation_error = "The host stopped before the continuation started."
                     self._record_continuation(session, state="failed", error=session.continuation_error)
                     return
-                if session.status != "completed" or session.ripcord_wait:
+                if session.ripcord_wait:
+                    # A held pause is never an armed continuation and owns its own
+                    # resolution; it is never recorded as a failed one.
+                    return
+                if session.status != "completed":
+                    # An armed continuation can only start from a completed turn.
+                    # Resolve it instead of leaving a reader waiting on a state
+                    # nothing will move off.
+                    ended = {"cancelled": "was cancelled", "failed": "failed",
+                             "cancelling": "is being cancelled"}.get(session.status,
+                                                                     f"is {session.status}")
+                    session.continuation = "failed"
+                    session.continuation_error = f"The turn {ended} before its continuation could start."
+                    session.emit("rollover", stage="continuation_failed",
+                                 message=session.continuation_error)
+                    self._record_continuation(session, state="failed", error=session.continuation_error)
                     return
                 try:
                     ready = bool(self._sealed_checkpoint(session, session.workspace, read=False))
@@ -1486,44 +1526,84 @@ class Runtime:
             s.emit("rollover", stage="requested")
             return {"status": "requested"}
 
+    @staticmethod
+    def _ripcord_refusal(s, closing):
+        """Why this turn cannot accept a checkpoint, or None when it can.
+
+        The refusal set is exactly the guard ``_accept_ripcord`` has always
+        enforced; each condition is named so an intermittent rejection reports
+        what actually blocked it — a pending approval, or a turn that is not
+        running, must never be misreported as a malformed handoff."""
+        if not s.rollover_enabled:
+            return "Rollover is disabled for this turn."
+        if s.profile != CONVERSATION_PROFILE and not s.workspace:
+            return "This turn has no workspace to checkpoint."
+        if not s.started_turn:
+            return "The turn has not started yet."
+        if not s.recall_enabled:
+            return "Recall is disabled for this turn."
+        if s.status != "running":
+            return f"The turn is {s.status}, not running."
+        if s.final_status:
+            return "The turn has already finished."
+        if s.closing:
+            return "The turn is closing."
+        if s.ripcord_payload:
+            return "A checkpoint was already accepted for this turn."
+        if s.approvals:
+            return "An approval is pending; answer it before pulling ripcord."
+        if s.steers or s.steer_requests:
+            return "Steering messages are still being delivered; pull ripcord after they settle."
+        if closing:
+            return "The runtime is closing."
+        if s.recall_permission and not s.recall_permission():
+            return "Recall permission was withdrawn for this turn."
+        return None
+
     def _accept_ripcord(self, s, data):
         from rollover import MARKER, checkpoint
+        reason = None
         with self._lock:
-            if (not s.rollover_enabled or (s.profile != CONVERSATION_PROFILE and not s.workspace)
-                    or not s.started_turn or not s.recall_enabled
-                    or s.status != "running" or s.final_status or s.closing or s.ripcord_payload
-                    or s.approvals or s.steers or s.steer_requests or self._closing
-                    or (s.recall_permission and not s.recall_permission())):
-                raise ValueError("Turn is not eligible for a checkpoint.")
-            # The invoking CLI/MCP tool may itself still be marked in progress.
-            active = sum(state in {"started", "running", "pending", "in_progress"}
-                         for _, state in s.capture_tools.values())
-            if active > 1:
-                raise ValueError("Wait for outstanding tools before pulling ripcord.")
-            fields = (("Objective", "objective"), ("Verified", "verified"), ("Outstanding", "outstanding"),
-                      ("Next", "next_action"), ("Blockers", "blockers"))
-            body = "\n".join(f"{label}: {data[key].strip()}" for label, key in fields if data.get(key))
-            question = data.get("ask_user", "").strip()
-            # Legacy calls with unresolved blockers must not silently proceed.
-            if not question and not data.get("continuation") and data.get("blockers", "").strip().lower().rstrip(".") not in ("", "none", "no blockers", "n/a"):
-                question = "How should I proceed with these blockers?\n" + data["blockers"][:650]
-            if question:
-                body += "\nWaiting for your reply:\n" + question
-            if MARKER in body:
-                raise ValueError("Nested checkpoint marker.")
-            if s.recall_url:
-                body = body.replace(s.recall_url, "[redacted]").replace(s.recall_url.rsplit("/", 1)[-1], "[redacted]")
-            body = _capture_text(body, token=s.plan_token)
-            if checkpoint(MARKER + "\n" + body) != body:
-                raise ValueError("Incomplete handover.")
-            s.ripcord_wait = bool(question)
-            s.ripcord_question = question or None
-            s.ripcord_payload = body
-            s.ripcord_digest = sha256(body.encode()).hexdigest()
-            s.emit("rollover", stage="accepted")
-            waiting = s.ripcord_wait
-        # Recorded after the lock so the store write cannot stall the turn: the
-        # handover was accepted, and whether the runtime stopped to ask the
+            try:
+                refusal = self._ripcord_refusal(s, self._closing)
+                if refusal is not None:
+                    raise _HandoffRefused(refusal)
+                # The invoking CLI/MCP tool may itself still be marked in progress.
+                active = sum(state in {"started", "running", "pending", "in_progress"}
+                             for _, state in s.capture_tools.values())
+                if active > 1:
+                    raise _HandoffRefused("Wait for outstanding tools before pulling ripcord.")
+                fields = (("Objective", "objective"), ("Verified", "verified"), ("Outstanding", "outstanding"),
+                          ("Next", "next_action"), ("Blockers", "blockers"))
+                body = "\n".join(f"{label}: {data[key].strip()}" for label, key in fields if data.get(key))
+                question = data.get("ask_user", "").strip()
+                # Legacy calls with unresolved blockers must not silently proceed.
+                if not question and not data.get("continuation") and data.get("blockers", "").strip().lower().rstrip(".") not in ("", "none", "no blockers", "n/a"):
+                    question = "How should I proceed with these blockers?\n" + data["blockers"][:650]
+                if question:
+                    body += "\nWaiting for your reply:\n" + question
+                if MARKER in body:
+                    raise _HandoffRefused("Nested checkpoint marker.")
+                if s.recall_url:
+                    body = body.replace(s.recall_url, "[redacted]").replace(s.recall_url.rsplit("/", 1)[-1], "[redacted]")
+                body = _capture_text(body, token=s.plan_token)
+                if checkpoint(MARKER + "\n" + body) != body:
+                    raise _HandoffRefused("Incomplete handover.")
+                s.ripcord_wait = bool(question)
+                s.ripcord_question = question or None
+                s.ripcord_payload = body
+                s.ripcord_digest = sha256(body.encode()).hexdigest()
+                s.emit("rollover", stage="accepted")
+                waiting = s.ripcord_wait
+            except _HandoffRefused as refused:
+                reason = str(refused)
+        # Recorded after the lock so the store write cannot stall the turn.
+        if reason is not None:
+            # Durable evidence: the reason an intermittent handoff was refused,
+            # so a reader of the log learns why, not merely that it failed.
+            self._record_lifecycle(s, "checkpoint.rejected", detail={"reason": reason})
+            raise ValueError(reason)
+        # The handover was accepted, and whether the runtime stopped to ask the
         # user. The pending decision itself is recorded once, when the terminal
         # capture makes the pause durable (see _record_decision).
         self._record_lifecycle(s, "checkpoint.accepted", detail={"waitingForUser": waiting})
@@ -2078,16 +2158,28 @@ class Runtime:
         else:
             with self._lock:
                 session.emit("capture", state="queued")
+                skipped = None
                 if saved:
                     session.rollover_saved = True
                     session.emit("rollover", stage="awaiting_user" if session.ripcord_wait else "checkpoint",
                                  turnId=session.id)
+                    if not pending and not session.ripcord_wait:
+                        # Saved, but the host will not continue it: name why, so a
+                        # checkpoint that never resumes is never a bare None.
+                        skipped = (self._continuation_block(session)
+                                   or "No automatic continuation was armed for this turn.")
                     session.ripcord_payload = None
                 if pending:
                     # The row already advertises the continuation; the waiter
                     # spawned by the caller starts it.
                     session.continuation = "waiting"
                 waiting = session.ripcord_wait
+            if skipped is not None:
+                # A saved checkpoint the host decided not to continue: report the
+                # reason and keep it durably, so nothing is left as a bare None.
+                session.emit("rollover", stage="continuation_skipped", turnId=session.id,
+                             message=skipped)
+                self._record_lifecycle(session, "continuation.skipped", detail={"reason": skipped})
             if saved and waiting:
                 # The checkpoint is durable and the host holds it for the user's
                 # reply: record the decision it waits on, once, with its question.

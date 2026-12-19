@@ -31,17 +31,31 @@ def main():
     # Direct loopback only: never proxy or follow redirects with the capability.
     connection = HTTPConnection("127.0.0.1", int(match[1]), timeout=30)
     try:
-        connection.request("POST", match[2], body, {"Content-Type": "application/json"})
-        response = connection.getresponse()
+        try:
+            connection.request("POST", match[2], body, {"Content-Type": "application/json"})
+            response = connection.getresponse()
+        except (HTTPException, OSError):
+            # Never reached the endpoint: a transport failure, not a refusal.
+            raise SystemExit(f"Could not reach the ripcord endpoint on 127.0.0.1:{match[1]}.") from None
         if response.status != 200:
-            raise SystemExit("Ripcord unavailable or handoff rejected.")
-        result = json.loads(response.read(512 * 1024))["result"]
-        text = result["content"][0]["text"]
+            try:
+                excerpt = " ".join(response.read(512).decode("utf-8", "replace").split())[:200]
+            except (HTTPException, OSError):
+                excerpt = ""
+            raise SystemExit(f"The ripcord endpoint rejected the handoff (HTTP {response.status})."
+                             + (f" {excerpt}" if excerpt else ""))
+        try:
+            payload = response.read(512 * 1024)
+        except (HTTPException, OSError):
+            raise SystemExit("The ripcord endpoint reply was cut short.") from None
+        try:
+            result = json.loads(payload)["result"]
+            text = result["content"][0]["text"]
+        except (ValueError, KeyError, IndexError, TypeError):
+            raise SystemExit("The ripcord endpoint returned an unreadable response.") from None
         if result.get("isError"):
             raise SystemExit(text)
         print(text)
-    except (HTTPException, OSError, ValueError, KeyError, IndexError, TypeError):
-        raise SystemExit("Could not confirm the ripcord handoff.") from None
     finally:
         connection.close()
 

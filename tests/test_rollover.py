@@ -221,3 +221,85 @@ class HostContinuationTest(unittest.TestCase):
         self.assertEqual(predecessor.continuation, 'started')
         self.assertEqual(predecessor.continuation_session, successor_id)
         self.assertEqual(len(runtime._sessions), 2)
+
+    def finish(self, runtime, predecessor, *, status='completed'):
+        """Finish a turn whose checkpoint was saved, with the store mocked."""
+        runtime.notifier = Mock()
+        runtime._notify_outcome = Mock()
+        runtime._capture_delegations = Mock()
+        runtime._delegation_records = Mock(return_value=[])
+        predecessor.ripcord_payload = BODY
+        predecessor.rollover_enabled = True
+        predecessor.status = status
+        runtime._finish_capture(predecessor, status)
+
+    def test_saved_but_unarmed_checkpoint_records_why(self):
+        runtime, _, predecessor = self.build(None)
+        predecessor.continuation_owner = 'caller'
+        self.finish(runtime, predecessor)
+        self.assertTrue(predecessor.rollover_saved)
+        self.assertIsNone(predecessor.continuation)
+        reason = "This checkpoint's continuation is owned by its caller."
+        skipped = [event for event in predecessor.events
+                   if event.get('stage') == 'continuation_skipped']
+        self.assertEqual(len(skipped), 1)
+        self.assertEqual(skipped[0]['message'], reason)
+        self.assertEqual(skipped[0]['turnId'], self.TURN)
+        recorded = [call for call in runtime._conversations.record_lifecycle.call_args_list
+                    if call.args[3] == 'continuation.skipped']
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual(recorded[0].kwargs['detail'], {'reason': reason})
+        self.assertIsNone(runtime._conversations.finish_native.call_args.kwargs['continuation'])
+        runtime._conversations.record_decision.assert_not_called()
+
+    def test_a_pause_is_never_reported_as_a_skipped_continuation(self):
+        runtime, _, predecessor = self.build(None)
+        predecessor.ripcord_wait = True
+        predecessor.ripcord_question = 'Which database?'
+        self.finish(runtime, predecessor)
+        self.assertFalse(any(event.get('stage') == 'continuation_skipped'
+                             for event in predecessor.events))
+        self.assertFalse(any(call.args[3] == 'continuation.skipped'
+                             for call in runtime._conversations.record_lifecycle.call_args_list))
+        self.assertEqual([event['stage'] for event in predecessor.events
+                          if event['type'] == 'rollover'], ['awaiting_user'])
+        runtime._conversations.record_decision.assert_called_once()
+
+    def test_waiter_resolves_a_non_completed_turn_as_failed(self):
+        runtime, _, predecessor = self.build('waiting')
+        runtime.notifier = Mock()
+        predecessor.status = 'cancelled'
+        runtime._wait_for_continuation(predecessor)
+        self.assertEqual(predecessor.continuation, 'failed')
+        self.assertEqual(predecessor.continuation_error,
+                         'The turn was cancelled before its continuation could start.')
+        runtime._conversations.set_continuation.assert_called_once_with(
+            self.MIND, self.CHAT, self.TURN, 'failed', session_id=None,
+            error=predecessor.continuation_error)
+        self.assertEqual([event['stage'] for event in predecessor.events
+                          if event['type'] == 'rollover'], ['continuation_failed'])
+        failed = [call for call in runtime._conversations.record_lifecycle.call_args_list
+                  if call.args[3] == 'continuation.failed']
+        self.assertEqual([call.kwargs['detail'] for call in failed],
+                         [{'reason': predecessor.continuation_error}])
+
+    def test_failed_continuation_recovers_through_one_successor(self):
+        runtime, registry, predecessor = self.build('failed')
+        predecessor.continuation_error = 'The turn failed before its continuation could start.'
+        result = runtime.rollover_ready(self.MIND, self.TURN, self.WORKSPACE, resume=True)
+        self.assertTrue(result['ready'])
+        self.assertEqual(result['continuation']['state'], 'started')
+        successor_id = result['continuation']['sessionId']
+        self.assertIsNotNone(successor_id)
+        self.assertEqual(len(runtime._sessions), 2)
+        again = runtime.rollover_ready(self.MIND, self.TURN, self.WORKSPACE, resume=True)
+        self.assertEqual(again['continuation']['state'], 'started')
+        self.assertEqual(again['continuation']['sessionId'], successor_id)
+        self.assertEqual(len(runtime._sessions), 2)
+        # Once the successor is done, a competing external replay of the same
+        # checkpoint is still refused by the single-starter guard.
+        runtime._sessions[successor_id].status = 'completed'
+        with self.assertRaisesRegex(ValueError,
+                                    'Control Room owns continuation for this checkpoint.'):
+            self.external_start(registry)
+        self.assertEqual(list(runtime._sessions), [self.TURN, successor_id])
