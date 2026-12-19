@@ -279,6 +279,26 @@
     return false; // A name-only card is not yet usable.
   }
 
+  // Why a saved core cannot be used on this host, in the operator's terms. Only
+  // called once `available` is already false, so the final branch is the honest
+  // generic. A subscription card is held to the provider's own state: the reason
+  // names the unconnected plan rather than loosening the restriction.
+  function unavailableReason(preset) {
+    if (preset.provider === "chatgpt-plan") {
+      const usable = planStatus?.state === "connected" && planStatus.planUsage;
+      return usable ? "ChatGPT plan has no model on this host" : "ChatGPT plan not connected on this host";
+    }
+    if (preset.endpoint) {
+      return providerList().some(({ id }) => id === preset.endpoint)
+        ? "Provider connection unavailable" : "Provider connection is not on this host";
+    }
+    if (preset.cli) {
+      const cli = runtimeOptions.find(({ id }) => id === preset.cli);
+      if (cli && cli.available === false) return "Runtime unavailable on this host";
+    }
+    return "Unavailable";
+  }
+
   function preference(surfaceName) {
     if (!(surfaceName in selected)) {
       try {
@@ -412,8 +432,8 @@
     const choices = surface() === "files-view" ? presets.filter((preset) => preset.cli) : presets;
     selector.replaceChildren(option("", "Manual selection"),
       ...choices.map((preset) => {
-        const suffix = !available(preset) ? " (unavailable)" : "";
-        return option(preset.id, preset.name + suffix, !available(preset));
+        const reason = available(preset) ? "" : unavailableReason(preset);
+        return option(preset.id, reason ? `${preset.name} (${reason})` : preset.name, Boolean(reason));
       }));
     selector.value = current?.id || "";
     renderIdeCore();
@@ -430,7 +450,7 @@
       const cards = document.createElement("optgroup");
       cards.label = "Saved cores";
       cards.append(...presets.map((preset) => {
-        const reason = !preset.cli ? "Chat only" : !available(preset) ? "Unavailable" : "";
+        const reason = !preset.cli ? "Chat only" : !available(preset) ? unavailableReason(preset) : "";
         const entry = option(preset.id, reason ? `${preset.name} (${reason})` : preset.name, Boolean(reason));
         entry.title = preset.name;
         return entry;

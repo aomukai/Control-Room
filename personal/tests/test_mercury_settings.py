@@ -26,8 +26,10 @@ from unittest.mock import Mock, patch
 import mercury_settings
 from host import MERCURY_SETTINGS_ROUTE, Handler
 from memories import InputError, Library
+from pairing import Pairing
 
 SCOPE = "a" * 32
+HOST = "127.0.0.1:8877"
 COOKIE = "control_room_session_8877=deadbeef"
 
 class FakeMercury:
@@ -93,7 +95,7 @@ class MercurySettingsClientTest(unittest.TestCase):
         self.addCleanup(self.proxy.close)
 
     def test_mercury_settings_cores_reads_and_forwards_the_cookie(self):
-        status, payload = mercury_settings.cores(self.proxy.url, COOKIE)
+        status, payload = mercury_settings.cores(self.proxy.url, COOKIE, HOST)
         self.assertEqual((status, payload), (200, {"cores": [{"id": SCOPE}]}))
         request = self.proxy.requests[0]
         self.assertEqual((request["method"], request["path"]), ("GET", "/settings/cores"))
@@ -103,7 +105,7 @@ class MercurySettingsClientTest(unittest.TestCase):
         self.assertEqual(request["host"], "127.0.0.1:8877")
 
     def test_mercury_settings_select_posts_the_scope_and_core(self):
-        status, _ = mercury_settings.select(self.proxy.url, COOKIE, "local", SCOPE)
+        status, _ = mercury_settings.select(self.proxy.url, COOKIE, HOST, "local", SCOPE)
         self.assertEqual(status, 200)
         request = self.proxy.requests[0]
         self.assertEqual((request["method"], request["path"]), ("POST", "/settings/select"))
@@ -114,13 +116,13 @@ class MercurySettingsClientTest(unittest.TestCase):
     def test_mercury_settings_passes_through_an_error_status_and_body(self):
         proxy = FakeMercury(status=409, body={"error": "unknown core"})
         self.addCleanup(proxy.close)
-        self.assertEqual(mercury_settings.select(proxy.url, COOKIE, "conversation", SCOPE),
+        self.assertEqual(mercury_settings.select(proxy.url, COOKIE, HOST, "conversation", SCOPE),
                          (409, {"error": "unknown core"}))
 
     def test_mercury_settings_tolerates_a_non_json_body(self):
         proxy = FakeMercury(status=502, body="upstream exploded", content_type="text/plain")
         self.addCleanup(proxy.close)
-        self.assertEqual(mercury_settings.cores(proxy.url, COOKIE), (502, {}))
+        self.assertEqual(mercury_settings.cores(proxy.url, COOKIE, HOST), (502, {}))
 
     def test_mercury_settings_base_url_defaults_and_reads_the_environment(self):
         with patch.dict(os.environ, {}, clear=False):
@@ -131,7 +133,17 @@ class MercurySettingsClientTest(unittest.TestCase):
 
 
 class MercurySettingsBridgeTest(unittest.TestCase):
-    """The host route: forwards the cookie verbatim and passes status through."""
+    """The host route: presents this host's own verified session and passes status through."""
+
+    def setUp(self):
+        # A real pairing store: the bridge names the host and its session from
+        # it, so the FakeMercury assertions check exactly what Mercury's HMAC
+        # sees rather than a hand-written cookie string.
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.pairing = Pairing.start(self.tmp.name, 8877)
+        self.cookie = f"{self.pairing.cookie_name}={self.pairing.session}"
+        self.assertEqual(self.pairing.host, HOST)
 
     def handler(self, cookie=COOKIE):
         handler = Handler.__new__(Handler)
@@ -140,6 +152,7 @@ class MercurySettingsBridgeTest(unittest.TestCase):
             handler.headers["Cookie"] = cookie
         handler.command = "GET"
         handler.json = Mock()
+        handler.server = SimpleNamespace(pairing=self.pairing)
         return handler
 
     def test_mercury_settings_route_regex(self):
@@ -147,7 +160,7 @@ class MercurySettingsBridgeTest(unittest.TestCase):
         self.assertEqual(MERCURY_SETTINGS_ROUTE.fullmatch("/api/mercury-settings/select").group(1), "select")
         self.assertIsNone(MERCURY_SETTINGS_ROUTE.fullmatch("/api/mercury-settings/other"))
 
-    def test_mercury_bridge_forwards_the_cookie_and_the_status(self):
+    def test_mercury_bridge_presents_its_own_cookie_and_passes_the_status(self):
         proxy = FakeMercury(status=200, body={"cores": [{"id": SCOPE}]})
         self.addCleanup(proxy.close)
         with patch.dict(os.environ, {"CONTROL_ROOM_MERCURY_PROXY": proxy.url}):
@@ -155,9 +168,25 @@ class MercurySettingsBridgeTest(unittest.TestCase):
             handler.mercury_settings("cores")
         self.assertEqual(handler.json.call_args.args, (200, {"cores": [{"id": SCOPE}]}))
         request = proxy.requests[0]
-        self.assertEqual(request["cookie"], COOKIE)
-        self.assertEqual(request["host"], "127.0.0.1:8877")
+        self.assertEqual(request["cookie"], self.cookie)
+        self.assertEqual(request["host"], HOST)
         self.assertEqual(request["path"], "/settings/cores")
+
+    def test_the_bridge_sends_this_hosts_own_cookie_when_the_browser_has_several(self):
+        # A browser paired with main Control Room (8765) first and this host
+        # (8877) second sends both loopback cookies. Mercury checks the HMAC for
+        # the 8877 host, so the bridge must present 8877's own session — the
+        # first cookie in the header is 8765's and would be a 401.
+        proxy = FakeMercury(status=200, body={"cores": []})
+        self.addCleanup(proxy.close)
+        both = f"control_room_session_8765={'f' * 64}; {self.cookie}"
+        with patch.dict(os.environ, {"CONTROL_ROOM_MERCURY_PROXY": proxy.url}):
+            handler = self.handler(cookie=both)
+            handler.mercury_settings("cores")
+        self.assertEqual(handler.json.call_args.args, (200, {"cores": []}))
+        request = proxy.requests[0]
+        self.assertEqual(request["cookie"], self.cookie)
+        self.assertEqual(request["host"], HOST)
 
     def test_mercury_bridge_forwards_the_select_body(self):
         proxy = FakeMercury(status=201, body={"scope": "local", "selected": {"id": SCOPE}})

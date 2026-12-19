@@ -362,17 +362,24 @@ class Handler(BaseHTTPRequestHandler):
     def mercury_settings(self, action):
         """Bridge to Mercury's settings API through its loopback tool proxy.
 
-        The browser's own session cookie is forwarded verbatim: Mercury
-        authenticates the dashboard with it, not with the host's credentials."""
+        The host presents its own verified operator session: ``dispatch`` has
+        already authenticated this ``/api/`` request against the very cookie
+        Mercury checks, and the loopback cookie jar is shared by every Control
+        Room port, so a browser paired with several hosts sends more than one
+        ``control_room_session_<port>`` cookie. Naming this host and its own
+        session — rather than trusting whichever cookie the browser listed
+        first — is what Mercury's pairing-HMAC check requires."""
         import mercury_settings
-        cookie = self.headers.get("Cookie", "")
+        pairing = self.server.pairing
+        cookie = f"{pairing.cookie_name}={pairing.session}"
         url = mercury_settings.base_url()
         try:
             if action == "cores":
-                status, payload = mercury_settings.cores(url, cookie)
+                status, payload = mercury_settings.cores(url, cookie, pairing.host)
             else:
                 data = self.body(("scope", "coreId"))
-                status, payload = mercury_settings.select(url, cookie, data["scope"], data["coreId"])
+                status, payload = mercury_settings.select(url, cookie, pairing.host,
+                                                          data["scope"], data["coreId"])
         except (OSError, HTTPException) as error:
             self.json(502, {"error": f"Mercury settings are unavailable: {error}"})
             return
@@ -486,7 +493,14 @@ class Handler(BaseHTTPRequestHandler):
         if preset:
             key = preset[1]
             if self.command == "GET" and key is None:
-                self.json(200, {"presets": presets.list()})
+                cards = presets.list()
+                if getattr(self.server, "personal_dashboard", False):
+                    # A personal dashboard shows only the registry-owned cards it
+                    # defers to. Legacy personal cards stay in the store — their
+                    # rows, conversations and bindings are untouched — but are
+                    # not offered in any selector.
+                    cards = [card for card in cards if card.get("registry")]
+                self.json(200, {"presets": cards})
             elif self.command == "GET":
                 self.json(200, presets.lookup(key))
             elif self.command == "POST" and key is None:

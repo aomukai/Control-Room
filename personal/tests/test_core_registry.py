@@ -249,6 +249,34 @@ class RegistryHost(TestCase):
         self.assertEqual(self.presets.get(self.shared["id"])["id"], self.shared["id"])
         self.assertEqual(self.handler.server.library.personal_ai(), mind)
 
+    def test_a_personal_dashboard_offers_only_registry_cards_but_keeps_legacy_rows_readable(self):
+        # One legacy personal card next to the registry card. A personal
+        # dashboard defers card choice to the registry, so its selector list
+        # (dashboard, direct chat and IDE all read this route) shows only the
+        # registry card; the legacy row is preserved and still resolvable by id
+        # for the conversations and bindings that recorded it.
+        legacy = self.cards.create({"name": "Legacy chat", "endpoint": self.local_endpoint["id"],
+                                    "model": MODEL})
+        self.assertEqual([card["id"] for card in self.cards.list()], [legacy["id"]])
+        handler = self.handler
+        handler.command = "GET"
+        handler.json = Mock()
+        handler.server.personal_dashboard = True
+        self.assertTrue(handler.configuration("/api/core-presets"))
+        listed = handler.json.call_args.args[1]["presets"]
+        self.assertEqual([card["id"] for card in listed], [self.shared["id"]])
+        # The same route without the personal-dashboard marker still lists both.
+        handler.json.reset_mock()
+        handler.server.personal_dashboard = False
+        self.assertTrue(handler.configuration("/api/core-presets"))
+        self.assertEqual({card["id"] for card in handler.json.call_args.args[1]["presets"]},
+                         {legacy["id"], self.shared["id"]})
+        # A legacy row read by id is untouched: nothing was deleted or rewritten.
+        handler.json.reset_mock()
+        self.assertTrue(handler.configuration(f"/api/core-presets/{legacy['id']}"))
+        self.assertEqual(handler.json.call_args.args[1]["id"], legacy["id"])
+        self.assertEqual([card["id"] for card in self.cards.list()], [legacy["id"]])
+
     def test_an_unbound_endpoint_is_refused_until_an_alias_binds_it(self):
         unbound = CoreRegistryHub(self.providers, [
             {"id": "main", "data_root": str(self.registry.root), "port": self.registry.port}])

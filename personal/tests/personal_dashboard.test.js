@@ -212,3 +212,50 @@ test('standard mode leaves the context menu to the existing modal', async () => 
   assert.equal(ctx.pd.coreCardMenu({ clientX: 1, clientY: 2 }, 'c1'), false);
   assert.equal(ctx.document.body.children.length, 0);
 });
+
+test('a structured Mercury refusal renders its message, not "[object Object]"', async () => {
+  const ctx = fixture();
+  ctx.responses['/api/host-mode'] = { body: { mode: 'personal' } };
+  ctx.responses['/api/mercury-settings/cores'] = {
+    status: 401,
+    body: { error: { type: 'mercury_proxy_error', message: 'The Control Room operator session is not authorized.' } },
+  };
+  await ctx.pd.start();
+  const note = ctx.document.getElementById('core-select-error');
+  assert.equal(note.textContent, 'The Control Room operator session is not authorized.');
+  assert.equal(note.hidden, false);
+});
+
+test('a structured Mercury refusal on select surfaces its message too', async () => {
+  const ctx = fixture();
+  await startPersonal(ctx);
+  ctx.responses['/api/mercury-settings/select'] = {
+    status: 403, body: { error: { type: 'mercury_proxy_error', message: 'That core is not offered here.' } },
+  };
+  const chat = ctx.document.getElementById('core-select-conversation');
+  chat.value = 'c2';
+  await ctx.pd.changeCoreSelection('conversation');
+  assert.equal(chat.value, 'c1');
+  assert.equal(ctx.document.getElementById('core-select-error').textContent, 'That core is not offered here.');
+});
+
+test('a context-menu item names why a scope excludes a registry card', async () => {
+  const ctx = fixture();
+  const cores = freshCores();
+  const reason = 'provider chatgpt-plan is not available for the local core';
+  cores.scopes.local.excluded = [{ id: 'c1', name: 'Fast chat', reason }];
+  ctx.responses['/api/host-mode'] = { body: { mode: 'personal' } };
+  ctx.responses['/api/mercury-settings/cores'] = { body: cores };
+  await ctx.pd.start();
+  const items = ctx.pd.coreCardMenuItems('c1');
+  assert.equal(items[0].eligible, true);
+  assert.equal(items[0].reason, '');
+  assert.equal(items[1].eligible, false);
+  assert.equal(items[1].reason, reason);
+  assert.match(items[1].text, /Set as agentic core — provider chatgpt-plan/);
+  assert.equal(ctx.pd.coreCardMenu({ clientX: 5, clientY: 6 }, 'c1'), true);
+  const menu = ctx.document.body.children.at(-1);
+  const [, agentic] = menu.children;
+  assert.equal(agentic.disabled, true);
+  assert.equal(agentic.title, reason);
+});

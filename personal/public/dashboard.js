@@ -105,12 +105,22 @@
     note.hidden = !message;
   }
 
+  // Mercury refuses as {"error": {"message": …}}; the host's own bridge answers
+  // with a plain string. Reduce either to one readable line so a structured
+  // refusal never renders as "[object Object]" in the titlebar note.
+  function errorMessage(payload, fallback) {
+    const error = payload?.error;
+    if (typeof error === "string" && error) return error;
+    if (error && typeof error.message === "string" && error.message) return error.message;
+    return fallback;
+  }
+
   async function loadCores() {
     showCoreError();
     try {
       const response = await fetch("/api/mercury-settings/cores", { cache: "no-store" });
       const data = await response.json().catch(() => null);
-      if (!response.ok || !data) throw new Error(data?.error || `Core settings unavailable (HTTP ${response.status}).`);
+      if (!response.ok || !data) throw new Error(errorMessage(data, `Core settings unavailable (HTTP ${response.status}).`));
       coresPayload = data;
       renderCoreSelects();
       return data;
@@ -128,7 +138,7 @@
     });
     const data = await response.json().catch(() => null);
     if (!response.ok || !data) {
-      const error = new Error(data?.error || `Could not set ${SCOPE_SELECT_LABELS[scope] || scope} (HTTP ${response.status}).`);
+      const error = new Error(errorMessage(data, `Could not set ${SCOPE_SELECT_LABELS[scope] || scope} (HTTP ${response.status}).`));
       error.status = response.status;
       throw error;
     }
@@ -169,17 +179,26 @@
   // Eligibility and current state for one card come from the cached cores
   // payload: a card id present in a scope's list may be assigned to it, and it
   // is already current when it is that scope's selected_id.
+  // Mercury lists a registry card that a scope cannot use (e.g. a subscription
+  // card) under the scope's "excluded" rows with the operator-facing reason, so
+  // a disabled menu item can name why instead of reading as a bare refusal.
+  function scopeExclusion(cores, scope, cardId) {
+    return (coreScopeData(cores, scope).excluded || []).find((entry) => entry.id === cardId) || null;
+  }
+
   function coreCardMenuItems(cardId, cores = coresPayload) {
     return SCOPE_ORDER.map((scope) => {
       const data = coreScopeData(cores, scope);
       const eligible = (data.cards || []).some((card) => card.id === cardId);
       const current = eligible && data.selected_id === cardId;
+      const reason = eligible ? "" : (scopeExclusion(cores, scope, cardId)?.reason || "");
       return {
         scope,
         label: SCOPE_MENU_LABELS[scope],
         eligible,
         current,
-        text: SCOPE_MENU_LABELS[scope] + (current ? " · current" : ""),
+        reason,
+        text: SCOPE_MENU_LABELS[scope] + (current ? " · current" : reason ? ` — ${reason}` : ""),
       };
     });
   }
@@ -224,6 +243,7 @@
       } else {
         entry.setAttribute("aria-disabled", "true");
         entry.classList.add("is-disabled");
+        if (item.reason) entry.title = item.reason;
         entry.disabled = true;
       }
       menu.append(entry);
