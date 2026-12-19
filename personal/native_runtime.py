@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 from collections import Counter, deque
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -687,8 +688,11 @@ class Runtime:
             raise ValueError("Set CONTROL_ROOM_CODEX_REASONING_EFFORT to a supported effort.")
         return endpoint, model, effort
 
+    @contextmanager
     def _conversation_db(self):
-        return sqlite3.connect(self._database, timeout=5)
+        with closing(sqlite3.connect(self._database, timeout=5)) as db:
+            with db:
+                yield db
 
     def _selected_effort(self, provider, model, effort, core_preset):
         if core_preset is not None:

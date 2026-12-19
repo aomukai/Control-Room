@@ -3,6 +3,7 @@
 Run with PYTHONPATH=personal python3 -m pytest personal/tests -q
 """
 
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -730,7 +731,7 @@ class CardMemoryWriteTest(unittest.TestCase):
         self.assertEqual(result["reply"], "canned reply")
 
         chat_id = SimpleChat._card_chat_id(CARD)
-        with sqlite3.connect(root / f"chat-{SCOPE}.sqlite3") as db:
+        with closing(sqlite3.connect(root / f"chat-{SCOPE}.sqlite3")) as db, db:
             db.row_factory = sqlite3.Row
             chat = db.execute("SELECT id, title FROM chats WHERE id=?", (chat_id,)).fetchone()
             self.assertIsNotNone(chat, "a chat row must exist for the card")
@@ -773,7 +774,7 @@ class CardMemoryWriteTest(unittest.TestCase):
         # And no turn row was written into the shared Conversations store.
         db_path = root / f"chat-{SCOPE}.sqlite3"
         if db_path.exists():
-            with sqlite3.connect(db_path) as db:
+            with closing(sqlite3.connect(db_path)) as db, db:
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
 
     def test_session_remember_true_records_and_enqueues(self):
@@ -781,7 +782,7 @@ class CardMemoryWriteTest(unittest.TestCase):
         result = service.turn(SCOPE, {"presetId": CARD, "question": "on the record", "remember": True})
         self.assertEqual(result["reply"], "canned reply")
         self.assertEqual(len(processing.enqueued), 1)
-        with sqlite3.connect(root / f"chat-{SCOPE}.sqlite3") as db:
+        with closing(sqlite3.connect(root / f"chat-{SCOPE}.sqlite3")) as db, db:
             db.row_factory = sqlite3.Row
             row = db.execute("SELECT question, answer, state FROM turns").fetchone()
         self.assertIsNotNone(row)
@@ -798,7 +799,7 @@ class CardMemoryWriteTest(unittest.TestCase):
         result = service.turn(SCOPE, {"presetId": CARD, "question": "who wrote me"})
         self.assertEqual(result["reply"], "canned reply")
         self.assertEqual(len(processing.enqueued), 1)
-        with sqlite3.connect(root / f"chat-{SCOPE}.sqlite3") as db:
+        with closing(sqlite3.connect(root / f"chat-{SCOPE}.sqlite3")) as db, db:
             db.row_factory = sqlite3.Row
             turn = db.execute("SELECT id FROM turns").fetchone()
             row = db.execute("SELECT snapshot FROM turn_provenance WHERE turn=?", (turn["id"],)).fetchone()
@@ -823,7 +824,7 @@ class CardMemoryWriteTest(unittest.TestCase):
         self.assertEqual(processing.enqueued, [])
         db_path = root / f"chat-{SCOPE}.sqlite3"
         if db_path.exists():
-            with sqlite3.connect(db_path) as db:
+            with closing(sqlite3.connect(db_path)) as db, db:
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM turn_provenance").fetchone()[0], 0)
 
     def test_successive_turns_share_one_chat(self):
@@ -847,7 +848,7 @@ class CardMemoryWriteTest(unittest.TestCase):
                              conversations=conversations)
         service.turn(SCOPE, {"presetId": CARD, "question": "one"})
         service.turn(SCOPE, {"presetId": CARD, "question": "two"})
-        with sqlite3.connect(root / f"chat-{SCOPE}.sqlite3") as db:
+        with closing(sqlite3.connect(root / f"chat-{SCOPE}.sqlite3")) as db, db:
             chats = db.execute("SELECT COUNT(*) FROM chats").fetchone()[0]
             turns = db.execute("SELECT COUNT(*) FROM turns WHERE state='complete'").fetchone()[0]
         self.assertEqual(chats, 1, "every turn from one card lands in the one chat")
@@ -923,7 +924,7 @@ class CrossCardConversationUidTest(unittest.TestCase):
     @staticmethod
     def _seal(root, scope, uid):
         chat_id = SimpleChat._card_chat_id(uid)
-        with sqlite3.connect(root / f"chat-{scope}.sqlite3") as db:
+        with closing(sqlite3.connect(root / f"chat-{scope}.sqlite3")) as db, db:
             turn = db.execute("SELECT id FROM turns WHERE chat=? ORDER BY rowid DESC LIMIT 1", (chat_id,)).fetchone()
             self_turn = turn["id"] if isinstance(turn, sqlite3.Row) else turn[0]
             db.execute("UPDATE outbox SET state='sealed', receipt='rcpt-'||role||'-'||part WHERE turn=?",
@@ -951,7 +952,7 @@ class CrossCardConversationUidTest(unittest.TestCase):
         self.assertIn("[Continuation]", system)
         self.assertNotIn("[New session]", system)
         # The captured exchange continued in the same UID chat, not a card branch.
-        with sqlite3.connect(root / f"chat-{SCOPE}.sqlite3") as db:
+        with closing(sqlite3.connect(root / f"chat-{SCOPE}.sqlite3")) as db, db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM chats WHERE id=?", (old_chat,)).fetchone()[0], 1)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM turns WHERE chat=?", (old_chat,)).fetchone()[0], 2)
             rows = db.execute("SELECT question,answer FROM turns WHERE chat=? ORDER BY rowid", (old_chat,)).fetchall()
@@ -965,7 +966,7 @@ class CrossCardConversationUidTest(unittest.TestCase):
         self.assertIn("[Continuation]", system)
         self._seal(root, SCOPE, uid)
         # Old per-card branch never got new turns or became the continuation branch.
-        with sqlite3.connect(root / f"chat-{SCOPE}.sqlite3") as db:
+        with closing(sqlite3.connect(root / f"chat-{SCOPE}.sqlite3")) as db, db:
             old_turns = db.execute("SELECT COUNT(*) FROM turns WHERE chat=?",
                                    (SimpleChat._card_chat_id(old_uid),)).fetchone()[0]
             self.assertEqual(old_turns, 1)

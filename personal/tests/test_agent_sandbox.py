@@ -5,13 +5,16 @@ Run with PYTHONPATH=personal python3 -B -m unittest discover -s personal/tests.
 
 import json
 import os
+import shutil
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
 from agent_sandbox import (
     load_extra_mounts, resolve_mounts, sandbox_command, workspace_id_for,
 )
+from tests.support import symlinks_available
 
 
 class ExtraMountsConfigTest(unittest.TestCase):
@@ -25,6 +28,8 @@ class ExtraMountsConfigTest(unittest.TestCase):
         path.write_text(json.dumps(document))
         return path
 
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("bwrap"), "requires Linux Bubblewrap")
+    @unittest.skipUnless(symlinks_available(), "creating symlinks is not permitted")
     def test_conversation_scratch_survives_fresh_sandboxes(self):
         import subprocess
         from unittest.mock import patch
@@ -81,6 +86,7 @@ class ExtraMountsConfigTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             load_extra_mounts(self.root / "mounts.json")
 
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("bwrap"), "requires Linux Bubblewrap")
     def test_sandbox_command_applies_mounts_and_env(self):
         # Point the mechanism at a temporary config via the env override.
         config = self._write({
@@ -177,6 +183,7 @@ class PerWorkspaceMountsTest(unittest.TestCase):
         self.assertEqual(mounts, [("/default/sdk", "/default/sdk", "ro")])
         self.assertNotIn(("/", "/", "rw"), mounts)
 
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("bwrap"), "requires Linux Bubblewrap")
     def test_sandbox_command_uses_host_data_root(self):
         # data_root is a directory containing workspace-mounts.json; the file
         # lives there (host-side), never beside the mounted workspace.
@@ -205,6 +212,7 @@ class PerWorkspaceMountsTest(unittest.TestCase):
         granted_id = spaces.list()[0]["id"]
         self.assertEqual(workspace_id_for(workspace), granted_id)
 
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("bwrap"), "requires Linux Bubblewrap")
     def test_sandbox_command_derives_id_from_workspace_path(self):
         workspace = self.root / "granted"
         workspace.mkdir()

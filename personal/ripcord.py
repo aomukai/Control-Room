@@ -12,7 +12,7 @@ def main():
     mode = (sys.argv[1] if len(sys.argv) == 2 and sys.argv[1] in ("--context-status", "--time-left")
             else None)
     checking = mode is not None
-    tool = "--context-status" if mode == "--context-status" else "time_left" if mode == "--time-left" else "ripcord"
+    tool = "context_status" if mode == "--context-status" else "time_left" if mode == "--time-left" else "ripcord"
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--objective", required=True)
     parser.add_argument("--verified", required=True)

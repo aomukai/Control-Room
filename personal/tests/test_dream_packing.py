@@ -33,7 +33,10 @@ class DreamPacking(unittest.TestCase):
                 dream.benchmark({'bad': {'groups': groups}})
 
     def test_real_round_trip(self):
-        memory = dream._reader()
+        try:
+            memory = dream._reader()
+        except ImportError as error:
+            self.skipTest(str(error))
         with patch.object(memory, 'learn', wraps=memory.learn) as learn:
             report = dream.benchmark(PLANS)
             self.assertEqual(learn.call_count, len(dream.CELLS))

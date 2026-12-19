@@ -8,6 +8,7 @@ import unittest
 import acp_runtime
 import workspaces
 from workspaces import Workspaces
+from tests.support import symlinks_available
 
 
 class BunScriptLaunchTest(unittest.TestCase):
@@ -49,6 +50,7 @@ class BunScriptLaunchTest(unittest.TestCase):
 
 
 class WindowsWorkspacePathsTest(unittest.TestCase):
+    @unittest.skipUnless(symlinks_available(), "creating symlinks is not permitted")
     def test_window_path_branch_reads_writes_and_refuses_symlinks(self):
         with TemporaryDirectory() as directory:
             root = Path(directory) / "repo"

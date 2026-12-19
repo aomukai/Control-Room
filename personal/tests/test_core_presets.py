@@ -3,6 +3,7 @@
 Run with PYTHONPATH=personal python3 -B -m pytest personal/tests -q
 """
 
+from contextlib import closing
 import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -70,7 +71,7 @@ def _installed_db(root):
     """A store as an existing install leaves it: sealed columns on top of the old
     column-level UNIQUE on name_key."""
     path = root / "core-presets.sqlite3"
-    with sqlite3.connect(path) as db, db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.executescript(INSTALLED_SCHEMA)
         db.execute("INSERT INTO presets VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                    ("a" * 32, "Qwen・Local", "qwen・local", None, None, None, 1, None, 0, 0,
@@ -119,7 +120,7 @@ class MigrationTest(unittest.TestCase):
         CorePresets(self.root, _Agents(), None, self.store).list()
         second = CorePresets(self.root, _Agents(), None, self.store).list()
         self.assertEqual(len(second), 3)
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             columns = {row[1] for row in db.execute("PRAGMA table_info(presets)")}
         self.assertTrue({'sealed_at', 'migrated', 'parent_id', 'archived'} <= columns)
         self.assertTrue(all(card['sealOrigin'] == 'migration' and card['sealedAt'] for card in second))
@@ -130,12 +131,12 @@ class MigrationTest(unittest.TestCase):
         rows = {card["id"]: card for card in CorePresets(self.root, _Agents(), None, self.store).list()}
         for card in rows.values():
             self.assertIs(card["internet"], True)
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             values = {row[0] for row in db.execute("SELECT internet FROM presets")}
         self.assertEqual(values, {1})
 
     def test_chatgpt_plan_row_maps_to_codex_cli(self):
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("INSERT INTO presets VALUES (?,?,?,?,?,?,?)",
                        ("a" * 32, "Plan", "plan", "chatgpt-plan", "chatgpt-plan", "gpt-5", None))
         card = CorePresets(self.root, _Agents(), None, self.store).get("a" * 32)
@@ -164,7 +165,7 @@ class NewSchemaTest(unittest.TestCase):
 
     def test_fresh_database_has_new_columns(self):
         self.presets.list()
-        with sqlite3.connect(self.root / "core-presets.sqlite3") as db:
+        with closing(sqlite3.connect(self.root / "core-presets.sqlite3")) as db, db:
             columns = {row[1] for row in db.execute("PRAGMA table_info(presets)")}
         self.assertTrue({'endpoint', 'model', 'cli', 'internet', 'sealed_at'} <= columns)
 
@@ -211,7 +212,7 @@ class NewSchemaTest(unittest.TestCase):
         archived = self.presets.lookup(original["id"])
         self.assertTrue(archived["archived"])
         self.assertEqual(archived["sealedAt"], original["sealedAt"])
-        with sqlite3.connect(self.root / "core-presets.sqlite3") as db:
+        with closing(sqlite3.connect(self.root / "core-presets.sqlite3")) as db, db:
             sql = db.execute(
                 "SELECT sql FROM sqlite_master WHERE name='presets_active_name_key'").fetchone()[0]
         self.assertIn("archived=0", sql)
@@ -228,7 +229,7 @@ class NewSchemaTest(unittest.TestCase):
         self.assertEqual(presets.assignments()["conversation"], "a" * 32)
         replacement = presets.create({"name": "Old name"})
         self.assertEqual(replacement["name"], "Old name")
-        with sqlite3.connect(self.root / "core-presets.sqlite3") as db:
+        with closing(sqlite3.connect(self.root / "core-presets.sqlite3")) as db, db:
             # The old column-level UNIQUE is gone: two archived rows may share a key.
             db.execute("INSERT INTO presets VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                        ("c" * 32, "Old name", "old name", None, None, None, 1, None, 1, 0,

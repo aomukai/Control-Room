@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 import unittest
@@ -111,6 +112,7 @@ class StoreTest(unittest.TestCase):
         with self.assertRaises(InputError):
             self.store.configure({"name": "X", "baseUrl": "https://openrouter.ai/api/v1", "apiKey": " "})
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX permission bits")
     def test_file_is_owner_private(self):
         self.store.configure({"name": "OpenRouter", "baseUrl": "https://openrouter.ai/api/v1", "apiKey": "k"})
         path = self.root / "openai-compatible.json"
