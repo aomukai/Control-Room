@@ -408,6 +408,9 @@ class StartRouteTest(RuntimeConversations):
             ({"workspaceId": None, "question": "hi", "recallIds": "a" * 32}, "at most 16 memory IDs"),
             ({"workspaceId": None, "question": "hi", "recallIds": ["A" * 32]}, "at most 16 memory IDs"),
             ({"workspaceId": None, "question": "hi", "recallIds": ["a" * 32] * 17}, "at most 16 memory IDs"),
+            # A well-formed selection outside a conversation is refused at the
+            # host boundary, exactly as the runtime would refuse it later.
+            ({"workspaceId": None, "question": "hi", "recallIds": [ENTRY["id"]]}, "only valid for a conversation"),
         ):
             with self.subTest(payload=payload):
                 with self.assertRaisesRegex(InputError, message):

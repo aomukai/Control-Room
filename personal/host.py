@@ -584,6 +584,11 @@ class Handler(BaseHTTPRequestHandler):
                     or not all(isinstance(item, str) and re.fullmatch(r"[a-f0-9]{32}", item)
                                for item in recall_ids)):
                 raise InputError("Recall ids name at most 16 memory IDs.")
+            if recall_ids is not None and data.get("profile") != "conversation":
+                # The runtime refuses a recall selection outside a conversation;
+                # the host refuses it here so the caller gets the boundary's 400
+                # rather than a generic 500 from a request it just validated.
+                raise InputError("Recall ids are only valid for a conversation.")
             config = {**config, "profile": data.get("profile"), "recall_ids": recall_ids}
             # Who manages this turn's continuation: the host, or a caller (e.g.
             # Mercury) that starts it itself. Defaults to the host. Only a turn

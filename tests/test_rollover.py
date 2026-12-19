@@ -142,7 +142,8 @@ class HostContinuationTest(unittest.TestCase):
         self.identity = {'id': self.MIND, 'name': 'Mind'}
         with sqlite3.connect(self.data / 'acp-card.sqlite3') as db:
             ACPRuntime._initialize_db(db)
-            db.execute('INSERT INTO conversations VALUES (?, ?, ?, ?, NULL)',
+            db.execute('INSERT INTO conversations(id, mycelium, workspace, path, thread_id) '
+                       'VALUES (?, ?, ?, ?, NULL)',
                        (self.CHAT, self.MIND, self.WORKSPACE, self.workspace_path))
 
     def build(self, continuation):
