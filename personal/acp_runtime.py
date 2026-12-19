@@ -26,7 +26,8 @@ from omp_tunnel import prepare_tunnel
 from native_runtime import (Runtime, _AppServer, DISPLAY_MESSAGE_CHARS, MAX_EVENTS, TURN_TIMEOUT,
                             TIMEOUT_EXTENSION, MAX_TIMEOUT_RECOVERIES, TIME_WARNING_SECONDS,
                             TIME_FINAL_WARNING_SECONDS, timeout_warning, time_warning,
-                            CANCEL_TIMEOUT, TERMINAL, CONTINUATION_QUESTION, CONVERSATION_PROFILE)
+                            CANCEL_TIMEOUT, TERMINAL, CONTINUATION_QUESTION, CONVERSATION_PROFILE,
+                            _Approval, declared_escalation)
 from runtime_discovery import RUNTIME_ID, RuntimeSettings, custom_row, discovered, executable
 from transcript import render_records, transcript_records
 
@@ -37,6 +38,22 @@ from transcript import render_records, transcript_records
 # `_meta.steering.queue: "followUp"` variant would route to the next-turn queue.
 SESSION_STEERING_METHOD = "_session/steering"
 MAX_STEERS = 16
+
+# Host policy for the ACP approval contract's ``autoApprovable`` verdict,
+# mirroring ``native_runtime``'s native-method policy. The ACP method the host
+# positively recognises as an ordinary, in-boundary tool approval is
+# ``session/request_permission`` itself; the dispatcher reaches
+# ``_request_permission`` only for it. A request that declares a boundary
+# escalation in its own structural fields is a mandatory human confirmation.
+# The verdict is a host determination, never the tool's title or its arguments,
+# and no field a client can set widens it.
+def acp_auto_approvable(params):
+    """Whether the host will let a persistent, operator-scoped YOLO window
+    auto-approve this ACP permission request. Defaults to False for anything the
+    host does not positively recognise; a declared boundary escalation removes
+    eligibility."""
+    return isinstance(params, dict) and declared_escalation(params) is None
+
 
 class ACPConnection(_AppServer):
     def send(self, message):
@@ -1022,23 +1039,7 @@ class ACPRuntime(Runtime):
                                 })
                                 rollover_requests[rpc] = (used, size)
                     elif method == "session/request_permission" and "id" in message:
-                        options = {o.get("kind"): o.get("optionId") for o in params.get("options", []) if isinstance(o, dict)}
-                        active = (session.started_turn and params.get("sessionId") == session.thread_id
-                                  and not session.ripcord_payload and options.get("allow_once"))
-                        if active and self._may_auto_approve(session):
-                            server.send({"id": message["id"], "result": {
-                                "outcome": {"outcome": "selected", "optionId": options["allow_once"]}}})
-                        elif self._approval_supported and active:
-                            key = uuid4().hex
-                            rpc = message["id"]
-                            permissions[rpc] = options
-                            session.approvals[key] = rpc
-                            detail = str((params.get("toolCall") or {}).get("title") or "Tool action")[:2000]
-                            session.emit("approval", requestId=key, kind="Agent tool", detail=detail)
-                            self._notify_approval(session, key, "Agent tool", detail)
-                            session.set_status("approval")
-                        else:
-                            server.send({"id": message["id"], "result": {"outcome": {"outcome": "cancelled"}}})
+                        self._request_permission(session, server, message, permissions)
                     elif "id" in message:
                         server.send({"id": message["id"], "error": {"code": -32601, "message": "Client capability unavailable"}})
 
@@ -1155,12 +1156,7 @@ class ACPRuntime(Runtime):
                         server.send({"method": "session/cancel", "params": {"sessionId": session.thread_id}})
                         session.interrupt_deadline = time.monotonic() + CANCEL_TIMEOUT
                         deadline = min(deadline, session.interrupt_deadline)
-                    while session.decisions:
-                        rpc, decision = session.decisions.popleft()
-                        opts = permissions.pop(rpc)
-                        selected = opts.get("allow_once" if decision == "approve" else "reject_once")
-                        outcome = {"outcome": "selected", "optionId": selected} if selected else {"outcome": "cancelled"}
-                        server.send({"id": rpc, "result": {"outcome": outcome}})
+                    self._flush_decisions(session, server, permissions)
                     while session.steers:
                         text = session.steers.popleft()
                         steer_id = server.request(SESSION_STEERING_METHOD, {
@@ -1251,6 +1247,49 @@ class ACPRuntime(Runtime):
                     # The same host-owned continuation lifecycle as the native
                     # runtime: the capture above recorded it, this arms it.
                     self._schedule_continuation(session)
+
+    def _request_permission(self, session, server, message, permissions):
+        """Answer an ACP ``session/request_permission`` request.
+
+        The runtime asks on its own behalf for a tool call. YOLO answers outright
+        without surfacing a card; otherwise the request becomes a pending
+        approval with the same frozen ``_Approval`` representation the native
+        producer uses (the RPC id plus the host's ``autoApprovable`` verdict), so
+        the decide route and its eligibility gate serve both runtimes. A request
+        that is not an active, answerable tool approval is refused as before."""
+        params = message.get("params") or {}
+        options = {o.get("kind"): o.get("optionId") for o in params.get("options", []) if isinstance(o, dict)}
+        active = (session.started_turn and params.get("sessionId") == session.thread_id
+                  and not session.ripcord_payload and options.get("allow_once"))
+        if active and self._may_auto_approve(session):
+            server.send({"id": message["id"], "result": {
+                "outcome": {"outcome": "selected", "optionId": options["allow_once"]}}})
+        elif self._approval_supported and active:
+            key = uuid4().hex
+            rpc = message["id"]
+            permissions[rpc] = options
+            eligible = acp_auto_approvable(params)
+            session.approvals[key] = _Approval(rpc, eligible)
+            detail = str((params.get("toolCall") or {}).get("title") or "Tool action")[:2000]
+            session.emit("approval", requestId=key, kind="Agent tool", detail=detail,
+                         autoApprovable=eligible)
+            self._notify_approval(session, key, "Agent tool", detail)
+            session.set_status("approval")
+        else:
+            server.send({"id": message["id"], "result": {"outcome": {"outcome": "cancelled"}}})
+
+    @staticmethod
+    def _flush_decisions(session, server, permissions):
+        """Answer the agent's pending permission requests from recorded decisions.
+
+        Each decision carries the RPC id the agent is waiting on; the options for
+        that id were kept when the permission request arrived."""
+        while session.decisions:
+            rpc, decision = session.decisions.popleft()
+            opts = permissions.pop(rpc)
+            selected = opts.get("allow_once" if decision == "approve" else "reject_once")
+            outcome = {"outcome": "selected", "optionId": selected} if selected else {"outcome": "cancelled"}
+            server.send({"id": rpc, "result": {"outcome": outcome}})
 
     @staticmethod
     def _update(session, update):

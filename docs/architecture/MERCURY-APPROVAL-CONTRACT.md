@@ -1,7 +1,8 @@
 # Mercury approval contract — host-determined auto-approval and the decide route
 
-Scope: the wire contract a Mercury client uses to answer a native (Codex) turn's
-approval request, including its persistent, operator-scoped YOLO window. The host
+Scope: the wire contract a Mercury client uses to answer a turn's approval
+request — the native (Codex) contract and the ACP / Oh My Pi permission contract
+share it — including its persistent, operator-scoped YOLO window. The host
 exposes `requestId`, `kind` and `detail`; this document adds the authoritative
 `autoApprovable` verdict on the approval event and the `approval` source on the
 decision request. It is the surface a Mercury client depends on to decide, itself,
@@ -9,7 +10,9 @@ which approvals an operator's timed YOLO window may grant and which must wait fo
 a human.
 
 Evidence base: `personal/native_runtime.py` (`auto_approvable`,
-`Runtime._request_approval`, `Runtime.decide`) and `personal/host.py` (the
+`declared_escalation`, `Runtime._request_approval`, `Runtime.decide`),
+`personal/acp_runtime.py` (`acp_auto_approvable`,
+`ACPRuntime._request_permission`) and `personal/host.py` (the
 `…/native/{turn}/decide` route), with the regression tests in
 `personal/tests/test_auto_approval.py`.
 
@@ -52,6 +55,12 @@ request is resolved anew.
 - The sandbox is unchanged. The escalation fields only ever *remove* eligibility;
   a client cannot add or fake them to gain an approval, and the runtime's sandbox
   still enforces the real boundary regardless of who answered the prompt.
+
+An ACP / Oh My Pi runtime's approval is the `session/request_permission` method,
+which the host positively recognises as an ordinary tool approval; its pending
+request carries the same frozen verdict, and the same escalation fields remove
+eligibility. Both producers store the identical pending-approval representation,
+so the decide route and its gate are one path, not two.
 
 ## The decide route
 

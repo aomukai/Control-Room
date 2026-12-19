@@ -147,6 +147,19 @@ AUTO_APPROVABLE_METHODS = frozenset(APPROVAL_METHODS)
 BOUNDARY_ESCALATIONS = ("grantRoot", "networkApprovalContext")
 
 
+def declared_escalation(params):
+    """The boundary escalation a request declares, or None when in-boundary.
+
+    The runtime's own sandbox layer emits ``grantRoot`` (a wider workspace root)
+    and ``networkApprovalContext`` (network reach); either makes the request a
+    mandatory human confirmation. The check is shared by the native and ACP
+    approval contracts, so a declared escalation can only ever *remove*
+    eligibility for an automatic approval."""
+    if not isinstance(params, dict):
+        return None
+    return next((field for field in BOUNDARY_ESCALATIONS if params.get(field)), None)
+
+
 def auto_approvable(method, params):
     """Whether the host will let a persistent, operator-scoped YOLO window
     auto-approve this native approval request.
@@ -156,9 +169,8 @@ def auto_approvable(method, params):
     request that declares a boundary escalation is a mandatory human
     confirmation. The value is the host's own verdict, so a client (Mercury)
     may trust it without re-deriving eligibility from the request."""
-    if method not in AUTO_APPROVABLE_METHODS or not isinstance(params, dict):
-        return False
-    return not any(params.get(field) for field in BOUNDARY_ESCALATIONS)
+    return (method in AUTO_APPROVABLE_METHODS and isinstance(params, dict)
+            and declared_escalation(params) is None)
 
 
 TOOL_NAMES = {
@@ -1563,13 +1575,16 @@ class Runtime:
             if approval == "auto" and not pending.auto_approvable:
                 # Refuse before popping: the request stays pending for a human.
                 raise ValueError("This request requires a human operator; it cannot be auto-approved.")
-            del session.approvals[request_id]
+            # Record the decision and publish the resolution *before* the pending
+            # request is consumed: a failure while resolving then leaves it
+            # pending and answerable, never dropped with no decision delivered.
             session.decisions.append((pending.rpc_id, decision))
             if decision == "approve":
                 session.capture_approvals["auto-approved" if approval == "auto" else "approved"] += 1
             else:
                 session.capture_approvals["declined"] += 1
             session.emit("approvalResolved", requestId=request_id, decision=decision, approval=approval)
+            del session.approvals[request_id]
             if not session.approvals:
                 session.set_status("running")
             return {"status": session.status}

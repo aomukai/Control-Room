@@ -13,9 +13,11 @@ Run with PYTHONPATH=personal python3 -B -m unittest discover -s personal/tests.
 """
 
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+from acp_runtime import ACPRuntime
 from host import NATIVE_ROUTE, Handler
 from memories import InputError
 from native_runtime import (
@@ -173,9 +175,8 @@ class DecideGateTest(RuntimeBase):
         self.assertEqual(turn.approvals, {})
 
 
-class DecideRouteTest(RuntimeBase):
-    """The POST decide route: the source is forwarded, refused eligibility maps to
-    the boundary's 400, and the existing body shape still works."""
+class _DecideRoute(RuntimeBase):
+    """Drive the real POST decide route through the host ``Handler``."""
 
     def route(self, runtime_ref, session_id, body):
         handler = Handler.__new__(Handler)
@@ -196,6 +197,11 @@ class DecideRouteTest(RuntimeBase):
         handler.dispatch = dispatch
         handler.handle_request()
         return handler.json.call_args.args
+
+
+class DecideRouteTest(_DecideRoute):
+    """The POST decide route: the source is forwarded, refused eligibility maps to
+    the boundary's 400, and the existing body shape still works."""
 
     def pending(self, turn_id):
         turn = self.session(turn_id)
@@ -229,6 +235,90 @@ class DecideRouteTest(RuntimeBase):
         status, _ = self.route(self.runtime, turn.id,
                                {"requestId": request_id, "decision": "approve", "approval": "robot"})
         self.assertEqual(status, 400)
+
+
+class _Sent:
+    """A minimal ACP transport that records every answer the host sends."""
+
+    def __init__(self):
+        self.sent = []
+
+    def send(self, message):
+        self.sent.append(message)
+
+
+class AcpApprovalTest(_DecideRoute):
+    """The ACP / Oh My Pi approval producer over the real decide route.
+
+    The regression f2827a2 introduced: the shared ``decide`` route moved to the
+    frozen ``_Approval`` representation, but this producer still stored a bare
+    RPC id, so a decide raised ``AttributeError`` after consuming the request.
+    These drive the actual ``session/request_permission`` handler and the actual
+    HTTP decide route — never a hand-built pending approval — and prove the
+    decision reaches the waiting agent."""
+
+    def setUp(self):
+        super().setUp()
+        self.runtime = ACPRuntime(Path(self.tmp.name).resolve(), self.store, {
+            "id": "acp-test", "name": "Test ACP", "command": "/bin/true",
+            "args": [], "settings": [], "mounts": [], "env": {}})
+
+    def permission(self, turn_id, *, title="Run ls -la", **params):
+        turn = self.session(turn_id)
+        turn.started_turn, turn.thread_id = True, "thread-1"
+        server, permissions = _Sent(), {}
+        message = {"id": 7, "method": "session/request_permission",
+                   "params": {"sessionId": turn.thread_id, "toolCall": {"title": title},
+                              "options": [{"kind": "allow_once", "optionId": "allow"},
+                                          {"kind": "reject_once", "optionId": "reject"}],
+                              **params}}
+        self.runtime._request_permission(turn, server, message, permissions)
+        return turn, server, permissions
+
+    def test_the_producer_records_the_shared_approval_representation(self):
+        turn, _, permissions = self.permission("1" * 32)
+        request_id = next(iter(turn.approvals))
+        pending = turn.approvals[request_id]
+        self.assertEqual((pending.rpc_id, pending.auto_approvable), (7, True))
+        self.assertEqual(permissions, {7: {"allow_once": "allow", "reject_once": "reject"}})
+        event = [e for e in turn.events if e["type"] == "approval"][-1]
+        self.assertEqual(event["kind"], "Agent tool")
+        self.assertEqual(event["detail"], "Run ls -la")
+        self.assertIs(event["autoApprovable"], True)
+        self.assertEqual(turn.status, "approval")
+
+    def test_the_http_decide_route_resolves_and_delivers_an_acp_approval(self):
+        turn, server, permissions = self.permission("2" * 32)
+        request_id = next(iter(turn.approvals))
+        status, payload = self.route(self.runtime, turn.id,
+                                     {"requestId": request_id, "decision": "approve"})
+        self.assertEqual((status, payload), (200, {"status": "running"}))
+        self.assertNotIn(request_id, turn.approvals)
+        self.assertEqual(list(turn.decisions), [(7, "approve")])
+        self.assertTrue(any(event["type"] == "approvalResolved" and event["requestId"] == request_id
+                            and event["decision"] == "approve" and event["approval"] == "operator"
+                            for event in turn.events))
+        self.runtime._flush_decisions(turn, server, permissions)
+        self.assertEqual(server.sent, [{"id": 7, "result": {"outcome": {
+            "outcome": "selected", "optionId": "allow"}}}])
+
+    def test_a_decline_reaches_the_agent_as_a_rejection(self):
+        turn, server, permissions = self.permission("3" * 32)
+        request_id = next(iter(turn.approvals))
+        status, _ = self.route(self.runtime, turn.id, {"requestId": request_id, "decision": "decline"})
+        self.assertEqual(status, 200)
+        self.runtime._flush_decisions(turn, server, permissions)
+        self.assertEqual(server.sent, [{"id": 7, "result": {"outcome": {
+            "outcome": "selected", "optionId": "reject"}}}])
+
+    def test_an_automatic_approval_of_an_acp_request_is_gated_and_recorded(self):
+        turn, _, _ = self.permission("4" * 32)
+        request_id = next(iter(turn.approvals))
+        status, payload = self.route(self.runtime, turn.id,
+                                     {"requestId": request_id, "decision": "approve", "approval": "auto"})
+        self.assertEqual((status, payload), (200, {"status": "running"}))
+        self.assertEqual(turn.capture_approvals["auto-approved"], 1)
+        self.assertEqual(list(turn.decisions), [(7, "approve")])
 
 
 if __name__ == "__main__":
