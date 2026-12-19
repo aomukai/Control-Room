@@ -32,6 +32,7 @@ from conversations import Conversations
 from core_presets import CorePresets
 from core_registry import CoreRegistryHub, RegistryPresets, execution_digest, load_registries
 from host import CORE_REGISTRY_ROUTE, NATIVE_ROUTE, SIMPLE_CHAT_ROUTE, Handler
+from identity_bridge import card_route
 from memory_access import MemoryAccess
 from memories import InputError, Library
 from native_runtime import Runtime
@@ -231,7 +232,13 @@ class RegistryHost(TestCase):
         # its runtime is resolved against.
         self.assertEqual(card["endpoint"], self.local_endpoint["id"])
         self.assertEqual(card["runtimeId"], self.local_endpoint["id"])
-        self.assertEqual((card["registry"], card["digest"]), ("main", self.digest()))
+        # The projection carries the registry's own endpoint id beside the registry id,
+        # which is the exact route the turn identity signs and the tool proxy routes by.
+        self.assertEqual((card["registry"], card["registryEndpoint"], card["digest"]),
+                         ("main", self.main_endpoint["id"], self.digest()))
+        self.assertEqual(card_route(card), ("main", self.main_endpoint["id"]))
+        self.assertEqual(card_route(self.hub.resolve(self.shared["id"], registry="main")),
+                         ("main", self.main_endpoint["id"]))
         self.assertEqual(self.cards.list(), [])  # nothing was copied in
         self.assertEqual(self.presets.get(self.shared["id"])["id"], self.shared["id"])
         self.assertEqual(self.handler.server.library.personal_ai(), mind)
@@ -313,6 +320,8 @@ class RegistryHost(TestCase):
         self.assertEqual([card["id"] for card in self.presets.list()],
                          [mine["id"], self.shared["id"]])
         self.assertEqual(self.presets.get(mine["id"])["name"], "Mine")
+        # A personal card carries no registry route, so its turn identity stays unrouted.
+        self.assertIsNone(card_route(self.presets.get(mine["id"])))
         self.assertEqual(self.presets.rename(mine["id"], "Renamed")["name"], "Renamed")
         with self.assertRaises(KeyError):
             self.cards.get(self.shared["id"])  # never copied into the personal store

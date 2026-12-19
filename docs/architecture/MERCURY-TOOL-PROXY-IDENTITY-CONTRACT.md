@@ -7,8 +7,10 @@ its wiring in `personal/acp_runtime.py` (`ACPRuntime._identity_bridge`,
 `_redirect_card_provider`) and `personal/native_runtime.py` (`_Session.identity_bridge`),
 covered by `personal/tests/test_conversation_identity.py`.
 
-Nothing in a Mercury checkout was read or changed. The Mercury-side verification
-is a documented contract, not a test run in this repository.
+The Mercury-side verification of this contract is documented here; its
+implementation lives in the Mercury checkout (`mercury/identity.py`,
+`mercury/core_routes.py`, `mercury/proxy.py`, and
+`docs/mercury/IDENTITY.md`), which is tested there, not in this repository.
 
 ## Why the identity exists
 
@@ -39,10 +41,15 @@ The bridge adds exactly these headers to every forwarded request:
 | `X-Control-Room-Conversation` | The admitted conversation id. |
 | `X-Control-Room-Turn` | The admitted turn id (the native session id). |
 | `X-Control-Room-Issued` | Unix seconds at issuance, as decimal digits. |
+| `X-Control-Room-Core-Registry` | The trusted core registry id to route by, or empty for a personal card. |
+| `X-Control-Room-Core-Endpoint` | That registry's own endpoint id to route by, or empty for a personal card. |
 | `X-Control-Room-Signature` | Lowercase hex HMAC-SHA256 (see below). |
 
-All four identity fields and the signature are always present together. There is
-no partially-signed form. The bridge **drops** every inbound header whose name
+All six identity fields and the signature are always present together, including
+both core-route fields — they are sent **even when empty** (a personal card),
+so an empty pair is a version 2 claim and never the version 1 five-header form.
+There is no partially-signed form, and one core-route field without the other is
+refused. The bridge **drops** every inbound header whose name
 starts with `x-control-room-`, plus the capability, `Authorization`, `Host`,
 `x-forwarded-*`, `Forwarded` and the hop-by-hop set, before forwarding — an
 identity that arrives from the sandbox never reaches the endpoint. The bridge
@@ -55,12 +62,17 @@ to the bridge as `Authorization: Bearer <capability>`, proven with
 ## Canonical string and signature
 
 ```
-control-room-identity:<version>:<mycelium>:<conversation>:<turn>:<issued>
+control-room-identity:<version>:<mycelium>:<conversation>:<turn>:<issued>:<registry>:<endpoint>
 ```
 
-- `version` is `1` (`IDENTITY_VERSION`).
-- The four fields are the header values, verbatim.
+- `version` is `2` (`IDENTITY_VERSION`).
+- The fields are the header values, verbatim; `<registry>` and `<endpoint>` are
+  `[A-Za-z0-9_.-]{0,64}`, both empty for a personal card, both non-empty for a
+  routed turn.
 - The string is encoded ASCII.
+- Version `1` — the five headers without the core-route fields — is **no longer
+  accepted**: the proxy refuses it `401` naming the required version, so an
+  un-upgraded Control Room fails explicitly instead of running unrouted.
 
 The signature is:
 
@@ -73,6 +85,27 @@ proxy already authenticates the installation with, and the only secret shared
 between Control Room and the proxy. The signing shape mirrors
 `pairing.Pairing.sign` (colon-separated, purpose-prefixed data; `hmac.digest`
 SHA-256, hex).
+
+## Core registry route
+
+A core card resolved from a trusted core registry keeps its real upstream while
+its turn runs through a loopback tool proxy: the host does not duplicate the
+registry's credentials, it tells the proxy which registry endpoint the turn
+belongs to. The route is `(registry id, that registry's endpoint id)` and is
+carried **only to a loopback intermediary** — a remote endpoint is the
+destination itself, so no internal registry id ever leaves the machine.
+
+The proxy resolves `base_url` + `api_key` from that registry's own read-only
+provider store (`<data_root>/openai-compatible.json`) and posts the turn there.
+A named route that does not resolve — unknown registry or endpoint, an unreadable
+or malformed store, a missing base URL or key, an unusable URL, or a route back
+to the proxy's own port — is an explicit `502` that **never** falls back to the
+default upstream. Both route fields empty selects the default upstream, as does a
+request with no identity claim at all.
+
+A registry card behind a loopback proxy whose identity cannot be issued (its
+endpoint bearer is unavailable) fails the turn explicitly rather than running
+unrouted.
 
 **Keying rule.** The signature is keyed by the endpoint bearer and nothing else.
 A card with no bearer (`auth: none`, keyless) has no shared secret to sign with
@@ -98,7 +131,7 @@ turns: they never enter the bridge and carry no identity headers.
 
 The proxy verifies before it trusts any field. It **MUST reject**:
 
-1. **Unsigned identity** — any of the four identity headers present without
+1. **Unsigned identity** — any identity header present without
    `X-Control-Room-Signature`, or a signature that does not verify.
 2. **Bad signature** — recomputed HMAC-SHA256 over the canonical string (with the
    header values as received) does not equal `X-Control-Room-Signature`. Compare
@@ -113,11 +146,16 @@ The proxy verifies before it trusts any field. It **MUST reject**:
 6. **Stale or malformed fields** — a missing/blank field, a field that is not
    `[A-Za-z0-9_-]{1,128}`, a non-digit `X-Control-Room-Issued`, or an `Issued`
    outside the accepted clock window.
+7. **Version 1 claim** — the five original headers with neither core-route
+   header. The proxy answers `401` naming version 2, so an un-upgraded host fails
+   explicitly instead of being routed to the default upstream.
+8. **Incomplete or malformed route** — only one of the two core-route fields
+   named (empty values count as named), or a value outside `[A-Za-z0-9_.-]{0,64}`.
 
 A request that carries no identity headers at all is **not** an identity claim:
 a keyless endpoint still accepts its direct route. The proxy treats the identity
 headers as an assertion that must verify, not as optional metadata — presenting
-any of them obliges the sender to satisfy rules 1–6.
+any of them obliges the sender to satisfy rules 1–8.
 
 ## Boundary guarantees (host side)
 
