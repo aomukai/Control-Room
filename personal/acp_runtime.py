@@ -799,6 +799,7 @@ class ACPRuntime(Runtime):
         profile.mkdir(parents=True, mode=0o700, exist_ok=True)
         settings = [*self.config["settings"], *self.config["mounts"]]
         env = {"HOME": "/profile", "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", **self.config["env"]}
+        from identity_bridge import card_route
         if self.config.get("subscription"):
             from plan_proxy import PlanProxy
             from omp_catalog import KEY_ENV
@@ -819,7 +820,12 @@ class ACPRuntime(Runtime):
                                        "maxTokens": 8192, **thinking}],
                                      "control-plan/" + session.model)
             settings.extend((Path(source), target) for target, source in files.items())
-        elif session.profile == CONVERSATION_PROFILE:
+        elif session.profile == CONVERSATION_PROFILE or card_route(self.config) is not None:
+            # A conversation turn always carries its own identity. An IDE turn
+            # carries one whenever its card was resolved from a trusted registry:
+            # that turn must reach the card's real upstream through the local tool
+            # proxy, and without the signed route the proxy silently falls back to
+            # its own default upstream. A personal card keeps the direct endpoint.
             self._identity_bridge(session, settings, env)
         # The declared extra mounts (shared, read-only host directories such as
         # the .NET toolchain cache) and their environment redirections are

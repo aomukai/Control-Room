@@ -355,6 +355,50 @@ class ConversationIdentity(TestCase):
         self.assertIsNone(session.identity_bridge)
         self.assertNotIn(ib.CAPABILITY_ENV, env)
 
+    def registry_card(self, base_url):
+        """A card resolved from a trusted registry, behind its local proxy."""
+        provider = self.providers.configure({'name': 'Mercury Upstream', 'baseUrl': base_url,
+                                             'apiKey': KEY})
+        return provider['id'], self.agents.card_runtime({
+            'id': 'c' * 32, 'name': 'Mercury Agentic', 'endpoint': provider['id'],
+            'model': 'qwen4-35b-a3b', 'cli': 'oh-my-pi', 'registry': ROUTE[0],
+            'registryEndpoint': ROUTE[1], 'registryDestination': DESTINATION})
+
+    def ide_session(self):
+        return SimpleNamespace(profile='ide', conversation='ide-profile', path=str(self.path),
+                               workspace=None, grant=None, mycelium=SCOPE, id='turn-ide-1',
+                               recall_server=None, rollover_enabled=False, recall_enabled=False,
+                               identity_bridge=None)
+
+    def test_an_ide_turn_on_a_registry_card_is_routed_and_withholds_the_key(self):
+        # An IDE turn names a workspace, so it is not the conversation profile;
+        # it must still be routed whenever its card carries a registry route, or
+        # the proxy silently falls back to its own default upstream.
+        endpoint, agent = self.registry_card('http://127.0.0.1:8878/v1')
+        session = self.ide_session()
+        env, files = self.launch(agent, session)
+        bridge = session.identity_bridge
+        self.addCleanup(bridge.close)
+        provider = files['/profile/.omp/agent/models.yml']['providers'][endpoint]
+        self.assertEqual(provider['baseUrl'], bridge.base_url)
+        self.assertEqual(provider['apiKey'], ib.CAPABILITY_ENV)
+        self.assertEqual(env[ib.CAPABILITY_ENV], bridge.capability)
+        key = agent.config['env'][KEY_ENV]
+        self.assertNotIn(KEY_ENV, env)
+        self.assertNotIn(key, env.values())
+        self.assertNotIn(key, json.dumps(files['/profile/.omp/agent/models.yml']))
+        headers = bridge.identity_headers()
+        self.assertEqual((headers[ib.REGISTRY_HEADER], headers[ib.ENDPOINT_HEADER]), ROUTE)
+        self.assertEqual(headers[ib.DESTINATION_HEADER], DESTINATION)
+        self.assertTrue(identity_matches(headers, KEY, SCOPE, 'ide-profile', 'turn-ide-1'))
+
+    def test_an_ide_turn_on_a_registry_card_behind_a_remote_endpoint_fails_closed(self):
+        # A registry card bound to a remote endpoint has no local proxy to route
+        # through: the turn fails closed instead of running unrouted.
+        _, agent = self.registry_card('https://example.invalid/v1')
+        with self.assertRaises(ValueError):
+            self.launch(agent, self.ide_session())
+
 
 class CoreRouteIdentityTest(TestCase):
     """The registry route a turn carries to a local intermediary.
