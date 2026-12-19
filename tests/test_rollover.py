@@ -1,6 +1,7 @@
 """Run with PYTHONPATH=personal python -m unittest discover -s tests."""
 
 from collections import deque
+from contextlib import closing
 import os
 from pathlib import Path
 import sqlite3
@@ -140,7 +141,7 @@ class HostContinuationTest(unittest.TestCase):
         self.project.mkdir()
         self.workspace_path = str(self.project.resolve())
         self.identity = {'id': self.MIND, 'name': 'Mind'}
-        with sqlite3.connect(self.data / 'acp-card.sqlite3') as db:
+        with closing(sqlite3.connect(self.data / 'acp-card.sqlite3')) as db, db:
             ACPRuntime._initialize_db(db)
             db.execute('INSERT INTO conversations(id, mycelium, workspace, path, thread_id) '
                        'VALUES (?, ?, ?, ?, NULL)',
