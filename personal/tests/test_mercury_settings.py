@@ -24,7 +24,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import mercury_settings
-from host import MERCURY_SETTINGS_ROUTE, Handler
+from host import AGENTIC_CORE_ROUTE, MERCURY_SETTINGS_ROUTE, Handler
 from memories import InputError, Library
 from pairing import Pairing
 
@@ -320,6 +320,137 @@ class HostModeTest(unittest.TestCase):
             self.assertTrue(handler.configuration("/api/personal-ai"))
             handler.server.library.rename_personal_ai.assert_called_once_with("Vesta")
             self.assertEqual(handler.json.call_args.args, (200, {"mind": renamed}))
+
+
+class AgenticCoreTest(unittest.TestCase):
+    """The Agentic (Mercury local) core: the read-only route and the IDE binding.
+
+    Mercury owns the selection; the trusted registry owns the definition. A new
+    IDE turn in personal mode runs the resolved core whatever the tab still sent,
+    and an unset or unavailable core is refused rather than substituted."""
+
+    def pairing(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return Pairing.start(tmp.name, 8877)
+
+    def handler(self, dashboard=True, registry=None, command="GET"):
+        handler = Handler.__new__(Handler)
+        handler.command = command
+        handler.json = Mock()
+        handler.body = Mock(return_value={})
+        handler.server = SimpleNamespace(personal_dashboard=dashboard, pairing=self.pairing(),
+                                         core_registry=registry if registry is not None else Mock())
+        return handler
+
+    def proxy(self, body, status=200):
+        """A loopback Mercury advertising the given /settings/cores body."""
+        proxy = FakeMercury(status=status, body=body)
+        self.addCleanup(proxy.close)
+        patcher = patch.dict(os.environ, {"CONTROL_ROOM_MERCURY_PROXY": proxy.url})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return proxy
+
+    @staticmethod
+    def cores(local):
+        return {"scopes": {"conversation": {"selected_id": None, "cards": []}, "local": local}}
+
+    LOCAL = {"selected_id": "l1", "cards": [{"id": "l1", "name": "Local agent"}]}
+
+    def test_the_route_is_personal_get_only(self):
+        with self.assertRaises(KeyError):
+            self.handler(dashboard=False).configuration(AGENTIC_CORE_ROUTE)
+        with self.assertRaises(KeyError):
+            self.handler(command="POST").configuration(AGENTIC_CORE_ROUTE)
+
+    def test_the_route_publishes_the_core_this_host_would_run(self):
+        self.proxy(self.cores(self.LOCAL))
+        registry = Mock()
+        registry.resolve.return_value = {"id": "l1", "name": "Local agent", "cli": "oh-my-pi"}
+        handler = self.handler(registry=registry)
+        self.assertTrue(handler.configuration(AGENTIC_CORE_ROUTE))
+        registry.resolve.assert_called_once_with("l1")
+        self.assertEqual(handler.json.call_args.args,
+                         (200, {"state": "ready", "core": registry.resolve.return_value, "reason": None}))
+
+    def test_the_route_is_502_when_mercury_is_unreachable(self):
+        with patch.dict(os.environ,
+                        {"CONTROL_ROOM_MERCURY_PROXY": f"http://127.0.0.1:{closed_port()}"}):
+            handler = self.handler()
+            self.assertTrue(handler.configuration(AGENTIC_CORE_ROUTE))
+        status, payload = handler.json.call_args.args
+        self.assertEqual(status, 502)
+        self.assertIn("Mercury settings are unavailable", payload["error"])
+
+    def test_the_route_is_502_when_mercury_refuses(self):
+        self.proxy({"error": {"type": "mercury_proxy_error", "message": "not the dashboard"}}, status=403)
+        handler = self.handler()
+        self.assertTrue(handler.configuration(AGENTIC_CORE_ROUTE))
+        self.assertEqual(handler.json.call_args.args, (502, {"error": "not the dashboard"}))
+
+    def test_an_unset_core_reads_as_a_clear_refusal(self):
+        handler = self.handler()
+        state = handler.agentic_core_state(self.cores({"cards": []}))
+        self.assertEqual(state["state"], "unset")
+        self.assertIsNone(state["core"])
+        self.assertIn("No agentic core is selected", state["reason"])
+
+    def test_a_selection_mercury_excludes_names_its_reason(self):
+        reason = "provider chatgpt-plan is not available for the local core"
+        handler = self.handler()
+        state = handler.agentic_core_state(
+            self.cores({"selected_id": "l1", "cards": [], "excluded": [{"id": "l1", "reason": reason}]}))
+        self.assertEqual(state, {"state": "unavailable", "core": None, "reason": reason})
+
+    def test_a_missing_definition_is_unavailable_not_replaced(self):
+        handler = self.handler()
+        state = handler.agentic_core_state(self.cores({"selected_id": "gone", "cards": []}))
+        self.assertEqual(state["state"], "unavailable")
+        self.assertIn("not available on this host", state["reason"])
+
+    def test_a_registry_refusal_is_unavailable_with_its_reason(self):
+        registry = Mock()
+        registry.resolve.side_effect = InputError("That core is not offered here.")
+        handler = self.handler(registry=registry)
+        state = handler.agentic_core_state(self.cores(self.LOCAL))
+        self.assertEqual(state, {"state": "unavailable", "core": None,
+                                 "reason": "That core is not offered here."})
+
+    def test_no_preset_is_produced_without_a_ready_core(self):
+        self.proxy(self.cores({"cards": []}))
+        handler = self.handler()
+        with self.assertRaises(InputError) as raised:
+            handler.agentic_preset()
+        self.assertIn("No agentic core is selected", str(raised.exception))
+
+    def test_a_new_ide_turn_resolves_the_agentic_core_and_drops_core_fields(self):
+        self.proxy(self.cores(self.LOCAL))
+        registry = Mock()
+        registry.resolve.return_value = {"id": "l1", "cli": "oh-my-pi", "runtimeId": "omp"}
+        handler = self.handler(registry=registry)
+        data = {"workspaceId": "w1", "runtimeId": "codex", "provider": "chatgpt-plan",
+                "model": "gpt-5", "effort": "high", "presetId": "p9", "question": "hi"}
+        reference, body = handler.agentic_reference(data, None)
+        self.assertEqual(reference, registry.resolve.return_value)
+        self.assertEqual(body, {"workspaceId": "w1", "question": "hi"})
+        registry.resolve.assert_called_once_with("l1")
+        # A follow-up (no resumeFrom) is the same kind of turn: still the Agentic core.
+        handler.agentic_reference({"workspaceId": "w1", "conversationId": "c1"}, None)
+        self.assertEqual(registry.resolve.call_count, 2)
+
+    def test_a_bound_or_non_workspace_turn_keeps_its_reference(self):
+        registry = Mock()
+        handler = self.handler(registry=registry)
+        bound = {"id": "p9", "cli": "codex"}
+        for data, reference in (
+            ({"workspaceId": "w1", "resumeFrom": "c1"}, None),
+            ({"workspaceId": "w1", "resumeFrom": {"checkpoint": "c1"}}, None),
+            ({"workspaceId": None, "runtimeId": "codex"}, None),
+            ({"workspaceId": "w1", "runtimeId": "codex"}, bound),
+        ):
+            self.assertEqual(handler.agentic_reference(dict(data), reference), (reference, data))
+        registry.resolve.assert_not_called()
 
 
 class RenameMindTest(unittest.TestCase):

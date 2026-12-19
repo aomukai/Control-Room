@@ -60,6 +60,10 @@ SIMPLE_CHAT_ROUTE = re.compile(
 # loopback tool proxy Mercury already runs, authenticated by the browser session
 # cookie this host forwards verbatim.
 MERCURY_SETTINGS_ROUTE = re.compile(r"/api/mercury-settings/(cores|select)")
+# The Agentic (local) core a personal-dashboard IDE turn runs on: the core
+# fields a tab may still send, which the host deliberately ignores for one.
+AGENTIC_CORE_ROUTE = "/api/agentic-core"
+IDE_CORE_FIELDS = ("runtimeId", "provider", "model", "effort", "presetId")
 # In personal-dashboard mode the main Control Room owns everything that defines
 # a mind's execution, so this host refuses these writes (their reads stay open).
 DASHBOARD_WRITES = (
@@ -385,9 +389,87 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.json(status, payload)
 
+    # ---- Agentic (Mercury local) core ----------------------------------------
+
+    def agentic_cores(self):
+        """Mercury's core directory, over the same loopback bridge the dashboard uses.
+
+        Unreachable or refused Mercury is a RuntimeError: the dashboard route
+        answers 502 and a turn is refused — this host never substitutes another
+        core for the one the operator selected."""
+        import mercury_settings
+        pairing = self.server.pairing
+        cookie = f"{pairing.cookie_name}={pairing.session}"
+        try:
+            status, payload = mercury_settings.cores(mercury_settings.base_url(), cookie, pairing.host)
+        except (OSError, HTTPException) as error:
+            raise RuntimeError(f"Mercury settings are unavailable: {error}") from None
+        if status != 200:
+            message = payload.get("error") if isinstance(payload, dict) else None
+            if isinstance(message, dict):
+                message = message.get("message") or message.get("type")
+            raise RuntimeError(message or f"Mercury settings answered HTTP {status}.")
+        return payload
+
+    def agentic_core_state(self, payload=None):
+        """Mercury's selected local (Agentic) core, resolved as this host would run it.
+
+        The selection is Mercury's; the definition is the trusted registry's, so a
+        core that no longer exists, changed or cannot be bound on this host is
+        reported unavailable rather than silently replaced."""
+        payload = self.agentic_cores() if payload is None else payload
+        data = (payload.get("scopes") or {}).get("local") or {}
+        selected = data.get("selected_id")
+        if not selected:
+            return {"state": "unset", "core": None,
+                    "reason": "No agentic core is selected. Choose one in Control Room settings."}
+        excluded = next((row.get("reason") for row in data.get("excluded") or ()
+                         if row.get("id") == selected), None)
+        card = next((row for row in data.get("cards") or () if row.get("id") == selected), None)
+        if card is None:
+            return {"state": "unavailable", "core": None,
+                    "reason": excluded or "The selected agentic core is not available on this host."}
+        try:
+            resolved = self.server.core_registry.resolve(selected)
+        except InputError as error:
+            return {"state": "unavailable", "core": None, "reason": str(error)}
+        return {"state": "ready", "core": resolved, "reason": None}
+
+    def agentic_preset(self):
+        """The core a new personal-dashboard IDE turn must run on, or a clear refusal."""
+        state = self.agentic_core_state()
+        if state["state"] != "ready":
+            raise InputError(state["reason"])
+        return state["core"]
+
+    def agentic_reference(self, data, reference):
+        """The core a personal-dashboard IDE turn runs on, and the body to use.
+
+        Mercury owns the dashboard's Agentic core, so an IDE turn that names no
+        registry core and continues no checkpoint runs on Mercury's current
+        selection, whatever core fields the tab still sent. Unset or unavailable
+        is refused here; there is no fallback to a CLI default."""
+        if (reference is not None or data.get("workspaceId") is None
+                or data.get("resumeFrom") is not None):
+            return reference, data
+        resolved = self.agentic_preset()
+        return resolved, {key: value for key, value in data.items() if key not in IDE_CORE_FIELDS}
+
     def configuration(self, path):
         if getattr(self.server, "personal_dashboard", False) and self.dashboard_write(path):
             self.json(403, {"error": DASHBOARD_WRITE_ERROR})
+            return True
+        if path == AGENTIC_CORE_ROUTE:
+            # Personal-dashboard only: Mercury owns the core definitions, so the
+            # host publishes the one core it would run rather than a catalog.
+            if self.command != "GET" or not getattr(self.server, "personal_dashboard", False):
+                raise KeyError(path)
+            try:
+                state = self.agentic_core_state()
+            except RuntimeError as error:
+                self.json(502, {"error": str(error)})
+            else:
+                self.json(200, state)
             return True
         if path == "/api/host-mode":
             if self.command != "GET":
@@ -737,7 +819,12 @@ class Handler(BaseHTTPRequestHandler):
             if workspace_id is not None:
                 workspace_id = clean_text(workspace_id, label="Workspace ID", max_bytes=128)
             workspace_path = self.server.workspaces.root(workspace_id) if workspace_id is not None else None
-            runtime_id, config = self.native_configuration(mycelium_id, data, self.core_reference(data))
+            reference = self.core_reference(data)
+            if action == "start" and getattr(self.server, "personal_dashboard", False):
+                # Mercury owns the Agentic core the IDE runs on; the tab has no
+                # IDE core selector to name one from.
+                reference, data = self.agentic_reference(data, reference)
+            runtime_id, config = self.native_configuration(mycelium_id, data, reference)
             if action == "history":
                 chats = self.server.agents.history(runtime_id, mycelium_id, workspace_id, workspace_path, **config)
                 self.json(200, {"conversations": chats})

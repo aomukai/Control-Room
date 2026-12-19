@@ -35,6 +35,7 @@ function fixture() {
     window: { activeCorePreset: () => ({ id: 'other' }) },
     activeView: { id: 'mind', base: '/api/mycelia/mind' },
     nativeView: null,
+    nativeMode: 'chat-workbench',
     mode: 'files-view',
     feed: { count: 0, tasks: [] },
     state: { conversationId: null, turns: [] },
@@ -145,6 +146,85 @@ test('a task opens its own workspace, core and conversation without cancelling a
   assert.equal(opened.conversationId, 'c9');
   assert.equal(opened.needsTranscript, true);
   assert.equal(ctx.element('active-tasks-panel').open, false);
+});
+
+test('a live task names its own core in the read-only IDE readout', async () => {
+  const ctx = fixture();
+  ctx.nativeMode = 'files-view';
+  const seen = [];
+  ctx.window.corePresetById = (id) => (id === 'p1' ? { id: 'p1', name: 'Local agent' } : null);
+  ctx.window.personalDashboard = { isPersonal: () => true, setRunningCore: (name) => seen.push(name) };
+  ctx.state.conversationId = 'c1';
+  ctx.feed = { count: 1, tasks: [{ id: 'a', conversationId: 'c1', workspaceId: 'w1', presetId: 'p1', runtimeId: 'omp', states: ['running'] }] };
+  await ctx.loadActiveTasks();
+  assert.equal(seen.at(-1), 'Local agent');
+  // A task bound to a core the catalog no longer names still reads as its runtime.
+  ctx.feed = { count: 1, tasks: [{ id: 'a', conversationId: 'c1', workspaceId: 'w1', presetId: 'gone', runtimeId: 'omp-x', states: ['running'] }] };
+  await ctx.loadActiveTasks();
+  assert.equal(seen.at(-1), 'omp-x');
+  // With no task and no live turn there is no running core to name.
+  ctx.feed = { count: 0, tasks: [] };
+  await ctx.loadActiveTasks();
+  assert.equal(seen.at(-1), null);
+});
+
+test('the readout is inert outside the personal IDE surface', async () => {
+  const ctx = fixture();
+  const seen = [];
+  ctx.state.conversationId = 'c1';
+  ctx.feed = { count: 1, tasks: [{ id: 'a', conversationId: 'c1', workspaceId: 'w1', presetId: 'p1', states: ['running'] }] };
+  ctx.window.personalDashboard = { isPersonal: () => true, setRunningCore: (name) => seen.push(name) };
+  await ctx.loadActiveTasks();
+  assert.deepEqual(seen, [null], 'chat-workbench has no IDE core readout');
+  ctx.nativeMode = 'files-view';
+  ctx.window.personalDashboard.isPersonal = () => false;
+  await ctx.loadActiveTasks();
+  assert.deepEqual(seen, [null, null], 'standard mode keeps its own selector');
+});
+
+test('the personal dashboard refuses the IDE agent with no agentic core', () => {
+  const ctx = fixture();
+  ctx.nativeMode = 'files-view';
+  ctx.window.personalDashboard = {
+    isPersonal: () => true,
+    agenticState: () => ({ state: 'unset', reason: 'No agentic core is selected.' }),
+  };
+  assert.equal(ctx.agenticMissing(), 'No agentic core is selected.');
+  ctx.window.personalDashboard.agenticState = () => ({ state: 'unavailable', reason: 'Mercury settings are unavailable: refused' });
+  assert.equal(ctx.agenticMissing(), 'Mercury settings are unavailable: refused');
+  ctx.window.personalDashboard.agenticState = () => ({ state: 'ready', reason: null, core: { id: 'l1' } });
+  assert.equal(ctx.agenticMissing(), '');
+  ctx.window.personalDashboard.agenticState = () => ({ state: 'unknown', reason: null });
+  assert.equal(ctx.agenticMissing(), '');
+  ctx.nativeMode = 'chat-workbench';
+  ctx.window.personalDashboard.agenticState = () => ({ state: 'unset', reason: 'No agentic core is selected.' });
+  assert.equal(ctx.agenticMissing(), '');
+  ctx.nativeMode = 'files-view';
+  delete ctx.window.personalDashboard;
+  assert.equal(ctx.agenticMissing(), '');
+});
+
+test('personal mode opens a task without touching the core-card select', async () => {
+  const ctx = fixture();
+  ctx.nativeMode = 'files-view';
+  ctx.window.personalDashboard = { isPersonal: () => true, setRunningCore: () => {} };
+  ctx.window.activeCorePreset = () => { throw new Error('personal mode must not adopt a core'); };
+  const workspace = ctx.element('workspace-select');
+  workspace.options = [{ value: 'w1' }];
+  workspace.value = 'w1';
+  const cards = ctx.element('core-preset-select');
+  cards.options = [{ value: 'p1' }];
+  cards.value = 'p2';
+  ctx.nativeView = { key: 'card', workspaceId: 'w1', runtimeId: 'mercury', presetId: 'p1' };
+  await ctx.openActiveTask({
+    id: 'a', conversationId: 'c9', workspaceId: 'w1', presetId: 'p9', runtimeId: 'codex',
+    title: 'Fix the parser', states: ['running'],
+  });
+  assert.deepEqual(ctx.calls, ['scope']);
+  assert.equal(cards.value, 'p2');
+  assert.deepEqual(cards.events, []);
+  assert.equal(ctx.nativeStates.get('card').conversationId, 'c9');
+  assert.equal(ctx.nativeStates.get('card').needsTranscript, true);
 });
 
 test('a task already open in its own conversation is not re-bound', async () => {

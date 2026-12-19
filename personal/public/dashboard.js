@@ -34,6 +34,13 @@
   let coresPayload = null;
   let coreCardMenuElement = null;
   let dismissWired = false;
+  // Mercury owns the IDE's Agentic (local) core. The host publishes the one core
+  // it would run (GET /api/agentic-core) so the dashboard can name it instead of
+  // offering a selector. "unknown" means it has not been read yet.
+  const AGENTIC_CORE_URL = "/api/agentic-core";
+  let agentic = { state: "unknown", reason: null, core: null };
+  // Name of the core a live task is bound to, or null when none is active.
+  let runningCore = null;
 
   const element = (id) => document.getElementById(id);
 
@@ -115,6 +122,59 @@
     return fallback;
   }
 
+  // ---- Agentic (IDE) core --------------------------------------------------
+
+  function agenticState() {
+    return agentic;
+  }
+
+  // The registry id of the core a new IDE turn would use, or "" when the host
+  // reports none. presets.js matches it against the card catalog it already has.
+  function agenticCoreId() {
+    return agentic.state === "ready" ? agentic.core?.id || "" : "";
+  }
+
+  function setAgentic(next) {
+    agentic = { state: next?.state || "unknown", reason: next?.reason || null, core: next?.core || null };
+    renderAgenticReadout();
+    if (typeof document.dispatchEvent === "function" && typeof CustomEvent === "function") {
+      document.dispatchEvent(new CustomEvent("agentic-core-change"));
+    }
+  }
+
+  // Read-only text in place of the IDE's core selector: the core a live task is
+  // bound to, else the Agentic core a new turn would use, else why neither is
+  // available. The failure state is styled, never silently blank.
+  function renderAgenticReadout(readout = element("ide-core-readout")) {
+    if (!readout) return;
+    readout.textContent = runningCore
+      || (agentic.state === "ready" ? agentic.core?.name : "")
+      || agentic.reason || "";
+    readout.classList?.toggle?.("is-error", !runningCore && agentic.state !== "ready" && agentic.state !== "unknown");
+  }
+
+  function setRunningCore(name) {
+    if (name === runningCore) return;
+    runningCore = name || null;
+    renderAgenticReadout();
+  }
+
+  // Ask the host which core a new IDE turn would run. Mercury unreachable or the
+  // selection gone is "unavailable" with the host's reason: there is no local
+  // fallback, so the dashboard must be able to say the IDE agent cannot start.
+  async function refreshAgenticCore() {
+    if (!isPersonal()) return agentic;
+    try {
+      const response = await fetch(AGENTIC_CORE_URL, { cache: "no-store" });
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !data) throw new Error(errorMessage(data, `Agentic core unavailable (HTTP ${response.status}).`));
+      setAgentic(data);
+    } catch (error) {
+      setAgentic({ state: "unavailable", reason: error.message, core: null });
+    }
+    return agentic;
+  }
+
   async function loadCores() {
     showCoreError();
     try {
@@ -157,6 +217,7 @@
     select.disabled = true;
     try {
       await selectCore(scope, coreId);
+      await refreshAgenticCore();
     } catch (error) {
       select.value = previous;
       showCoreError(error.message);
@@ -213,6 +274,7 @@
     try {
       await selectCore(scope, cardId);
       renderCoreSelects();
+      await refreshAgenticCore();
     } catch (error) {
       showCoreError(error.message);
     }
@@ -275,6 +337,7 @@
     wireCoreCardMenuDismiss();
     wireCoreSelects();
     await loadCores();
+    await refreshAgenticCore();
   }
 
   window.personalDashboard = {
@@ -287,6 +350,11 @@
     renderCoreSelects,
     changeCoreSelection,
     selectCore,
+    agenticState,
+    agenticCoreId,
+    refreshAgenticCore,
+    renderAgenticReadout,
+    setRunningCore,
     coreCardMenuItems,
     closeCoreCardMenu,
     // presets.js calls this from the card contextmenu handler.

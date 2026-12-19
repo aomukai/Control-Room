@@ -362,6 +362,16 @@
 }
 .personal-dashboard .core-card-menu-item:hover { background: var(--field); }
 .personal-dashboard .core-card-menu-item[aria-checked="true"] { color: var(--accent-color); }
+.personal-dashboard .ide-core-readout {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--text-bright);
+  font-size: .8rem;
+}
+.personal-dashboard .ide-core-readout.is-error { color: var(--error); }
 .personal-dashboard .core-card-menu-item.is-disabled,
 .personal-dashboard .core-card-menu-item[aria-disabled="true"] {
   color: var(--muted, #b5b5b5);

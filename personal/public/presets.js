@@ -300,6 +300,14 @@
   }
 
   function preference(surfaceName) {
+    // On the personal dashboard the IDE runs Mercury's Agentic core only: the
+    // separate selector is gone, so the preference is whatever the host
+    // published rather than a per-browser remembered assignment.
+    if (surfaceName === "files-view" && window.personalDashboard?.isPersonal?.()) {
+      const id = window.personalDashboard.agenticCoreId?.();
+      const preset = id ? presets.find((row) => row.id === id) : null;
+      return preset && preset.cli ? preset : null;
+    }
     if (!(surfaceName in selected)) {
       try {
         selected[surfaceName] = sessionStorage.getItem(storageKey(surfaceName));
@@ -317,9 +325,13 @@
   }
 
   window.activeCorePreset = preference;
+  window.corePresetById = (id) => presets.find((preset) => preset.id === id) || null;
 
   function savePreference(surfaceName, id) {
     selected[surfaceName] = id;
+    // The personal dashboard has no selector to remember; its IDE core is the
+    // host's, not a per-browser choice.
+    if (surfaceName === "files-view" && window.personalDashboard?.isPersonal?.()) return;
     try {
       sessionStorage.setItem(storageKey(surfaceName), id);
     } catch {
@@ -444,9 +456,19 @@
   }
 
   function renderIdeCore() {
+    // The personal dashboard removes the IDE's own core selector: the running
+    // core (or why there is none) is read-only text beside the active tasks.
+    const personal = Boolean(window.personalDashboard?.isPersonal?.());
+    const filesView = surface() === "files-view";
+    const readout = element("ide-core-readout");
+    ideCard.hidden = personal || !filesView;
+    if (readout) {
+      readout.hidden = !(personal && filesView);
+      if (!readout.hidden) window.personalDashboard?.renderAgenticReadout?.(readout);
+    }
+    if (personal || ideCard.hidden) return;
     const current = preference(surface());
-    ideCard.hidden = surface() !== "files-view";
-    if (!ideCard.hidden) {
+    if (filesView) {
       const cards = document.createElement("optgroup");
       cards.label = "Saved cores";
       cards.append(...presets.map((preset) => {
@@ -1312,7 +1334,11 @@
     }
   }
   window.refreshIdeCore = renderIdeCore;
+  // The dashboard publishes the Agentic core as it changes (a header select, the
+  // card menu, or a task binding); the IDE's read-only text follows it.
+  document.addEventListener("agentic-core-change", renderIdeCore);
   ideCard.addEventListener("change", () => {
+    if (window.personalDashboard?.isPersonal?.()) return;
     if (ideCard.value) choosePreset(ideCard.value);
   });
   selector.addEventListener("change", () => choosePreset(selector.value));

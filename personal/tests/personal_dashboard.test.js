@@ -86,11 +86,17 @@ const CORES = {
 
 const freshCores = () => JSON.parse(JSON.stringify(CORES));
 
-async function startPersonal(ctx) {
+// The one core the host would run for an IDE turn in personal mode.
+const AGENTIC = { state: 'ready', reason: null, core: { id: 'l1', name: 'Local agent', cli: 'oh-my-pi' } };
+
+async function startPersonal(ctx, agentic = AGENTIC) {
   ctx.responses['/api/host-mode'] = { body: { mode: 'personal' } };
   ctx.responses['/api/mercury-settings/cores'] = { body: freshCores() };
+  ctx.responses['/api/agentic-core'] = { body: agentic };
   await ctx.pd.start();
 }
+
+const readout = (ctx) => ctx.document.getElementById('ide-core-readout');
 
 test('personal mode hides the lifecycle controls and marks the body', async () => {
   const ctx = fixture();
@@ -120,6 +126,62 @@ test('standard mode leaves the existing controls alone and loads no cores', asyn
   assert.equal(ctx.document.getElementById('core-preset-form').hidden, false);
   assert.equal(ctx.document.getElementById('core-selects').hidden, true);
   assert.equal(ctx.requests.some(({ url }) => url === '/api/mercury-settings/cores'), false);
+  assert.equal(ctx.requests.some(({ url }) => url === '/api/agentic-core'), false);
+});
+
+test('the Agentic core the host would run is published as read-only text', async () => {
+  const ctx = fixture();
+  await startPersonal(ctx);
+  const state = ctx.pd.agenticState();
+  assert.equal(state.state, 'ready');
+  assert.equal(state.reason, null);
+  assert.equal(state.core.id, 'l1');
+  assert.equal(state.core.name, 'Local agent');
+  assert.equal(ctx.pd.agenticCoreId(), 'l1');
+  assert.equal(readout(ctx).textContent, 'Local agent');
+  assert.equal(readout(ctx).classList.contains('is-error'), false);
+});
+
+test('an unset Agentic core reads as a clear error with no fallback', async () => {
+  const ctx = fixture();
+  const reason = 'No agentic core is selected. Choose one in Control Room settings.';
+  await startPersonal(ctx, { state: 'unset', reason, core: null });
+  assert.equal(ctx.pd.agenticCoreId(), '');
+  assert.equal(readout(ctx).textContent, reason);
+  assert.equal(readout(ctx).classList.contains('is-error'), true);
+});
+
+test('an unavailable Agentic core surfaces the host refusal', async () => {
+  const ctx = fixture();
+  ctx.responses['/api/host-mode'] = { body: { mode: 'personal' } };
+  ctx.responses['/api/mercury-settings/cores'] = { body: freshCores() };
+  ctx.responses['/api/agentic-core'] = { status: 502, body: { error: 'Mercury settings are unavailable: refused' } };
+  await ctx.pd.start();
+  assert.equal(ctx.pd.agenticState().state, 'unavailable');
+  assert.equal(readout(ctx).textContent, 'Mercury settings are unavailable: refused');
+  assert.equal(readout(ctx).classList.contains('is-error'), true);
+});
+
+test('a live task names its own core, and clearing it restores the Agentic core', async () => {
+  const ctx = fixture();
+  await startPersonal(ctx);
+  ctx.pd.setRunningCore('Local agent on task');
+  assert.equal(readout(ctx).textContent, 'Local agent on task');
+  assert.equal(readout(ctx).classList.contains('is-error'), false);
+  ctx.pd.setRunningCore(null);
+  assert.equal(readout(ctx).textContent, 'Local agent');
+});
+
+test('a refused core selection is re-read rather than kept', async () => {
+  const ctx = fixture();
+  await startPersonal(ctx);
+  ctx.responses['/api/mercury-settings/select'] = { body: { scope: 'local', selected: { id: 'c1' } } };
+  ctx.responses['/api/agentic-core'] = { body: { state: 'unset', reason: 'Choose an agentic core.', core: null } };
+  const local = ctx.document.getElementById('core-select-local');
+  local.value = 'c1';
+  await ctx.pd.changeCoreSelection('local');
+  assert.equal(ctx.pd.agenticCoreId(), '');
+  assert.equal(readout(ctx).textContent, 'Choose an agentic core.');
 });
 
 test('an unreachable host-mode endpoint falls back to standard', async () => {

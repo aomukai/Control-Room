@@ -496,6 +496,7 @@ function changeNativeScope() {
     show("native-error");
     show("native-capture");
     renderAttachmentWarning();
+    refreshRunningCore();
     return;
   }
 
@@ -519,9 +520,13 @@ function changeNativeScope() {
   const key = JSON.stringify(binding);
   if (!nativeStates.has(key)) nativeStates.set(key, savedNativeState(key));
   const runtime = runtimeOptions.find(({ id }) => id === runtimeId);
+  // The personal dashboard's IDE agent runs Mercury's Agentic core and nothing
+  // else: when that core is unset or unavailable the composer stays disabled
+  // with the reason shown, rather than falling back to a CLI runtime.
+  const missing = agenticMissing();
   nativeView = {
     key, base: `${activeView.base}/native`, workspaceId, runtimeId, model,
-    available: Boolean(runtime && runtime.available !== false && modelAvailable),
+    available: Boolean(runtime && runtime.available !== false && modelAvailable) && !missing,
     supportsRollover: Boolean(workspaceId && (runtimeId === "codex" || runtime?.family === "oh-my-pi" || preset?.cli === "oh-my-pi" || runtimeId?.startsWith("omp-model-"))),
     presetId: preset?.id, effort: preset?.effort || null, cardRoute,
     identityId: activeView.identity?.id || null, mindName: mindDisplayName(), controller: new AbortController(),
@@ -532,6 +537,7 @@ function changeNativeScope() {
     ? (preset?.name || "Chat")
     : `${workspace?.name || "No workspace"}${model ? " · Using ChatGPT plan" : ""}`;
   show("native-scope", scopeLabel);
+  show("native-runtime-error", missing);
   element("native-scope").title = scopeLabel;
   show("native-heading", isWorkbenchChat ? "Chat" : "Agent chat");
   const composerLabel = `Message to ${mindDisplayName()}`;
@@ -543,6 +549,7 @@ function changeNativeScope() {
   renderAttachmentWarning();
   nativeView.historyTask = loadNativeHistory(nativeView);
   loadActiveTasks();
+  refreshRunningCore();
   if (!currentConversation().needsTranscript) pollNative(nativeView);
 }
 
@@ -623,6 +630,42 @@ function showSavedNativeHistory(view, state) {
 // toolbar count and the panel both render that feed; neither is inferred here.
 const activeTaskState = { tasks: [], count: 0, loading: false, loaded: false, generation: 0 };
 
+// The core a live task is bound to, exactly as the host feed reports it. A
+// running task keeps its own verified binding; the dashboard reads its name
+// rather than offering a selector that could re-route it.
+function boundTask(state) {
+  return (activeTaskState.tasks || []).find((task) => task.conversationId === state?.conversationId) || null;
+}
+
+function corePresetName(presetId) {
+  return presetId ? window.corePresetById?.(presetId)?.name || null : null;
+}
+
+// Read-only IDE core text: the live task's own core, else the core of the turn
+// sitting in the composer, else nothing (the dashboard then names its Agentic
+// core). Only the personal dashboard's IDE surface has this readout.
+function refreshRunningCore() {
+  const dashboard = window.personalDashboard;
+  if (!dashboard?.isPersonal?.() || nativeMode !== "files-view") {
+    dashboard?.setRunningCore?.(null);
+    return;
+  }
+  const state = currentConversation();
+  const task = boundTask(state);
+  const binding = task || (state?.sessionId ? nativeView : null);
+  dashboard.setRunningCore?.((binding && (corePresetName(binding.presetId) || binding.runtimeId)) || null);
+}
+
+// Why the IDE agent cannot start on the personal dashboard, in the host's words.
+// The Agentic core is Mercury's and this host has no substitute: unset or
+// unavailable disables the composer instead of falling back to a CLI default.
+function agenticMissing() {
+  if (nativeMode !== "files-view" || !window.personalDashboard?.isPersonal?.()) return "";
+  const status = window.personalDashboard.agenticState?.();
+  if (status?.state !== "unset" && status?.state !== "unavailable") return "";
+  return status.reason || "No agentic core is available for the IDE.";
+}
+
 function activeTaskBadges(task) {
   return [...new Set(Array.isArray(task?.states) ? task.states : [])]
     .map((state) => HISTORY_STATUS_LABELS[state] || "")
@@ -669,6 +712,7 @@ function renderActiveTasks() {
   element("active-tasks-list").replaceChildren(...activeTaskState.tasks.map(activeTaskRow));
   show("active-tasks-status", activeTaskState.tasks.length ? "" :
     activeTaskState.loaded ? "Nothing is running or waiting." : "Checking…");
+  refreshRunningCore();
 }
 
 async function loadActiveTasks({ announce = false } = {}) {
@@ -725,8 +769,11 @@ function hasNativeOption(select, value) {
 function activeTaskViewReady(task) {
   return Boolean(nativeView)
     && (!task.workspaceId || nativeView.workspaceId === task.workspaceId)
-    && (!task.runtimeId || nativeView.runtimeId === task.runtimeId)
-    && (!task.presetId || nativeView.presetId === task.presetId);
+    // The personal dashboard has no core selector to adopt a task's core into:
+    // the workspace alone has to match before its conversation can be opened.
+    && (window.personalDashboard?.isPersonal?.()
+      || ((!task.runtimeId || nativeView.runtimeId === task.runtimeId)
+        && (!task.presetId || nativeView.presetId === task.presetId)));
 }
 
 // Navigate to the workspace and conversation a task already belongs to. The task
@@ -742,13 +789,17 @@ async function openActiveTask(task) {
   }
   if (mode !== "files-view") setMode("files-view");
   const cards = element("core-preset-select");
-  if (task.presetId) {
-    if (hasNativeOption(cards, task.presetId) && window.activeCorePreset?.("files-view")?.id !== task.presetId) {
-      cards.value = task.presetId;
-      cards.dispatchEvent(new Event("change"));
+  // The personal dashboard has no IDE core selector: a task's own core is shown
+  // read-only and never adopted into a control that no longer exists.
+  if (!window.personalDashboard?.isPersonal?.()) {
+    if (task.presetId) {
+      if (hasNativeOption(cards, task.presetId) && window.activeCorePreset?.("files-view")?.id !== task.presetId) {
+        cards.value = task.presetId;
+        cards.dispatchEvent(new Event("change"));
+      }
+    } else if (task.runtimeId) {
+      await selectManualNativeRoute(task.runtimeId, task.model || "");
     }
-  } else if (task.runtimeId) {
-    await selectManualNativeRoute(task.runtimeId, task.model || "");
   }
   // The view rebinds asynchronously (memory authorization, history load), so wait
   // briefly for the task's own route before opening its conversation.
@@ -1008,6 +1059,7 @@ new MutationObserver(() => {
 function refreshNativeControls(state) {
   const running = turnRunning(state);
   renderRipcord(nativeView, state);
+  refreshRunningCore();
   element("native-resume-checkpoint").hidden = !retryCheckpointId(nativeView, state);
   element("native-new").disabled = running && !state.needsTranscript;
   element("native-stop").disabled = state.starting || !running || !state.sessionId || state.status === "cancelling" || state.stopping;
