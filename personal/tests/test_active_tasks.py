@@ -22,6 +22,7 @@ from unittest.mock import Mock
 from conversations import Conversations, delegation_ids, decision_id, readable_title
 from host import ACTIVE_TASKS_ROUTE, Handler, active_task_feed
 from native_runtime import Runtime
+from workspaces import Workspaces
 
 SCOPE = "a" * 32
 OTHER = "b" * 32
@@ -92,6 +93,10 @@ class Base(unittest.TestCase):
         self.scope, self.chat = SCOPE, CHAT
         self.path = str(Path(self.ws.name).resolve())
         self.store = Store(self.tmp.name, self.scope)
+        # The real registry the host hands the feed: one granted directory.
+        self.workspaces = Workspaces([self.path])
+        self.workspace = self.workspaces.list()[0]
+        self.key, self.name = self.workspace["id"], self.workspace["name"]
 
     def seed(self, turn, *, chat=None, question="Q", created="2026-01-01T00:00:00+00:00",
              core="native", owner=None, state="complete", continuation=None, snapshot=None):
@@ -124,15 +129,15 @@ class FeedTest(Base):
 
     def test_a_live_session_of_this_scope_is_one_running_entry(self):
         self.seed("1" * 32, question="Fix the parser bug")
-        payload = self.feed([session("1" * 32), session("9" * 32, mycelium=OTHER,
-                                                       conversation="d" * 32)],
-                            workspaces={"ws": {"name": "Workbench"}})
+        payload = self.feed([session("1" * 32, workspace=self.key),
+                             session("9" * 32, mycelium=OTHER, conversation="d" * 32)],
+                            workspaces=self.workspaces)
         self.assertEqual(payload["count"], 1)
         task = self.task(payload, "1" * 32)
         self.assertEqual(set(task), TASK_KEYS)
         self.assertEqual(task["states"], ["running"])
-        self.assertEqual(task["workspaceId"], "ws")
-        self.assertEqual(task["workspaceName"], "Workbench")
+        self.assertEqual(task["workspaceId"], self.key)
+        self.assertEqual(task["workspaceName"], self.name)
         self.assertEqual(task["title"], "Fix the parser bug")
         self.assertEqual(task["origin"], "ide")
         self.assertIsNone(task["presetId"])
@@ -144,6 +149,12 @@ class FeedTest(Base):
         self.assertEqual(task["states"], ["running"])
         self.assertEqual(task["workspaceId"], "ws")
         self.assertEqual(task["created"], "2026-04-01T00:00:00+00:00")
+
+    def test_a_workspace_the_registry_no_longer_holds_has_no_name(self):
+        payload = self.feed([session("1" * 32, workspace="revoked")], self.workspaces)
+        task = self.task(payload, "1" * 32)
+        self.assertEqual(task["workspaceId"], "revoked")
+        self.assertIsNone(task["workspaceName"])
 
     def test_an_approval_request_adds_the_approval_state(self):
         self.seed("1" * 32)
@@ -234,10 +245,12 @@ class FeedTest(Base):
 class RouteTest(Base):
     """The HTTP route: the exact contract the IDE panel is coded against."""
 
-    def handler(self, sessions=(), command="GET"):
+    def handler(self, sessions=(), command="GET", workspaces=None):
         handler = Handler.__new__(Handler)
-        handler.server = SimpleNamespace(library=self.store.library, conversations=self.store,
-                                         agents=StubRuntimes(sessions), workspaces={})
+        handler.server = SimpleNamespace(
+            library=self.store.library, conversations=self.store,
+            agents=StubRuntimes(sessions),
+            workspaces=self.workspaces if workspaces is None else workspaces)
         handler.json = Mock()
         handler.command = command
         return handler
@@ -258,6 +271,19 @@ class RouteTest(Base):
 
         with self.assertRaises(KeyError):
             self.route(self.handler(command="POST"))
+
+    def test_the_real_registry_names_granted_workspaces_and_tolerates_missing_ones(self):
+        """The production failure: the route got a Workspaces registry, not a
+        dict. Both the durable snapshot's workspace and a live session's stale id
+        must come back named or None without raising."""
+        self.seed("1" * 32, continuation="pending", snapshot={"workspace": self.key})
+        handler = self.handler([session("2" * 32, workspace="revoked")])
+        self.route(handler)
+        status, payload = handler.json.call_args.args
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["count"], 2)
+        self.assertEqual(self.task(payload, "1" * 32)["workspaceName"], self.name)
+        self.assertIsNone(self.task(payload, "2" * 32)["workspaceName"])
 
     def test_another_mind_is_not_readable_through_this_route(self):
         with self.assertRaises(KeyError):

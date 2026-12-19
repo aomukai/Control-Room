@@ -74,13 +74,16 @@ PAIR_PAGE = b"""<!doctype html>
 """
 
 
-def workspace_name(workspaces, workspace_id):
-    """A workspace's display name while the id still resolves, else None."""
-    if workspaces is None or not workspace_id:
-        return None
-    entry = workspaces.get(workspace_id, {})
-    name = entry.get("name") if isinstance(entry, dict) else None
-    return name or None
+def workspace_names(workspaces):
+    """Granted workspaces' display names keyed by id, for a whole feed at once.
+
+    The registry is the live ``Workspaces`` instance, whose ``list`` reports
+    ``{"id", "name"}`` rows. An id a turn still records but the registry no
+    longer grants simply has no name: the feed names it None and the reason is
+    the stale turn, not a wrong lookup."""
+    if workspaces is None:
+        return {}
+    return {row["id"]: row["name"] for row in workspaces.list()}
 
 
 def active_task_feed(scope, agents, conversations, workspaces):
@@ -120,9 +123,10 @@ def active_task_feed(scope, agents, conversations, workspaces):
         entry["updated"] = updated
         entry["states"] = sorted(set(entry["states"]) | {"running"}
                                  | ({"approval"} if session["approvals"] else set()))
+    names = workspace_names(workspaces)
     tasks = []
     for entry in entries.values():
-        entry["workspaceName"] = workspace_name(workspaces, entry.get("workspaceId"))
+        entry["workspaceName"] = names.get(entry.get("workspaceId"))
         tasks.append(entry)
     tasks.sort(key=lambda entry: entry["updated"] or "", reverse=True)
     return {"count": len(tasks), "tasks": tasks}
