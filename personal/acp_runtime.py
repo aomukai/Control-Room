@@ -1603,10 +1603,13 @@ class AgentRuntimes:
                 agent._plan = self.items["codex"]._plan
             return agent
 
-    def _workspace_agent(self, runtime_id, workspace, path, card):
+    def _workspace_agent(self, runtime_id, workspace, path, card, *, scopeless=False):
         if not omp_card(card):
             return None
-        if not workspace or not path:
+        # A scopeless conversation names its card but no workspace; the card
+        # runtime is resolved all the same (its selection is still validated),
+        # only the workspace requirement is lifted.
+        if not scopeless and (not workspace or not path):
             raise InputError("Choose a granted workspace for this card.")
         agent = self.card_runtime(card)
         if runtime_id != agent._runtime_id:
@@ -1638,7 +1641,12 @@ class AgentRuntimes:
     def start(self, runtime_id, scope, workspace, path, conversation, question, memories, **options):
         with self.lock:
             self._refresh()
-            agent = self._workspace_agent(runtime_id, workspace, path, options.get("core_preset"))
+            card = options.get("core_preset")
+            # A scopeless card conversation must stay on the card's own ACP
+            # runtime: its grant, thread and continuity live in that runtime's
+            # database, so it is never diverted to the workspace-less Workbench.
+            scopeless = options.get("profile") == CONVERSATION_PROFILE and omp_card(card)
+            agent = self._workspace_agent(runtime_id, workspace, path, card, scopeless=scopeless)
             if agent is None:
                 agent = self.items.get(runtime_id)
                 if agent is None or not self.catalog.get(runtime_id, {}).get("available"):
@@ -1648,7 +1656,7 @@ class AgentRuntimes:
                     with other._lock:
                         if any(turn.path == str(path) and turn.status not in TERMINAL for turn in other._sessions.values()):
                             raise RuntimeError("An agent turn is still active in this workspace.")
-            transport = self._transport(agent, workspace, path)
+            transport = agent if scopeless else self._transport(agent, workspace, path)
             # Only an explicitly conversational turn is refused: card chat and
             # workspace turns send no profile and keep working unchanged.
             if options.get("profile") == CONVERSATION_PROFILE and not transport.supports_conversation:
@@ -1735,13 +1743,17 @@ class AgentRuntimes:
         workspace, path = snapshot.get("workspaceId"), snapshot.get("path")
         with self.lock:
             self._refresh()
-            agent = self._workspace_agent(runtime_id, workspace, path, resume.get("core_preset"))
+            card = resume.get("core_preset")
+            # A restarted card conversation resolves the same way it started:
+            # scopeless, on the card's own runtime, never the Workbench.
+            scopeless = resume.get("profile") == CONVERSATION_PROFILE and omp_card(card)
+            agent = self._workspace_agent(runtime_id, workspace, path, card, scopeless=scopeless)
             if agent is None:
                 agent = self.items.get(runtime_id)
                 if agent is None or not self.catalog.get(runtime_id, {}).get("available"):
                     raise InputError("The runtime that started this checkpoint is no longer available. "
                                      "Cancel the decision, or start a new turn.")
-            runtime = self._transport(agent, workspace, path)
+            runtime = agent if scopeless else self._transport(agent, workspace, path)
         return runtime.answer_decision(scope, turn, decision_id, answer, memory_grant=memory_grant)
 
     def for_turn(self, scope, session_id):

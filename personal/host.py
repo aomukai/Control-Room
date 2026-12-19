@@ -494,7 +494,12 @@ class Handler(BaseHTTPRequestHandler):
         route = preset if preset is not None else data
         runtime = clean_text(route.get("runtimeId", "codex"), label="Runtime ID", max_bytes=64)
         provider, model, effort = route.get("provider", "configured"), route.get("model"), route.get("effort")
-        if preset and data.get("workspaceId"):
+        # A plain workspace turn selects its card explicitly. A conversation is
+        # scopeless (no granted workspace yet) but still names its card preset,
+        # so an OpenAI-compatible card resolves to its own ACP runtime there too
+        # instead of falling through to the CLI's configured provider.
+        if preset and (data.get("workspaceId") or (data.get("profile") == "conversation"
+                                                   and provider == "openai-compatible")):
             if runtime == "chatgpt-plan" and preset.get("cli") == "codex" and model and provider == "chatgpt-plan":
                 runtime = "codex"
                 preset = {**preset, "runtimeId": runtime}
