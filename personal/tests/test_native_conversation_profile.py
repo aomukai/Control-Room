@@ -383,7 +383,7 @@ class StartRouteTest(RuntimeConversations):
         handler.json = Mock()
         handler.command = "POST"
         handler.body = lambda required, optional=(): payload
-        handler.native_configuration = lambda mycelium_id, data: ("codex", {"identity": None})
+        handler.native_configuration = lambda mycelium_id, data, preset=None: ("codex", {"identity": None})
         return handler
 
     def route(self, handler):

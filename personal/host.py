@@ -30,6 +30,9 @@ MONACO = PUBLIC.parents[1] / "node_modules/monaco-editor/min/vs"
 MONACO_PREFIX = "/vendor/monaco/vs/"
 SCOPE_ROUTE = re.compile(r"/api/mycelia/([^/]+)(?:/|$)")
 PRESET_ROUTE = re.compile(r"/api/core-presets(?:/([a-f0-9]{32}))?")
+# The execution contract a trusted registry's client probes: which registry ids
+# this host will resolve a turn's core from.
+CORE_REGISTRY_ROUTE = "/api/core-registry"
 ASSIGNMENT_ROUTE = re.compile(r"/api/core-assignments(?:/(conversation|coding))?")
 DELEGATION_ROUTE = re.compile(r"/api/core-presets/([a-f0-9]{32})/delegations")
 MEMORY_ROUTE = re.compile(r"/api/mycelia/([a-f0-9]{32})/memories")
@@ -329,6 +332,13 @@ class Handler(BaseHTTPRequestHandler):
         self.json(200, dict(settings=scheduler.settings(), status=scheduler.status(), cards=work.cards()))
 
     def configuration(self, path):
+        if path == CORE_REGISTRY_ROUTE:
+            # The execution contract a trusted registry probes before it selects
+            # one of its cores here: the registry ids this host will resolve from.
+            if self.command != "GET":
+                raise KeyError(path)
+            self.json(200, self.server.core_registry.status())
+            return True
         library = self.server.library
         if path == "/api/personal-ai":
             if self.command == "GET":
@@ -543,16 +553,38 @@ class Handler(BaseHTTPRequestHandler):
         result["decision"] = access.remembered(card_id, key)
         self.json(200, result)
 
-    def native_configuration(self, scope, data):
+    def core_reference(self, data):
+        """The registry core a turn names, resolved and verified where it lives.
+
+        A turn that carries none of the contract's three fields is an ordinary
+        personal turn and has no registry core. A turn that names one gets the
+        card read from that trusted registry — never from the snapshot it
+        submitted — with its selected digest and snapshot checked against the
+        registry's current definition, so a card that changed, an archived card
+        and an untrusted registry all fail here rather than starting a turn."""
+        if not any(field in data for field in ("coreRegistry", "coreDigest", "coreSnapshot")):
+            return None
+        registry = data.get("coreRegistry")
+        if not isinstance(registry, str) or not registry.strip():
+            raise InputError("Name the registry this core was selected from.")
+        preset_id = data.get("presetId")
+        if not isinstance(preset_id, str):
+            raise InputError("Choose a saved core card to run.")
+        return self.server.core_registry.resolve(
+            preset_id, registry=registry, digest=data.get("coreDigest"), snapshot=data.get("coreSnapshot"))
+
+    def native_configuration(self, scope, data, preset=None):
         identity = self.server.library.identity(scope)
         if "identityId" in data and data["identityId"] != (identity and identity["id"]):
             raise InputError("The mind for this turn has changed. Reload the app before continuing.")
-        preset = None
-        if data.get("presetId") is not None:
+        # A registry core was already resolved from its registry (see
+        # core_reference); anything else is looked up in the personal store,
+        # which reads through to the trusted registries as well.
+        if preset is None and data.get("presetId") is not None:
             preset = self.server.presets.get(data["presetId"])
-            if any(field in data and data[field] != preset[field]
-                   for field in ("runtimeId", "provider", "model", "effort")):
-                raise InputError("The selected core preset has changed. Select it again.")
+        if preset is not None and any(field in data and data[field] != preset[field]
+                                      for field in ("runtimeId", "provider", "model", "effort")):
+            raise InputError("The selected core preset has changed. Select it again.")
         route = preset if preset is not None else data
         runtime = clean_text(route.get("runtimeId", "codex"), label="Runtime ID", max_bytes=64)
         provider, model, effort = route.get("provider", "configured"), route.get("model"), route.get("effort")
@@ -620,7 +652,8 @@ class Handler(BaseHTTPRequestHandler):
         mycelium_id, action, session_id, operation = match.groups()
         self.server.library.require_personal(mycelium_id)
         if action in ("history", "start") and self.command == "POST":
-            options = ("runtimeId", "provider", "model", "effort", "presetId", "identityId", "memoryGrant")
+            options = ("runtimeId", "provider", "model", "effort", "presetId", "identityId", "memoryGrant",
+                       "coreRegistry", "coreDigest", "coreSnapshot")
             if action == "history":
                 data = self.body(("workspaceId",), options)
             else:
@@ -631,7 +664,7 @@ class Handler(BaseHTTPRequestHandler):
             if workspace_id is not None:
                 workspace_id = clean_text(workspace_id, label="Workspace ID", max_bytes=128)
             workspace_path = self.server.workspaces.root(workspace_id) if workspace_id is not None else None
-            runtime_id, config = self.native_configuration(mycelium_id, data)
+            runtime_id, config = self.native_configuration(mycelium_id, data, self.core_reference(data))
             if action == "history":
                 chats = self.server.agents.history(runtime_id, mycelium_id, workspace_id, workspace_path, **config)
                 self.json(200, {"conversations": chats})
@@ -825,7 +858,13 @@ class Handler(BaseHTTPRequestHandler):
             # Old cached tabs used DELETE for New conversation. Do not erase their history.
             raise InputError("Refresh Control Room to start a new conversation without erasing this one.")
         if self.command == "POST" and preset_id is None:
-            data = self.body(("presetId", "question"), ("conversationId", "conversationUid", "files", "remember", "memoryGrant", "requestId"))
+            data = self.body(("presetId", "question"), ("conversationId", "conversationUid", "files", "remember",
+                                                        "memoryGrant", "requestId", "coreRegistry", "coreDigest",
+                                                        "coreSnapshot"))
+            # The card is read through the same verified path as a native turn:
+            # naming a registry core that changed, is archived or is untrusted
+            # is refused here, before the turn is handed to the chat.
+            self.core_reference(data)
             def allowed(preset):
                 destination = self._memory_destination(preset, preset["id"])
                 return destination is None or self.server.library.memory_access.allowed(
@@ -1074,6 +1113,8 @@ def main():
     parser.add_argument("--workspace", type=Path, action="append", default=[])
     parser.add_argument("--agent-runtimes", type=Path, metavar="FILE",
                         help="JSON file of ACP agent commands and isolated settings")
+    parser.add_argument("--core-registries", type=Path, metavar="FILE",
+                        help="JSON file of trusted Control Room registries whose core cards this host may run")
     parser.add_argument("--omp-model", action="append", metavar="PROVIDER/MODEL",
                         help="Enable a credential-free Oh My Pi provider and its models; the first model is the default")
     requested_notifications = os.environ.get("CONTROL_ROOM_NOTIFICATIONS", "").strip().lower()
@@ -1104,6 +1145,7 @@ def main():
     from conversations import Conversations, route as conversation_route
     from acp_runtime import AgentRuntimes
     from core_presets import CorePresets
+    from core_registry import CoreRegistryHub, RegistryPresets, load_registries
     from chatgpt_auth import ChatGPTAuth, route as auth_route
     from chatgpt_plan import ChatGPTPlan
     from native_runtime import Runtime
@@ -1131,10 +1173,18 @@ def main():
             server.runtime = Runtime(library.root, conversations=server.conversations, plan=server.plan)
             server.openai_providers = OpenAICompatible(library.root)
             server.provider_templates = ProviderTemplates(library.root)  # pyright: ignore[reportAttributeAccessIssue]
+            # Which registries this host executes cores from, and how their
+            # endpoints bind to its own providers, is deployment configuration.
+            server.core_registry = CoreRegistryHub(server.openai_providers, load_registries(args.core_registries))
             server.agents = AgentRuntimes(library.root, server.conversations, server.runtime,
                                           args.agent_runtimes, args.omp_model, server.openai_providers,
-                                          delegates=lambda card_id: server.presets.delegation_bindings(card_id))
-            server.presets = CorePresets(library.root, server.agents, server.plan, server.openai_providers)
+                                          delegates=lambda card_id: server.presets.delegation_bindings(card_id),
+                                          registry=server.core_registry)
+            # Reads of the card store widen to the trusted registries; every
+            # write stays on the personal store (see RegistryPresets).
+            server.presets = RegistryPresets(
+                CorePresets(library.root, server.agents, server.plan, server.openai_providers),
+                server.core_registry)
             server.conversations.presets = server.presets
             from simple_chat import SimpleChat
             server.simple_chat = SimpleChat(library.root, library, server.presets,

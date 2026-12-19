@@ -1508,11 +1508,16 @@ def omp_card(card):
 
 class AgentRuntimes:
     def __init__(self, root, conversations, codex, config_file=None, omp_model=None, providers=None,
-                 delegates=None):
+                 delegates=None, registry=None):
         self.root = Path(root)
         self.conversations = conversations
+        # The host's trusted core registries (see core_registry): a runtime it
+        # starts re-resolves a registry card through this, so a caller cannot
+        # execute a card this host never resolved.
+        self.registry = registry
         self.items = {"codex": codex}
         codex.continuation = self.continue_turn
+        codex.registry = registry
         self.card_items = {}
         self.catalog = {"codex": {
             "id": "codex", "name": codex._runtime_name, "protocol": "codex",
@@ -1583,6 +1588,7 @@ class AgentRuntimes:
         """One ACP runtime that reports saved checkpoints back to this registry."""
         runtime = ACPRuntime(self.root, self.conversations, config)
         runtime.continuation = self.continue_turn
+        runtime.registry = self.registry
         return runtime
 
     def _set_entry(self, key, name, source, config):

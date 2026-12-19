@@ -575,6 +575,9 @@ class Runtime:
         # Set by the runtime registry: starts the continuation turn for a saved
         # checkpoint through the same entry point as any other turn.
         self.continuation = None
+        # Set by the runtime registry: the host's trusted core registries, used
+        # to re-resolve a registry card at every start (see _registry_core).
+        self.registry = None
         self.hooks = HookBus()
         self.hooks.on("turn.time", "time-budget", time_budget_hook)
 
@@ -761,6 +764,22 @@ class Runtime:
         ):
             raise ValueError("This runtime and provider do not support a selected reasoning effort.")
         return effort
+
+    def _registry_core(self, core_preset):
+        """Re-freeze a registry card for this turn, so every replay verifies it.
+
+        A card the host resolved from a trusted registry carries its registry id
+        and the digest it was selected with. Resolving it here again — on the
+        first start and on every replay, whether a decision answer, a rollover or
+        a caller's resume — means a card that changed, an archived card or a
+        registry this host no longer trusts fails the turn, instead of a stale
+        definition being run a second time."""
+        if not isinstance(core_preset, dict) or not core_preset.get("registry"):
+            return core_preset
+        if self.registry is None:
+            raise ValueError("This runtime cannot run a core from another Control Room's registry.")
+        return self.registry.resolve(core_preset.get("id"), registry=core_preset["registry"],
+                                     digest=core_preset.get("digest"))
 
     def _route_key(self, provider, model, account=None, *, identity=None, effort=None,
                    recall_destination=None, recall_card=None):
@@ -1015,6 +1034,9 @@ class Runtime:
         if profile == CONVERSATION_PROFILE and execution_path and not self.conversation_workspace:
             raise ValueError("This agent runtime cannot open a granted workspace for a conversation.")
         identity_text = identity_anchor(identity)
+        # A registry core is re-resolved from its registry on every start, so a
+        # replayed turn is verified against the definition it will actually run.
+        core_preset = self._registry_core(core_preset)
         effort = self._selected_effort(provider, model, effort, core_preset)
         if self._conversations is not None and conversation_id is not None:
             current = self._conversations.validate_identity(mycelium_id, conversation_id)
@@ -1193,7 +1215,8 @@ class Runtime:
                     provenance["presetId"] = core_preset.get("id")
                     provenance["corePreset"] = {
                         key: core_preset.get(key)
-                        for key in ("id", "name", "runtimeId", "provider", "model", "effort")
+                        for key in ("id", "name", "runtimeId", "provider", "model", "effort",
+                                    "internet", "registry", "digest")
                     }
                 self._conversations.begin_native(
                     session.mycelium, session.conversation, session.id,
@@ -1821,8 +1844,8 @@ class Runtime:
                 "identity": resume.get("identity"),
                 "profile": resume.get("profile"),
                 "core_preset": ({key: preset.get(key) for key in
-                                 ("id", "name", "endpoint", "model", "cli", "runtimeId",
-                                  "provider", "effort")}
+                                 ("id", "name", "endpoint", "model", "cli", "internet", "runtimeId",
+                                  "provider", "effort", "registry", "digest")}
                                 if isinstance(preset, dict) else None),
             },
         }
