@@ -377,6 +377,20 @@ class CoreRouteIdentityTest(TestCase):
         self.assertEqual((headers[ib.REGISTRY_HEADER], headers[ib.ENDPOINT_HEADER]), ('', ''))
         self.assertTrue(identity_matches(headers, KEY, SCOPE, 'conv-1', 'turn-1'))
 
+    def test_the_wire_vector_is_frozen_across_repositories(self):
+        """The exact canonical string and signature the Mercury proxy recomputes.
+
+        The Mercury checkout asserts this same vector in
+        ``tests/test_mercury_proxy_identity.py``, so a field reorder, separator or
+        version change on either side fails that side's own suite instead of
+        surfacing as a proxy 401 on a live turn.
+        """
+        payload = ib.identity_payload(SCOPE, OTHER, 'turn-1', '1700000000', *ROUTE)
+        self.assertEqual(payload, 'control-room-identity:2:'
+                         + ':'.join((SCOPE, OTHER, 'turn-1', '1700000000', *ROUTE)))
+        self.assertEqual(ib.identity_signature('synthetic-endpoint-bearer', payload),
+                         '1bc0f797978957eb51d05e62810ca76c1e50c32b51c75da64acd93339f548764')
+
     def test_an_invalid_route_or_identity_is_refused(self):
         for route in (('main', 'bad id'), ('main', ''), ('', ROUTE[1])):
             with self.assertRaises(ValueError):
