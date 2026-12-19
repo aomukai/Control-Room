@@ -875,11 +875,16 @@ class ACPRuntime(Runtime):
         mycelium, conversation and turn. A card with no bearer has no shared
         secret to sign with and no credential to withhold, so it keeps its
         direct route unchanged."""
-        from identity_bridge import CAPABILITY_ENV, ConversationIdentityBridge
+        from identity_bridge import CAPABILITY_ENV, ConversationIdentityBridge, turn_route
         from omp_catalog import KEY_ENV
         endpoint = self.config.get("endpoint")
         key = (self.config.get("env") or {}).get(KEY_ENV)
+        route = turn_route(endpoint, self.config)
         if not isinstance(endpoint, str) or not key:
+            if route is not None:
+                raise ValueError(
+                    "This core is a trusted registry's card behind a local tool proxy, but its "
+                    "endpoint credentials are unavailable; refusing to run the turn unrouted.")
             return None
         target = "/profile/.omp/agent/models.yml"
         for index, (source, mounted) in enumerate(settings):
@@ -889,18 +894,27 @@ class ACPRuntime(Runtime):
             try:
                 document = json.loads(Path(source).read_text())
                 bridge = ConversationIdentityBridge(endpoint, key, mycelium=session.mycelium,
-                                                    conversation=session.conversation, turn=session.id)
+                                                    conversation=session.conversation,
+                                                    turn=session.id, route=route)
                 if not _redirect_card_provider(document, endpoint, KEY_ENV, bridge.base_url):
                     raise ValueError("The card provider is absent from its generated profile.")
                 settings[index] = (bridge.profile_file(document), target)
-            except (OSError, ValueError):
+            except (OSError, ValueError) as error:
                 if bridge is not None:
                     bridge.close()
+                if route is not None:
+                    raise ValueError(
+                        "This core is a trusted registry's card behind a local tool proxy, but the "
+                        "turn identity could not be issued; refusing to run the turn unrouted.") from error
                 return None
             env[CAPABILITY_ENV] = bridge.capability
             env.pop(KEY_ENV, None)
             session.identity_bridge = bridge
             return bridge
+        if route is not None:
+            raise ValueError(
+                "This core is a trusted registry's card behind a local tool proxy, but the turn has "
+                "no endpoint profile to bind; refusing to run the turn unrouted.")
         return None
 
     def _may_auto_approve(self, session):
@@ -1699,6 +1713,10 @@ class AgentRuntimes:
                 raise InputError("The card runtime ID conflicts with a configured agent.")
             row["id"] = key
             config = {**self._prepare(row, required=required, env=metadata.pop("env", None)), **metadata}
+            from identity_bridge import card_route
+            route = card_route(card)
+            if route is not None:
+                config["registry"], config["registryEndpoint"] = route
             if required and not config["command"]:
                 raise InputError("Install Oh My Pi to use this card in a workspace.")
             agent = self.card_items.get(key)

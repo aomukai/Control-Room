@@ -26,20 +26,24 @@ import identity_bridge as ib
 from acp_runtime import AgentRuntimes, ACPRuntime
 from conversations import Conversations
 from core_presets import CorePresets
+from hashlib import sha256
 from host import NATIVE_ROUTE, Handler
 from memories import Library
 from memory_access import MemoryAccess
 from native_runtime import Runtime, CONVERSATION_PROFILE
 from omp_catalog import KEY_ENV
 from openai_provider import OpenAICompatible
+from simple_chat import SimpleChat
 
 SCOPE = 'a' * 32
 OTHER = 'b' * 32
 KEY = 'sk-synthetic-endpoint-bearer'
+ROUTE = ('main', '4da6b7c3c9d84b1e8b0a2c5d7e9f1a3b')
 
 
 def identity_matches(headers, key, mycelium, conversation, turn):
-    payload = ib.identity_payload(mycelium, conversation, turn, headers[ib.ISSUED_HEADER])
+    payload = ib.identity_payload(mycelium, conversation, turn, headers[ib.ISSUED_HEADER],
+                                  headers[ib.REGISTRY_HEADER], headers[ib.ENDPOINT_HEADER])
     return hmac.compare_digest(headers[ib.SIGNATURE_HEADER], ib.identity_signature(key, payload))
 
 
@@ -346,3 +350,93 @@ class ConversationIdentity(TestCase):
         self.assertIn(KEY_ENV, env)
         self.assertIsNone(session.identity_bridge)
         self.assertNotIn(ib.CAPABILITY_ENV, env)
+
+
+class CoreRouteIdentityTest(TestCase):
+    """The registry route a turn carries to a local intermediary.
+
+    A card resolved from a trusted core registry keeps its real upstream: the
+    local tool proxy is told which registry endpoint the turn belongs to and
+    resolves the credentials itself. A remote endpoint is the destination
+    itself and is never told an internal id, and a registry card whose route
+    cannot be signed fails the turn instead of running unrouted.
+    """
+
+    def test_a_route_is_signed_and_covered_by_the_signature(self):
+        headers = ib.signed_identity_headers(KEY, mycelium=SCOPE, conversation='conv-1',
+                                             turn='turn-1', route=ROUTE)
+        self.assertEqual((headers[ib.REGISTRY_HEADER], headers[ib.ENDPOINT_HEADER]), ROUTE)
+        self.assertTrue(identity_matches(headers, KEY, SCOPE, 'conv-1', 'turn-1'))
+        tampered = dict(headers)
+        tampered[ib.ENDPOINT_HEADER] = '73cd344b000000000000000000000000'
+        self.assertFalse(identity_matches(tampered, KEY, SCOPE, 'conv-1', 'turn-1'))
+
+    def test_a_personal_turn_carries_empty_route_fields(self):
+        headers = ib.signed_identity_headers(KEY, mycelium=SCOPE, conversation='conv-1',
+                                             turn='turn-1')
+        self.assertEqual((headers[ib.REGISTRY_HEADER], headers[ib.ENDPOINT_HEADER]), ('', ''))
+        self.assertTrue(identity_matches(headers, KEY, SCOPE, 'conv-1', 'turn-1'))
+
+    def test_an_invalid_route_or_identity_is_refused(self):
+        for route in (('main', 'bad id'), ('main', ''), ('', ROUTE[1])):
+            with self.assertRaises(ValueError):
+                ib.signed_identity_headers(KEY, mycelium=SCOPE, conversation='conv-1',
+                                           turn='turn-1', route=route)
+        with self.assertRaises(ValueError):
+            ib.signed_identity_headers(KEY, mycelium=SCOPE, conversation='conv 1',
+                                       turn='turn-1', route=ROUTE)
+
+    def test_a_route_is_carried_only_to_a_loopback_endpoint(self):
+        card = {'registry': 'main', 'registryEndpoint': ROUTE[1]}
+        self.assertEqual(ib.turn_route('http://127.0.0.1:8878/v1', card), ROUTE)
+        self.assertEqual(ib.turn_route('http://localhost:8878/v1', card), ROUTE)
+        self.assertIsNone(ib.turn_route('https://api.deepseek.com/v1', card))
+        self.assertIsNone(ib.turn_route('http://127.0.0.1:8878/v1', {'endpoint': '40821a67'}))
+        self.assertIsNone(ib.card_route({'registry': 'main', 'registryEndpoint': 'bad id'}))
+        self.assertIsNone(ib.card_route({'registry': 'main'}))
+
+    def test_the_bridge_presents_the_route_it_was_given(self):
+        bridge = ib.ConversationIdentityBridge('http://127.0.0.1:8878/v1', KEY, mycelium=SCOPE,
+                                               conversation='conv-1', turn='turn-1', route=ROUTE)
+        try:
+            headers = bridge.identity_headers()
+            self.assertEqual((headers[ib.REGISTRY_HEADER], headers[ib.ENDPOINT_HEADER]), ROUTE)
+            self.assertTrue(identity_matches(headers, KEY, SCOPE, 'conv-1', 'turn-1'))
+        finally:
+            bridge.close()
+
+    def test_a_registry_card_behind_a_local_proxy_fails_closed(self):
+        session = SimpleNamespace(mycelium=SCOPE, conversation='conv-1', id='turn-1',
+                                  identity_bridge=None)
+        card = {'endpoint': 'http://127.0.0.1:8878/v1', 'env': {},
+                'registry': 'main', 'registryEndpoint': ROUTE[1]}
+        with self.assertRaises(ValueError):
+            ACPRuntime._identity_bridge(SimpleNamespace(config=dict(card)), session, [], {})
+        card['env'] = {KEY_ENV: KEY}
+        with self.assertRaises(ValueError):
+            ACPRuntime._identity_bridge(SimpleNamespace(config=dict(card)), session, [], {})
+        direct = dict(card, endpoint='https://api.deepseek.com/v1')
+        self.assertIsNone(ACPRuntime._identity_bridge(SimpleNamespace(config=direct), session, [], {}))
+        self.assertIsNone(ACPRuntime._identity_bridge(
+            SimpleNamespace(config={'endpoint': 'http://127.0.0.1:8878/v1', 'env': {}}),
+            session, [], {}))
+
+    def test_the_host_chat_path_signs_the_route_for_a_registry_card(self):
+        preset = {'registry': 'main', 'registryEndpoint': ROUTE[1], 'endpoint': '40821a67'}
+        headers = SimpleChat._route_headers(None, preset, 'http://127.0.0.1:8878/v1', KEY, SCOPE,
+                                            'conv-1', 'turn-1')
+        self.assertEqual((headers[ib.REGISTRY_HEADER], headers[ib.ENDPOINT_HEADER]), ROUTE)
+        self.assertTrue(identity_matches(headers, KEY, SCOPE, 'conv-1', 'turn-1'))
+        self.assertIsNone(SimpleChat._route_headers(None, {'endpoint': '40821a67'},
+                                                    'http://127.0.0.1:8878/v1', KEY, SCOPE,
+                                                    'conv-1', 'turn-1'))
+        self.assertIsNone(SimpleChat._route_headers(None, preset, 'https://openrouter.ai/api/v1',
+                                                    KEY, SCOPE, 'conv-1', 'turn-1'))
+
+    def test_a_conversation_id_outside_the_grammar_is_hashed_not_dropped(self):
+        preset = {'registry': 'main', 'registryEndpoint': ROUTE[1]}
+        headers = SimpleChat._route_headers(None, preset, 'http://127.0.0.1:8878/v1', KEY, SCOPE,
+                                            'a thread with spaces', 'turn-1')
+        self.assertEqual(headers[ib.CONVERSATION_HEADER], sha256(b'a thread with spaces').hexdigest())
+        self.assertTrue(identity_matches(headers, KEY, SCOPE,
+                                         sha256(b'a thread with spaces').hexdigest(), 'turn-1'))

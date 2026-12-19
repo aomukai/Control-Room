@@ -109,13 +109,20 @@ def _tunnel_identity(unit):
     return _digest([unit, sha256(stable).hexdigest()])
 
 
-def _chat_request(base_url, api_key, payload):
-    """POST one Chat Completions request and return the parsed response body."""
+def _chat_request(base_url, api_key, payload, extra_headers=None):
+    """POST one Chat Completions request and return the parsed response body.
+
+    ``extra_headers`` carries the signed registry route of the turn, when the
+    card was resolved from a trusted core registry and its endpoint is a local
+    intermediary. It never carries credentials.
+    """
     from assistant_provider import _NoRedirect
 
     headers = {"Content-Type": "application/json", "Accept": "application/json",
                "User-Agent": "Control-Room/1.0",
                "Authorization": f"Bearer {api_key}"}
+    if extra_headers:
+        headers.update(extra_headers)
     if (urlsplit(base_url).hostname or "").lower() == "opencode.ai":
         # OpenCode Go requires a session header on inference requests. Card chat
         # starts a fresh conversation for every message, so each request gets a
@@ -143,7 +150,7 @@ def _chat_request(base_url, api_key, payload):
         raise RuntimeError("The completion provider returned an unreadable response.") from None
 
 
-def chat_completion(base_url, model, api_key, messages):
+def chat_completion(base_url, model, api_key, messages, extra_headers=None):
     """POST one Chat Completions request and return the assistant text.
 
     Shared by memory processing (a single system+user exchange) and the plain
@@ -151,7 +158,8 @@ def chat_completion(base_url, model, api_key, messages):
     implementation of how an OpenAI-compatible request is made and parsed. Raises
     ``RuntimeError`` with a readable message on any transport or shape failure.
     """
-    body = _chat_request(base_url, api_key, {"model": model, "stream": False, "messages": messages})
+    body = _chat_request(base_url, api_key, {"model": model, "stream": False, "messages": messages},
+                         extra_headers=extra_headers)
     try:
         answer = body["choices"][0]["message"]["content"]
     except (ValueError, TypeError, KeyError, IndexError, AttributeError):
@@ -161,7 +169,7 @@ def chat_completion(base_url, model, api_key, messages):
     return answer
 
 
-def chat_completion_message(base_url, model, api_key, messages, tools=None):
+def chat_completion_message(base_url, model, api_key, messages, tools=None, extra_headers=None):
     """POST one request and return the raw assistant message dict.
 
     Used by the plain card chat's tool-calling loop so it can see ``tool_calls``
@@ -172,7 +180,7 @@ def chat_completion_message(base_url, model, api_key, messages, tools=None):
     if tools:
         payload["tools"] = tools
         payload["tool_choice"] = "auto"
-    body = _chat_request(base_url, api_key, payload)
+    body = _chat_request(base_url, api_key, payload, extra_headers=extra_headers)
     try:
         message = body["choices"][0]["message"]
     except (ValueError, TypeError, KeyError, IndexError, AttributeError):

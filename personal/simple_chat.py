@@ -39,6 +39,7 @@ import os
 import re
 import sqlite3
 from uuid import uuid4
+from hashlib import sha256
 
 from memory_models import chat_completion, chat_completion_message
 from openai_provider import vision_for
@@ -419,6 +420,32 @@ class SimpleChat:
             raise InputError(str(error)) from None
         return base_url, preset["model"], api_key
 
+    def _route_headers(self, preset, base_url, api_key, scope, thread, turn):
+        """The signed registry route this turn must carry to a local endpoint.
+
+        A card resolved from a trusted core registry keeps its real upstream:
+        the local tool proxy is told which registry endpoint the turn belongs
+        to and resolves the credentials itself, so no credential is duplicated
+        here and none is ever sent to the model. A remote endpoint is the
+        destination itself and is never told an internal id. A registry card
+        whose route cannot be signed fails the turn instead of silently
+        running on whatever upstream the proxy would otherwise default to.
+        """
+        from identity_bridge import IDENTIFIER, signed_identity_headers, turn_route
+
+        route = turn_route(base_url, preset)
+        if route is None:
+            return None
+        conversation = thread if isinstance(thread, str) and IDENTIFIER.fullmatch(thread) else None
+        if conversation is None:
+            # The endpoint only needs a stable key for its own turn state.
+            conversation = sha256((thread or "").encode("utf-8")).hexdigest()
+        try:
+            return signed_identity_headers(api_key, mycelium=scope, conversation=conversation,
+                                           turn=turn, route=route)
+        except ValueError as error:
+            raise InputError("This core's registry route could not be signed: " + str(error)) from None
+
     @staticmethod
     def _turns(db, scope, preset):
         rows = db.execute(
@@ -669,7 +696,7 @@ class SimpleChat:
                         total += IMAGE_TOKEN_ESTIMATE * CHARS_PER_TOKEN
         return total // CHARS_PER_TOKEN
 
-    def _compact(self, base_url, model, api_key, summary, recent):
+    def _compact(self, base_url, model, api_key, summary, recent, extra_headers=None):
         """Fold all but the last keep_recent turns into the running summary."""
         fold = recent[: max(0, len(recent) - self.keep_recent)]
         if not fold:
@@ -683,6 +710,7 @@ class SimpleChat:
         answer = chat_completion(
             base_url, model, api_key,
             [{"role": "system", "content": SUMMARY_SYSTEM}, {"role": "user", "content": "\n\n".join(transcript)}],
+            extra_headers=extra_headers,
         )
         return answer.strip(), fold[-1]["seq"]
 
@@ -1011,6 +1039,9 @@ class SimpleChat:
             ).fetchone()
             summary = stored["summary"] if stored else ""
             upto_seq = stored["upto_seq"] if stored else 0
+            turn_id = data.get("requestId")
+            turn_id = turn_id if isinstance(turn_id, str) and turn_id else uuid4().hex
+            route_headers = self._route_headers(preset, base_url, api_key, scope, thread, turn_id)
             native = remember and self.conversations is not None and bool(self.library.personal_ai())
             session_note, recent_memory = None, None
             if native:
@@ -1045,7 +1076,8 @@ class SimpleChat:
             preview.append({"role": "user", "content": user_content})
             folded_to = None
             if not plan_card and self._estimate_tokens(preview) > self.compact_tokens and len(recent) > self.keep_recent:
-                summary, folded_to = self._compact(base_url, model, api_key, summary, recent)
+                summary, folded_to = self._compact(base_url, model, api_key, summary, recent,
+                                                   extra_headers=route_headers)
                 if folded_to is not None:
                     recent = [t for t in recent if t["seq"] > folded_to]
 
@@ -1093,7 +1125,8 @@ class SimpleChat:
                 answer = ""
                 receipts: list = []  # (outcome, tool name, receipt) per call this turn
                 for _ in range(5):
-                    message = chat_completion_message(base_url, model, api_key, work, tools=tools)
+                    message = chat_completion_message(base_url, model, api_key, work, tools=tools,
+                                                      extra_headers=route_headers)
                     calls = message.get("tool_calls") or []
                     if not calls:
                         answer = message.get("content") or ""
@@ -1121,7 +1154,8 @@ class SimpleChat:
                     final = self._merge_system([*work, {"role": "system", "content": (
                         "Tool use has ended. Give your final answer to the original question now, "
                         "using only available evidence. Explain any gaps. Do not emit tool calls or XML.")}])
-                    response = chat_completion_message(base_url, model, api_key, final, tools=None)
+                    response = chat_completion_message(base_url, model, api_key, final, tools=None,
+                                                       extra_headers=route_headers)
                     answer = response.get("content") or ""
                     if response.get("tool_calls") or not answer.strip() or answer.lstrip().startswith("<tool_call>"):
                         # Tool use is over: a call the model asks for here is never
