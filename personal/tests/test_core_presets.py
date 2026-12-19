@@ -3,6 +3,7 @@
 Run with PYTHONPATH=personal python3 -B -m pytest personal/tests -q
 """
 
+from contextlib import closing
 import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -70,7 +71,7 @@ def _installed_db(root):
     """A store as an existing install leaves it: sealed columns on top of the old
     column-level UNIQUE on name_key."""
     path = root / "core-presets.sqlite3"
-    with sqlite3.connect(path) as db, db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.executescript(INSTALLED_SCHEMA)
         db.execute("INSERT INTO presets VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                    ("a" * 32, "Qwen・Local", "qwen・local", None, None, None, 1, None, 0, 0,
@@ -119,7 +120,7 @@ class MigrationTest(unittest.TestCase):
         CorePresets(self.root, _Agents(), None, self.store).list()
         second = CorePresets(self.root, _Agents(), None, self.store).list()
         self.assertEqual(len(second), 3)
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             columns = {row[1] for row in db.execute("PRAGMA table_info(presets)")}
         self.assertTrue({'sealed_at', 'migrated', 'parent_id', 'archived'} <= columns)
         self.assertTrue(all(card['sealOrigin'] == 'migration' and card['sealedAt'] for card in second))
@@ -130,12 +131,12 @@ class MigrationTest(unittest.TestCase):
         rows = {card["id"]: card for card in CorePresets(self.root, _Agents(), None, self.store).list()}
         for card in rows.values():
             self.assertIs(card["internet"], True)
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             values = {row[0] for row in db.execute("SELECT internet FROM presets")}
         self.assertEqual(values, {1})
 
     def test_chatgpt_plan_row_maps_to_codex_cli(self):
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("INSERT INTO presets VALUES (?,?,?,?,?,?,?)",
                        ("a" * 32, "Plan", "plan", "chatgpt-plan", "chatgpt-plan", "gpt-5", None))
         card = CorePresets(self.root, _Agents(), None, self.store).get("a" * 32)
@@ -164,7 +165,7 @@ class NewSchemaTest(unittest.TestCase):
 
     def test_fresh_database_has_new_columns(self):
         self.presets.list()
-        with sqlite3.connect(self.root / "core-presets.sqlite3") as db:
+        with closing(sqlite3.connect(self.root / "core-presets.sqlite3")) as db, db:
             columns = {row[1] for row in db.execute("PRAGMA table_info(presets)")}
         self.assertTrue({'endpoint', 'model', 'cli', 'internet', 'sealed_at'} <= columns)
 
@@ -211,7 +212,7 @@ class NewSchemaTest(unittest.TestCase):
         archived = self.presets.lookup(original["id"])
         self.assertTrue(archived["archived"])
         self.assertEqual(archived["sealedAt"], original["sealedAt"])
-        with sqlite3.connect(self.root / "core-presets.sqlite3") as db:
+        with closing(sqlite3.connect(self.root / "core-presets.sqlite3")) as db, db:
             sql = db.execute(
                 "SELECT sql FROM sqlite_master WHERE name='presets_active_name_key'").fetchone()[0]
         self.assertIn("archived=0", sql)
@@ -228,7 +229,7 @@ class NewSchemaTest(unittest.TestCase):
         self.assertEqual(presets.assignments()["conversation"], "a" * 32)
         replacement = presets.create({"name": "Old name"})
         self.assertEqual(replacement["name"], "Old name")
-        with sqlite3.connect(self.root / "core-presets.sqlite3") as db:
+        with closing(sqlite3.connect(self.root / "core-presets.sqlite3")) as db, db:
             # The old column-level UNIQUE is gone: two archived rows may share a key.
             db.execute("INSERT INTO presets VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                        ("c" * 32, "Old name", "old name", None, None, None, 1, None, 1, 0,
@@ -360,6 +361,51 @@ class DelegationBindingsTest(unittest.TestCase):
         self.presets.set_delegations(self.parent["id"], {"smol": self.child["id"]})
         self.presets.archive(self.parent["id"])
         self.assertEqual(self.presets.delegation_bindings(self.parent["id"]), {})
+
+
+class CardVisionTest(unittest.TestCase):
+    """A card reports whether its model reads images; a route the store does not own stays
+    undecided, so no warning is raised for a decision this store cannot make."""
+
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.store = OpenAICompatible(self.root)
+        self.presets = CorePresets(self.root, None, None, self.store)
+
+    def test_endpoint_card_reports_the_store_decision(self):
+        provider = self.store.configure(
+            {"name": "Local", "baseUrl": "http://127.0.0.1:18081/v1", "apiKey": "sk-local",
+             "models": ["qwen4-35b", "lfm3-1.7b"], "vision": {"lfm3-1.7b": True}})["id"]
+        sees = self.presets.create({"name": "Sees", "endpoint": provider, "model": "lfm3-1.7b"})
+        blind = self.presets.create({"name": "Blind", "endpoint": provider, "model": "qwen4-35b"})
+        self.assertIs(self.presets.lookup(sees["id"])["vision"], True)
+        self.assertIs(self.presets.lookup(blind["id"])["vision"], False)
+
+    def test_undecided_routes_report_no_vision_decision(self):
+        cli_only = self.presets.create({"name": "CLI Only", "cli": "oh-my-pi"})
+        self.assertIsNone(self.presets.lookup(cli_only["id"])["vision"])
+        provider = self.store.configure(
+            {"name": "Local", "baseUrl": "http://127.0.0.1:18081/v1", "apiKey": "sk-local",
+             "models": ["qwen4-35b"]})["id"]
+        card = self.presets.create({"name": "Removed Endpoint", "endpoint": provider, "model": "qwen4-35b"})
+        self.store.remove(provider)
+        self.assertIsNone(self.presets.lookup(card["id"])["vision"])
+
+    def test_models_for_endpoint_lists_active_card_models_sorted_and_unique(self):
+        provider = self.store.configure(
+            {"name": "Local", "baseUrl": "http://127.0.0.1:18081/v1", "apiKey": "sk-local"})["id"]
+        other = self.store.configure(
+            {"name": "Other", "baseUrl": "http://127.0.0.1:18082/v1", "apiKey": "sk-other"})["id"]
+        self.presets.create({"name": "B", "endpoint": provider, "model": "vendor/b"})
+        self.presets.create({"name": "A", "endpoint": provider, "model": "vendor/a"})
+        self.presets.create({"name": "Twice", "endpoint": provider, "model": "vendor/a"})
+        self.presets.create({"name": "Elsewhere", "endpoint": other, "model": "vendor/c"})
+        archived = self.presets.create({"name": "Gone", "endpoint": provider, "model": "vendor/z"})
+        self.presets.archive(archived["id"])
+        self.assertEqual(self.presets.models_for_endpoint(provider), ["vendor/a", "vendor/b"])
+        self.assertEqual(self.presets.models_for_endpoint(other), ["vendor/c"])
 
 
 if __name__ == "__main__":

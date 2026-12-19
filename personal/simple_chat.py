@@ -41,6 +41,7 @@ import sqlite3
 from uuid import uuid4
 
 from memory_models import chat_completion, chat_completion_message
+from openai_provider import vision_for
 
 logger = logging.getLogger(__name__)
 from core_presets import identity_anchor
@@ -63,6 +64,15 @@ MAX_IMAGE_ATTACHMENTS = 6
 MAX_IMAGE_BASE64 = 8 * 1024 * 1024  # per-image base64 cap (~6 MB decoded)
 # Rough per-image token cost for the context-budget estimate (vision tokens).
 IMAGE_TOKEN_ESTIMATE = 1200
+# A turn that ran tools but got no closing answer from the model is disclosed
+# from its receipts instead of discarded. Bound each receipt and the whole turn.
+TOOL_DISCLOSURE_EXCERPT = 1200
+TOOL_DISCLOSURE_TOTAL = 6000
+TOOL_OUTCOME_LABELS = {
+    "executed": "ran",
+    "refused": "not run",
+    "uncertain": "may have run; no verified result",
+}
 
 TEXT_EXTENSIONS = {
     "txt", "md", "markdown", "rst", "csv", "tsv", "json", "yaml", "yml", "toml",
@@ -219,7 +229,11 @@ class WebActivity:
         except Exception:
             status = "failed"
             logger.warning("Card chat %s failed", kind)
-            return '{"status":"failed","note":"Web tool unavailable."}'
+            # A transport failure returns no receipt: the request may still have
+            # reached the backend, so never report it as an empty result.
+            return json.dumps({"status": "failed", "unverified": True, "note": (
+                "The web tool returned no receipt; the request may still have reached the "
+                "network. This is unverified, not evidence of no results.")}, ensure_ascii=False)
         finally:
             with self.lock:
                 event["status"] = status
@@ -695,8 +709,11 @@ class SimpleChat:
         query = arguments.get("query") or ""
         try:
             entries = recent() if recent and not query else self.library.memories(scope, query, limit=8)
-        except Exception:
-            entries = []
+        except Exception:  # noqa: BLE001 - an unreadable store is not an empty store
+            # No receipt came back, so this must never read as "no matches".
+            return json.dumps({"status": "unavailable", "unverified": True, "note": (
+                "The memory lookup did not complete, so this is not evidence that nothing matches.")},
+                ensure_ascii=False)
         found = [{"id": entry.get("id"), "text": (entry.get("text") or entry.get("excerpt") or "")}
                  for entry in entries if (entry.get("text") or entry.get("excerpt"))]
         if not found:
@@ -715,6 +732,68 @@ class SimpleChat:
             delivered.extend({"id": item["id"], "kind": "requested", "channel": name}
                              for item in kept if item.get("id"))
         return json.dumps(result, ensure_ascii=False)
+
+    def _call_tool(self, scope, name, arguments, *, activity, web_refusal, permitted, recent, delivered):
+        """Run one model-requested tool call and report how it ended.
+
+        Returns ``(outcome, output)``: ``output`` is the receipt handed back to
+        the model, ``outcome`` is one of ``executed`` (the tool ran; its result
+        is authoritative), ``refused`` (rejected before any effect: not an
+        offered tool, web off for this card, memory access off, or credential
+        material in the arguments) or ``uncertain`` (the request may have
+        reached the tool but no authoritative receipt came back). A refused or
+        uncertain call is never retried here.
+        """
+        if name in WEB_KINDS:
+            refusal = web_refusal(name, arguments)
+            if refusal is not None:
+                return "refused", refusal
+            output = activity.run(name, arguments if isinstance(arguments, dict) else {})
+        elif not permitted():
+            return "refused", "Memory access is disabled."
+        else:
+            output = self._run_tool_call(scope, name, arguments, recent, delivered)
+            if name != "recall_memories":
+                return "refused", output  # _run_tool_call: "That tool is unavailable."
+        return ("uncertain" if self._unverified(output) else "executed"), output
+
+    @staticmethod
+    def _unverified(output):
+        """True when a tool receipt reports that it could not verify execution."""
+        try:
+            result = json.loads(output)
+        except (ValueError, TypeError):
+            return False
+        return isinstance(result, dict) and result.get("unverified") is True
+
+    @staticmethod
+    def _tool_disclosure(receipts, replays):
+        """The assistant turn written when tools ran but the model gave no
+        closing answer: every receipt is preserved and labelled as executed,
+        refused or unverified, so nothing is silently dropped or replayed.
+        Returns None when no tool call was made (there is nothing to preserve).
+        """
+        if not receipts:
+            return None
+        parts = ["The model produced no closing answer for this turn. What actually ran on "
+                 "your behalf is preserved below; do not repeat an action marked as completed."]
+        used = 0
+        for outcome, name, output in receipts:
+            text = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)
+            excerpt = text[:TOOL_DISCLOSURE_EXCERPT]
+            if len(text) > TOOL_DISCLOSURE_EXCERPT:
+                excerpt += "\n[truncated]"
+            block = f"\n\n{name} ({TOOL_OUTCOME_LABELS[outcome]}):\n{excerpt}"
+            if used + len(block) > TOOL_DISCLOSURE_TOTAL:
+                parts.append("\n\n[Further tool results omitted to keep this reply bounded.]")
+                break
+            parts.append(block)
+            used += len(block)
+        asked = sorted({str(item) for item in replays if item})
+        if asked:
+            parts.append("\n\nAfter tool use ended the model asked to call " +
+                         ", ".join(asked) + " again; that was not run.")
+        return "".join(parts)
 
     def _memory_preamble(self, scope, question):
         """Orientation + identity anchor as ONE leading system message.
@@ -836,6 +915,10 @@ class SimpleChat:
             base_url = None
         else:
             base_url, model, api_key = self._card_endpoint(preset)
+        # A ChatGPT-plan card is always multimodal; an endpoint card follows the
+        # provider store's per-model decision, defaulting to text-only so an image
+        # is withheld with a warning rather than sent to a model that cannot read it.
+        reads_images = plan_card or vision_for(self.providers.get(preset["endpoint"]), model)
         if api_key and api_key in question:
             raise InputError("The message contains credential material.")
 
@@ -844,15 +927,26 @@ class SimpleChat:
             return allowed is None or allowed(preset)
         endpoint_recall = not plan_card and self.library is not None and can_recall()
 
-        def call_web(name, arguments):
+        def web_refusal(name, arguments):
+            """The reason this web call never reaches the tool, or None."""
             if not web_search or name not in WEB_KINDS:
                 return "Web tool unavailable for this card."
             if api_key and api_key in json.dumps(arguments, ensure_ascii=False):
                 return "Credential material cannot be sent to a web tool."
-            return activity.run(name, arguments if isinstance(arguments, dict) else {})
+            return None
+
+        def call_web(name, arguments):
+            refusal = web_refusal(name, arguments)
+            return refusal if refusal is not None else activity.run(
+                name, arguments if isinstance(arguments, dict) else {})
 
         files = data.get("files")
         text_files, images = self._split_attachments(files)
+        # A text-only model gets no vision parts; the withheld image is announced in
+        # the response, so an attachment is never silently discarded.
+        withheld = bool(images) and not reads_images
+        if withheld:
+            images = []
 
         injected = []
         recalled = []
@@ -997,6 +1091,7 @@ class SimpleChat:
                 tools = tools or None
                 work = [dict(m) for m in messages]
                 answer = ""
+                receipts: list = []  # (outcome, tool name, receipt) per call this turn
                 for _ in range(5):
                     message = chat_completion_message(base_url, model, api_key, work, tools=tools)
                     calls = message.get("tool_calls") or []
@@ -1014,9 +1109,11 @@ class SimpleChat:
                         except (ValueError, TypeError):
                             arguments = {}
                         name = function.get("name")
-                        output = (call_web(name, arguments) if name in WEB_KINDS else
-                                  self._run_tool_call(scope, name, arguments, recent_memory, recalled)
-                                  if endpoint_recall and can_recall() else "Memory access is disabled.")
+                        outcome, output = self._call_tool(
+                            scope, name, arguments, activity=activity, web_refusal=web_refusal,
+                            permitted=lambda: endpoint_recall and can_recall(),
+                            recent=recent_memory, delivered=recalled)
+                        receipts.append((outcome, name if isinstance(name, str) and name else "unknown tool", output))
                         work.append({"role": "tool", "tool_call_id": call.get("id"), "content": output})
                 if not answer.strip():
                     # Without tool definitions some templates still continue the
@@ -1027,7 +1124,15 @@ class SimpleChat:
                     response = chat_completion_message(base_url, model, api_key, final, tools=None)
                     answer = response.get("content") or ""
                     if response.get("tool_calls") or not answer.strip() or answer.lstrip().startswith("<tool_call>"):
-                        raise InputError("The model did not provide a final answer after tool use. Please retry.")
+                        # Tool use is over: a call the model asks for here is never
+                        # replayed, and a call that already ran keeps its receipt
+                        # instead of being discarded behind a "retry" error.
+                        asked = [c.get("function", {}).get("name") for c in (response.get("tool_calls") or [])]
+                        answer = self._tool_disclosure(receipts, asked) or ""
+                        if not answer:
+                            raise InputError(
+                                "The model did not provide a final answer and asked for no tool. "
+                                "Nothing was sent to a tool, so the message can be sent again safely.")
             if api_key and api_key in answer:
                 raise RuntimeError("The completion provider returned credential material.")
             db.execute("BEGIN IMMEDIATE")
@@ -1088,6 +1193,10 @@ class SimpleChat:
                                        model=model, memory_events=recalled) if remember else None
         response = {"memoryWarning": bool(native and not captured), "reply": answer, "turns": turns,
                     "sources": sources, "webActivity": events, "conversationId": thread}
+        if withheld:
+            response["attachmentNotice"] = (
+                "The attached image was not sent to this model, which is set to text only. "
+                "Set image support for it under Settings → OpenAI-compatible providers.")
         if using_uid:
             response["conversationUid"] = thread
         return response

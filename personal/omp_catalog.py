@@ -20,6 +20,8 @@ from pathlib import Path
 from tempfile import mkdtemp
 from urllib.parse import urlsplit
 
+from openai_provider import vision_for
+
 KEY_ENV = "OMP_PROVIDER_KEY"
 PROFILE_FIELDS = ("baseUrl", "api", "auth")
 # OMP model roles a delegation binding may target (see core_presets.DELEGATION_ROLES).
@@ -64,13 +66,20 @@ def _heal_model(model):
     return {**model, "compat": compat}
 
 
-# A conservative default for an OpenAI Chat Completions model reached over HTTPS.
+# A conservative default for an OpenAI Chat Completions model reached over HTTPS. Its
+# text-only ``input`` is the fallback: a model the store has not proven to read images is
+# declared text-only, so OMP never sends it an image block it cannot accept.
 DEFAULT_MODEL = {
     "input": ["text"],
     "contextWindow": 131072,
     "maxTokens": 8192,
     "compat": {"supportsStore": False, "supportsDeveloperRole": False, "maxTokensField": "max_tokens"},
 }
+
+
+def _model_input(entry, model_id):
+    """The generated model's ``input`` list: images only when the store says it reads them."""
+    return ["text", "image"] if vision_for(entry, model_id) else ["text"]
 
 
 def delegate_provider_id(endpoint, delegate_id):
@@ -139,6 +148,7 @@ class OmpCatalog:
                 row = {"id": key, "name": f"Oh My Pi · {model.get('name') or model['id']}"[:64],
                        "command": "omp", "args": ["acp"], "modelBinding": [selector, base], "settings": settings}
                 metadata = {"family": "oh-my-pi", "modelProvider": name, "model": model["id"], "endpoint": public_url, "contextWindow": model.get("contextWindow"),
+                            "vision": isinstance(model.get("input"), list) and "image" in model["input"],
                             "recallLocal": public_url is not None and endpoint.hostname in ("127.0.0.1", "::1", "localhost")}
                 if selector == self.selectors[0]:
                     result.append(({**row, "id": "oh-my-pi"}, {**metadata, "aliasFor": key}))
@@ -186,7 +196,7 @@ class OmpCatalog:
                 continue
             provider_id = delegate_provider_id(endpoint, binding.get("delegateId"))
             spec = {"providerId": provider_id, "baseUrl": base, "model": model,
-                    "modelDict": {"id": model, "name": model, **DEFAULT_MODEL}}
+                    "modelDict": {"id": model, "name": model, **DEFAULT_MODEL, "input": _model_input(entry, model)}}
             if key:
                 env_name = DELEGATE_KEY_PREFIX + endpoint[:8]
                 spec["envKey"] = env_name
@@ -218,7 +228,8 @@ class OmpCatalog:
                 runtime_id = "omp-model-" + sha256(selector.encode()).hexdigest()[:24]
                 provider = {"baseUrl": base, "api": "openai-completions"}
                 metadata = {"family": "oh-my-pi", "modelProvider": entry["name"], "model": model_id,
-                            "endpoint": base, "recallLocal": False, "contextWindow": DEFAULT_MODEL["contextWindow"]}
+                            "endpoint": base, "recallLocal": False, "contextWindow": DEFAULT_MODEL["contextWindow"],
+                            "vision": vision_for(entry, model_id)}
                 if card_id:
                     metadata["cardId"] = card_id
                 if delegate_bindings:
@@ -231,7 +242,7 @@ class OmpCatalog:
                     provider["auth"] = "none"
                 if env:
                     metadata["env"] = env
-                model = {"id": model_id, "name": model_id, **DEFAULT_MODEL}
+                model = {"id": model_id, "name": model_id, **DEFAULT_MODEL, "input": _model_input(entry, model_id)}
                 settings = self.settings(entry["id"], provider, [model], selector, delegates=delegates)
                 row = {"id": runtime_id, "name": f"{entry['name']} · {model_id}"[:64], "command": "omp",
                        "args": ["acp"], "modelBinding": [selector, base], "settings": settings}

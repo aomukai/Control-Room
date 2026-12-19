@@ -433,14 +433,12 @@
         entry.title = preset.name;
         return entry;
       }));
-      const manual = document.createElement("optgroup");
-      manual.label = "Manual runtimes";
-      for (const runtime of runtimeOptions.filter(row => !row.aliasFor)) {
-        manual.append(option(`runtime:${runtime.id}`, runtime.name, runtime.available === false));
-      }
-      ideCard.replaceChildren(cards, manual);
-      ideCard.value = current?.id || `runtime:${element("native-runtime").value}`;
-      ideCard.title = current?.name || ideCard.selectedOptions[0]?.textContent || "Choose a core";
+      // The toolbar shows saved cores only; a manual route is chosen under
+      // Settings → CLI runtimes and reads as "No core" here.
+      const placeholder = option("", "Choose a core", true);
+      ideCard.replaceChildren(...(current ? [cards] : [placeholder, cards]));
+      ideCard.value = current?.id || "";
+      ideCard.title = current?.name || "Choose a core";
     }
   }
 
@@ -1291,10 +1289,7 @@
   }
   window.refreshIdeCore = renderIdeCore;
   ideCard.addEventListener("change", () => {
-    const value = ideCard.value;
-    if (!value.startsWith("runtime:")) return choosePreset(value);
-    renderIdeCore();
-    return selectManualNativeRoute(value.slice("runtime:".length), "");
+    if (ideCard.value) choosePreset(ideCard.value);
   });
   selector.addEventListener("change", () => choosePreset(selector.value));
   edit.addEventListener("change", () => editFields(edit.value));

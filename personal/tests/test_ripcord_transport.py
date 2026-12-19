@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -22,10 +23,17 @@ def rpc(url, args=None, **headers):
         return json.load(response)["result"]
 
 
+def cli_env(url):
+    env = {"CONTROL_ROOM_RECALL_URL": url}
+    if sys.platform == "win32" and os.environ.get("SYSTEMROOT"):
+        env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+    return env
+
+
 def cli(url):
     script = Path(__file__).resolve().parents[1] / "ripcord.py"
     return subprocess.run([sys.executable, "-I", str(script), "--objective", "a", "--verified", "b",
-                           "--next-action", "cd"], env={"CONTROL_ROOM_RECALL_URL": url},
+                           "--next-action", "cd"], env=cli_env(url),
                           capture_output=True, text=True, timeout=5)
 
 
@@ -76,3 +84,12 @@ class RipcordTransportTest(unittest.TestCase):
         self.assertNotIn(self.url, result.stderr)
         self.assertNotEqual(cli('').returncode, 0)
         self.assertEqual(self.submit.call_count, 2)
+
+    def test_context_status_cli(self):
+        server = TurnRecallServer(None, context_status=lambda: {"used": 7})
+        self.addCleanup(server.close)
+        script = Path(__file__).resolve().parents[1] / "ripcord.py"
+        result = subprocess.run([sys.executable, "-I", str(script), "--context-status"],
+                                env=cli_env(server.url), capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"used": 7})

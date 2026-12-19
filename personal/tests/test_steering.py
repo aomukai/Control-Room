@@ -70,16 +70,23 @@ class SteeringMethodTest(unittest.TestCase):
         class Recorder:
             def __init__(self):
                 self.calls = []
+                self.events = []
 
             def record_steer(self, scope, conversation, turn, message, *, offset=0):
                 self.calls.append((scope, conversation, turn, message, offset))
                 return 1
+
+            def record_lifecycle(self, scope, conversation, turn, kind, *,
+                                 state=None, pred_turn=None, succ_turn=None, detail=None):
+                self.events.append((scope, conversation, turn, kind, state, detail))
 
         recorder = Recorder()
         runtime, session = self._runtime(recorder)
         session.steering_supported = True
         runtime.steer("m1", "s1", "also add risk")
         self.assertEqual(recorder.calls, [("m1", "c", "s1", "also add risk", 0)])
+        self.assertEqual(recorder.events,
+                         [("m1", "c", "s1", "steer.accepted", "accepted", {"pending": 1})])
 
 
 class SteerRecordTest(unittest.TestCase):

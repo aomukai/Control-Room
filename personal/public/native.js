@@ -83,6 +83,31 @@ function renderNativeProviderControls() {
   model.value = "";  // plan models are disabled; Codex uses its own config
   model.title = "Select your model — unavailable with Codex: set your model configuration inside Codex.";
   element("native-plan-control").hidden = runtime.value !== "codex" || !planModels.length;
+  renderAttachmentWarning();
+}
+
+// The runtime this turn will actually route through: a card route in the IDE uses
+// the card's CLI, everything else the runtime picker.
+function nativeTurnRuntimeId() {
+  const preset = window.activeCorePreset?.(nativeMode);
+  return nativeMode === "files-view" && workspaceView && preset
+    ? preset.cli
+    : element("native-runtime").value;
+}
+
+// Announce an attached image the routed model cannot read, so it is sent as a note
+// instead of pixels and never silently dropped. A card with a stored endpoint owns
+// the decision; the runtime row speaks for the CLI/plan routes the store does not
+// model.
+function renderAttachmentWarning() {
+  const preset = window.activeCorePreset?.(nativeMode);
+  const runtime = runtimeOptions.find(({ id }) => id === nativeTurnRuntimeId());
+  const vision = typeof preset?.vision === "boolean" ? preset.vision : runtime?.vision;
+  const warning = vision === false && nativeAttachments.items.some((item) => item.kind === "image")
+    ? "This model is set to text only, so the attached image is described as a note, not sent as pixels. Set image support under Settings → OpenAI-compatible providers."
+    : "";
+  show("native-attachment-warning", warning);
+  element("native-attachment-warning").hidden = !warning;
 }
 
 function renderRuntimeRegistry() {
@@ -270,16 +295,14 @@ element("native-rollover").addEventListener("change", ({ target }) => {
   const view = nativeView;
   if (!view?.supportsRollover) return;
   view.rollover = target.checked;
-  if (!view.rollover) cancelRollover();
+  if (!view.rollover) stopPendingRollover(view, currentConversation());
   rolloverPrefs.set(view.rolloverKey, view.rollover);
   try { localStorage.setItem(view.rolloverKey, view.rollover ? "1" : "0"); } catch { /* session only */ }
 });
 element("native-rollover-cancel").addEventListener("click", () => {
-  cancelRollover();
-  const state = currentConversation();
-  if (state) refreshNativeControls(state);
+  stopPendingRollover(nativeView, currentConversation());
 });
-document.addEventListener("visibilitychange", () => { if (document.hidden) cancelRollover(); });
+// The host owns continuation, so leaving the page only stops browser reporting.
 window.addEventListener("pagehide", () => cancelRollover());
 window.addEventListener("storage", (event) => {
   if (nativeView && event.key === nativeView.rolloverKey) {
@@ -295,7 +318,7 @@ function rolloverStatus(text) {
 
 function liveRollover(view, state, job) {
   return job && view.rolloverJob === job && view === nativeView && currentConversation() === state
-    && mode === "files-view" && !document.hidden && view.available && view.rollover
+    && mode === "files-view" && view.available && view.rollover
     && workspaceView?.id === view.workspaceId && state.conversationId === job.conversationId
     && state.sessionId === job.turnId && !state.needsTranscript && !state.stopping
     && !state.sending && !state.queued.length && !state.error;
@@ -345,16 +368,60 @@ function retryCheckpointId(view, state) {
   return id && (!state.sessionId || id === state.sessionId) ? id : null;
 }
 
-element("native-resume-checkpoint").addEventListener("click", () => {
+// The host owns continuation: the browser only reports it and adopts the turn
+// the host started. An explicit cancel or a disabled toggle stops the host.
+function stopPendingRollover(view, state) {
+  const job = view?.rolloverJob;
+  cancelRollover(view);
+  if (state) refreshNativeControls(state);
+  if (!job?.checkpoint || !view?.workspaceId) return;
+  request(`${view.base}/${encodeURIComponent(job.turnId)}/cancel`, { body: {} }).catch(() => {
+    // The host keeps its own continuation decision when it cannot be reached.
+  });
+}
+
+function adoptContinued(view, state, sessionId) {
+  if (!sessionId || state.sessionId === sessionId) return;
+  cancelRollover(view);
+  state.error = "";
+  state.sessionId = sessionId;
+  state.status = "queued";
+  state.cursor = 0;
+  state.replayAnswer = true;
+  state.awaitingUser = false;
+  state.completedMs = 0;
+  state.startedAt = Date.now();
+  state.turns.push({ question: "Resume from your verified checkpoint.", answer: "",
+    speaker: view.mindName, created: new Date(state.startedAt).toISOString() });
+  // Arm this turn so its own checkpoint is followed the same way.
+  view.rolloverJob = view.rollover && view.supportsRollover && mode === "files-view"
+    ? { controller: new AbortController(), grant: bindingBody(view).memoryGrant,
+      conversationId: state.conversationId, turnId: sessionId } : null;
+  storeNativeState(view.key, state);
+  renderNativeScope();
+  refreshNativeControls(state);
+  loadNativeHistory(view);
+  pollNative(view);
+}
+
+element("native-resume-checkpoint").addEventListener("click", async () => {
   const view = nativeView, state = currentConversation();
   const turnId = retryCheckpointId(view, state);
-  if (!turnId || document.hidden || mode !== "files-view" || workspaceView?.id !== view.workspaceId) return;
+  if (!turnId || mode !== "files-view" || workspaceView?.id !== view.workspaceId) return;
   cancelRollover(view);
+  const route = nativeMemoryRoute(view);
+  const valid = () => nativeView === view && currentConversation() === state;
+  const job = { controller: new AbortController(), grant: null, checkpoint: true, resume: true,
+    waiting: true, conversationId: state.conversationId, turnId };
+  view.rolloverJob = job;
+  const choice = await window.authorizeMemoryDestination(route, valid);
+  if (!valid() || view.rolloverJob !== job || !choice.accepted) return cancelRollover(view);
+  window.activateMemoryDestination(route);
   state.error = "";
   state.sessionId = turnId;
   state.status = "completed";
-  view.rolloverJob = { controller: new AbortController(), grant: bindingBody(view).memoryGrant,
-    checkpoint: true, conversationId: state.conversationId, turnId };
+  job.grant = window.memoryGrantFor(route);
+  job.waiting = false;
   finishRollover(view, state);
   refreshNativeControls(state);
 });
@@ -369,38 +436,37 @@ function finishRollover(view, state) {
   job.waiting = true;
   rolloverStatus("Waiting for Mycelium to verify the checkpoint…");
   const waitingSince = Date.now();
-  let seconds = 5;
-  function countdown() {
-    if (view.rolloverJob !== job) return;
-    if (!liveRollover(view, state, job) || turnRunning(state)) return cancelRollover(view);
-    if (seconds === 0) {
-      rolloverStatus("Checking permission to resume…");
-      startNativeTurn(view, state, "Resume from your verified checkpoint.", { resumeFrom: job.turnId });
-      return;
-    }
-    rolloverStatus(`Checkpoint verified. Resuming in this chat in ${seconds--}s…`);
-    job.timer = setTimeout(countdown, 1000);
-  }
   async function check() {
     if (view.rolloverJob !== job) return;
     if (!liveRollover(view, state, job)) return cancelRollover(view);
     try {
       const result = await request(`${view.base}/${encodeURIComponent(job.turnId)}/rollover`, {
-        body: { workspaceId: view.workspaceId }, signal: job.controller.signal,
+        body: {
+          workspaceId: view.workspaceId, resume: Boolean(job.resume),
+          memoryGrant: job.resume ? job.grant : undefined,
+        },
+        signal: job.controller.signal,
       });
       if (view.rolloverJob !== job) return;
-      if (result.ready === true) countdown();
-      else if (result.ready === false) {
-        const elapsed = Math.floor((Date.now() - waitingSince) / 1000);
-        if (elapsed >= 600) throw new Error("Still waiting for memory. Use Resume checkpoint to retry.");
-        rolloverStatus(`Saving checkpoint to Mycelium… ${elapsed}s elapsed. Auto-resume is still on.`);
-        job.timer = setTimeout(check, elapsed < 90 ? 1000 : 5000);
+      const continuation = result.continuation;
+      if (continuation?.sessionId) return adoptContinued(view, state, continuation.sessionId);
+      if (continuation?.state === "failed") {
+        throw new Error(continuation.message || "The continuation did not start.");
       }
-      else throw new Error("Invalid checkpoint response.");
+      const elapsed = Math.floor((Date.now() - waitingSince) / 1000);
+      if (elapsed >= 600) throw new Error("Still waiting for memory. Use Resume checkpoint to retry.");
+      if (result.ready === true) {
+        // Verified: the host resumes on its own; this banner only reports it.
+        rolloverStatus("Checkpoint verified. Control Room is resuming this task…");
+        job.timer = setTimeout(check, 5000);
+      } else if (result.ready === false) {
+        rolloverStatus(`Saving checkpoint to Mycelium… ${elapsed}s elapsed. The host is still preparing the continuation.`);
+        job.timer = setTimeout(check, elapsed < 90 ? 1000 : 5000);
+      } else throw new Error("Invalid checkpoint response.");
     } catch (error) {
       if (view.rolloverJob !== job) return;
       cancelRollover(view);
-      state.error = `Auto-resume stopped: ${error.message}`;
+      state.error = `Continuation stopped: ${error.message}`;
       refreshNativeControls(state);
     }
   }
@@ -423,14 +489,13 @@ function changeNativeScope() {
         : "Choose a workspace for the IDE agent.";
     show("native-scope", message);
     element("native-scope").removeAttribute("title");
-    element("native-runtime-control").hidden = true;
-    element("native-plan-control").hidden = true;
     element("native-panel").hidden = true;
     element("native-question").value = "";
     for (const id of ["native-history", "native-approvals", "native-activity"]) element(id).replaceChildren();
     show("native-status");
     show("native-error");
     show("native-capture");
+    renderAttachmentWarning();
     return;
   }
 
@@ -469,15 +534,15 @@ function changeNativeScope() {
   show("native-scope", scopeLabel);
   element("native-scope").title = scopeLabel;
   show("native-heading", isWorkbenchChat ? "Chat" : "Agent chat");
-  element("native-runtime-control").hidden = false;
-  element("native-plan-control").hidden = runtimeId !== "codex" || !planModels.length;
   const composerLabel = `Message to ${mindDisplayName()}`;
   show("native-question-label", composerLabel);
   element("native-question").placeholder = composerLabel;
   element("native-panel").hidden = false;
   if (!isWorkbenchChat) layoutNativeFields(true);
   renderNativeScope();
+  renderAttachmentWarning();
   nativeView.historyTask = loadNativeHistory(nativeView);
+  loadActiveTasks();
   if (!currentConversation().needsTranscript) pollNative(nativeView);
 }
 
@@ -503,15 +568,44 @@ function bindingBody(view) {
   };
 }
 
+// Readable history labels: the host supplies the conversation title, this adds how
+// recent the row is and what state it is in.
+const HISTORY_STATUS_LABELS = {
+  running: "Running", approval: "Needs approval", decision: "Needs decision",
+  checkpoint: "Checkpoint", delegated: "Delegated",
+  done: "Done", cancelled: "Cancelled", failed: "Failed",
+};
+
+function formatHistoryStamp(value) {
+  const when = new Date(value || "");
+  if (Number.isNaN(when.getTime())) return "";
+  const minutes = Math.round((Date.now() - when.getTime()) / 60000);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes}m ago`;
+  if (minutes < 60 * 24) return `${Math.floor(minutes / 60)}h ago`;
+  return when.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+function historyEntryLabel(row) {
+  const title = (row.title || "").trim() || "Untitled conversation";
+  return [title, formatHistoryStamp(row.updated || row.created), HISTORY_STATUS_LABELS[row.status] || ""]
+    .filter(Boolean).join(" · ");
+}
+
 function showSavedNativeHistory(view, state) {
   const selector = element("native-conversations");
   const history = view.history || [];
-  const choices = history.map(({ id, title }) => {
-    const runtime = runtimeOptions.find(({ id }) => id === view.runtimeId)?.name;
-    const prefix = runtime && `${runtime} · `;
-    const label = view.workspaceId && prefix && title.startsWith(prefix) ? title.slice(prefix.length) : title;
-    const entry = nativeOption(id, label);
-    entry.title = title;
+  // Discovery refreshes on a timer; an unchanged list must not rebuild the select
+  // and close a dropdown the user has open.
+  const signature = JSON.stringify([
+    state.conversationId, state.turns[0]?.question || "",
+    history.map(({ id, title, updated, created, status }) => [id, title, updated || created || "", status || ""]),
+  ]);
+  if (view.historySignature === signature) return;
+  view.historySignature = signature;
+  const choices = history.map((row) => {
+    const entry = nativeOption(row.id, historyEntryLabel(row));
+    entry.title = [row.title, row.updated || row.created, HISTORY_STATUS_LABELS[row.status] || ""].filter(Boolean).join(" · ");
     return entry;
   });
   if (state.conversationId && !history.some(({ id }) => id === state.conversationId)) {
@@ -521,6 +615,147 @@ function showSavedNativeHistory(view, state) {
   selector.value = state.conversationId || "";
   const selected = selector.selectedOptions[0];
   selector.title = selected?.title || selected?.textContent || "";
+}
+
+// ---- Active tasks -----------------------------------------------------------
+// One authoritative feed from the host: live turns, pending approvals, durable
+// decision and checkpoint records, delegated runs — across every workspace. The
+// toolbar count and the panel both render that feed; neither is inferred here.
+const activeTaskState = { tasks: [], count: 0, loading: false, loaded: false, generation: 0 };
+
+function activeTaskBadges(task) {
+  return [...new Set(Array.isArray(task?.states) ? task.states : [])]
+    .map((state) => HISTORY_STATUS_LABELS[state] || "")
+    .filter(Boolean);
+}
+
+function activeTaskRow(task) {
+  const item = document.createElement("li");
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "active-task";
+  button.dataset.taskId = task.id || task.turnId || "";
+  const title = document.createElement("span");
+  title.className = "active-task-title";
+  title.textContent = (task.title || "").trim() || task.question || "Untitled conversation";
+  const meta = document.createElement("span");
+  meta.className = "active-task-meta";
+  meta.textContent = [
+    task.workspaceName || "No workspace",
+    formatHistoryStamp(task.updated || task.created),
+    task.origin === "delegation" ? "Delegated" : task.origin === "mercury" ? "Mercury" : "",
+  ].filter(Boolean).join(" · ");
+  const badges = document.createElement("span");
+  badges.className = "active-task-badges";
+  for (const label of activeTaskBadges(task)) {
+    const badge = document.createElement("span");
+    badge.className = "active-task-badge";
+    badge.textContent = label;
+    badges.append(badge);
+  }
+  button.append(title, meta, badges);
+  button.title = [task.question, task.workspaceId || "No workspace"].filter(Boolean).join("\n");
+  button.addEventListener("click", () => openActiveTask(task));
+  item.append(button);
+  return item;
+}
+
+function renderActiveTasks() {
+  const button = element("active-tasks-open");
+  const count = activeTaskState.count;
+  button.classList.toggle("has-tasks", count > 0);
+  button.setAttribute("aria-label", `Active tasks: ${count} ${count === 1 ? "task" : "tasks"}`);
+  show("active-tasks-count", String(count));
+  element("active-tasks-list").replaceChildren(...activeTaskState.tasks.map(activeTaskRow));
+  show("active-tasks-status", activeTaskState.tasks.length ? "" :
+    activeTaskState.loaded ? "Nothing is running or waiting." : "Checking…");
+}
+
+async function loadActiveTasks({ announce = false } = {}) {
+  if (activeTaskState.loading || !activeView?.id) return;
+  activeTaskState.loading = true;
+  const generation = ++activeTaskState.generation;
+  try {
+    const feed = await request(`${activeView.base}/active-tasks`);
+    if (generation !== activeTaskState.generation) return;
+    const tasks = (Array.isArray(feed?.tasks) ? feed.tasks : []).filter((task) => task?.conversationId);
+    activeTaskState.tasks = tasks;
+    activeTaskState.count = Number.isFinite(feed?.count) ? feed.count : tasks.length;
+    activeTaskState.loaded = true;
+    show("active-tasks-error");
+    renderActiveTasks();
+  } catch (error) {
+    if (generation !== activeTaskState.generation) return;
+    if (announce) show("active-tasks-error", error.message);
+  } finally {
+    activeTaskState.loading = false;
+  }
+}
+
+function openActiveTasks() {
+  element("active-tasks-panel").showModal();
+  element("active-tasks-open").setAttribute("aria-expanded", "true");
+  renderActiveTasks();
+  loadActiveTasks({ announce: true });
+}
+
+function closeActiveTasks() {
+  const panel = element("active-tasks-panel");
+  if (panel.open) panel.close();
+  element("active-tasks-open").setAttribute("aria-expanded", "false");
+}
+
+// Open a saved conversation through the same path the picker uses, so the
+// transcript is read back from the host instead of replayed from memory.
+function selectNativeConversation(view, conversationId) {
+  if (!view || !conversationId || currentConversation()?.conversationId === conversationId) return;
+  const selected = newConversationState();
+  selected.conversationId = conversationId;
+  selected.needsTranscript = true;
+  selected.draft = savedNativeDrafts.get(nativeDraftKey(view, conversationId)) || "";
+  nativeStates.set(view.key, selected);
+  storeNativeState(view.key, selected);
+  changeNativeScope();
+}
+
+function hasNativeOption(select, value) {
+  return Boolean(select) && Array.from(select.options || [], (entry) => entry.value).includes(value);
+}
+
+function activeTaskViewReady(task) {
+  return Boolean(nativeView)
+    && (!task.workspaceId || nativeView.workspaceId === task.workspaceId)
+    && (!task.runtimeId || nativeView.runtimeId === task.runtimeId)
+    && (!task.presetId || nativeView.presetId === task.presetId);
+}
+
+// Navigate to the workspace and conversation a task already belongs to. The task
+// keeps running: nothing here cancels, stops, re-binds or re-routes it, and its own
+// core is adopted only so the conversation renders in its own context.
+async function openActiveTask(task) {
+  closeActiveTasks();
+  if (!task?.conversationId) return;
+  const workspaces = element("workspace-select");
+  if (task.workspaceId && hasNativeOption(workspaces, task.workspaceId) && workspaces.value !== task.workspaceId) {
+    workspaces.value = task.workspaceId;
+    workspaces.dispatchEvent(new Event("change"));
+  }
+  if (mode !== "files-view") setMode("files-view");
+  const cards = element("core-preset-select");
+  if (task.presetId) {
+    if (hasNativeOption(cards, task.presetId) && window.activeCorePreset?.("files-view")?.id !== task.presetId) {
+      cards.value = task.presetId;
+      cards.dispatchEvent(new Event("change"));
+    }
+  } else if (task.runtimeId) {
+    await selectManualNativeRoute(task.runtimeId, task.model || "");
+  }
+  // The view rebinds asynchronously (memory authorization, history load), so wait
+  // briefly for the task's own route before opening its conversation.
+  for (let attempt = 0; attempt < 40 && !activeTaskViewReady(task); attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  selectNativeConversation(nativeView, task.conversationId);
 }
 
 async function loadNativeHistory(view) {
@@ -765,6 +1000,7 @@ function syncNativeElapsedTimer() {
 }
 
 new MutationObserver(() => {
+  renderAttachmentWarning();
   const state = nativeView && currentConversation();
   if (state && turnRunning(state)) refreshNativeControls(state);
 }).observe(element("native-chips"), { childList: true });
@@ -1108,6 +1344,10 @@ function applyNativeEvent(view, state, event) {
         cancelRollover(view);
         break;
       }
+      if (event.stage === "continued" && event.turnId === state.sessionId) {
+        adoptContinued(view, state, event.sessionId);
+        break;
+      }
       const job = view.rolloverJob;
       if (!job || job.turnId !== state.sessionId || view !== nativeView) break;
       if (job.checkpoint || job.waiting || (event.stage !== "checkpoint" && event.turnId && event.turnId !== job.turnId)) break;
@@ -1126,7 +1366,7 @@ function applyNativeEvent(view, state, event) {
       } else if (event.stage === "checkpoint") {
         if (event.turnId !== job.turnId) {
           cancelRollover(view);
-          state.error = "Auto-resume stopped: checkpoint turn mismatch.";
+          state.error = "Continuation stopped: checkpoint turn mismatch.";
           break;
         }
         job.checkpoint = true;
@@ -1299,14 +1539,7 @@ element("native-conversations").addEventListener("change", (event) => {
     event.target.value = currentConversation()?.conversationId || "";
     return;
   }
-  if (conversationId === currentConversation()?.conversationId) return;
-  const selected = newConversationState();
-  selected.conversationId = conversationId;
-  selected.needsTranscript = true;
-  selected.draft = savedNativeDrafts.get(nativeDraftKey(view, conversationId)) || "";
-  nativeStates.set(view.key, selected);
-  storeNativeState(view.key, selected);
-  changeNativeScope();
+  selectNativeConversation(view, conversationId);
 });
 
 function nativeDraftKey(view, conversationId) {
@@ -1397,15 +1630,12 @@ element("native-form").addEventListener("submit", async (event) => {
   }
 });
 
-async function startNativeTurn(view, previous, question, { editorContext, fresh = false, attachmentNote = "", queued = false, resumeFrom } = {}) {
-  const resumeJob = resumeFrom && view.rolloverJob;
-  if (resumeFrom && (!liveRollover(view, previous, resumeJob) || !resumeJob.waiting
-      || resumeJob.turnId !== resumeFrom || previous.status !== "completed" || turnRunning(previous))) return;
-  if (!resumeFrom) cancelRollover(view);
+async function startNativeTurn(view, previous, question, { editorContext, fresh = false, attachmentNote = "", queued = false } = {}) {
+  cancelRollover(view);
   let state = previous;
   previous.starting = true;
   previous.error = "";
-  if (!fresh && !resumeFrom) previous.capture = "";
+  if (!fresh) previous.capture = "";
   previous.turnTools = 0;
   previous.turnMemories = 0;
   previous.turnIn = null;
@@ -1422,14 +1652,7 @@ async function startNativeTurn(view, previous, question, { editorContext, fresh 
     const route = nativeMemoryRoute(view);
     const valid = () => nativeView === view && currentConversation() === previous
       && (mode === "files-view" || (mode === "chat-workbench" && workbenchAgent === "codex"));
-    const consentCurrent = () => !resumeFrom || (liveRollover(view, previous, resumeJob)
-      && resumeJob.grant === window.memoryGrantFor(route));
-    if (!consentCurrent()) throw new Error("Auto-resume stopped: memory permission changed.");
-    const choice = await window.authorizeMemoryDestination(route, () => valid() && consentCurrent());
-    if (resumeFrom && (!choice.accepted || !consentCurrent())) {
-      if (view.rolloverJob === resumeJob) previous.error = "Auto-resume stopped: memory permission not confirmed.";
-      return;
-    }
+    const choice = await window.authorizeMemoryDestination(route, valid);
     if (!valid() || !choice.accepted) {
       if (valid() && choice.remembered) {
         previous.error = "Memory lookups were canceled for this card. Reset its choice in Manage core cards to change it.";
@@ -1437,22 +1660,21 @@ async function startNativeTurn(view, previous, question, { editorContext, fresh 
       return;
     }
     window.activateMemoryDestination(route);
-    if (!resumeFrom && !queued) element("native-context-kind").value = "none";
+    if (!queued) element("native-context-kind").value = "none";
     cancelRollover(view);
     const rollover = Boolean(view.rollover && view.supportsRollover);
     const binding = bindingBody(view);
-    const job = rollover && !document.hidden && mode === "files-view"
+    const job = rollover && mode === "files-view"
       ? { controller: new AbortController(), grant: binding.memoryGrant } : null;
     view.rolloverJob = job;
     const { conversationId, sessionId } = await request(`${view.base}/start`, {
       body: {
-        ...binding, rollover, resumeFrom,
+        ...binding, rollover,
         conversationId: fresh ? undefined : previous.conversationId || undefined,
         editorContext,
         question: attachmentNote ? question + attachmentNote : question,
       },
     });
-    if (resumeFrom && (!sessionId || conversationId !== previous.conversationId)) throw new Error("Auto-resume conversation mismatch.");
     if (job && conversationId && sessionId) Object.assign(job, { conversationId, turnId: sessionId });
     if (fresh) {
       if (previous.draft) savedNativeDrafts.set(nativeDraftKey(view, previous.conversationId), previous.draft);
@@ -1466,7 +1688,7 @@ async function startNativeTurn(view, previous, question, { editorContext, fresh 
     state.status = "queued";
     state.cursor = 0;
     state.replayAnswer = true;
-    if (!queued && !resumeFrom) state.draft = "";
+    if (!queued) state.draft = "";
     savedNativeDrafts.delete(nativeDraftKey(view, conversationId));
     state.startedAt = Date.now();
     const displayNote = view.workspaceId ? displayAttachmentNote(attachmentNote) : "";
@@ -1474,14 +1696,13 @@ async function startNativeTurn(view, previous, question, { editorContext, fresh 
     return true;
   } catch (error) {
     cancelRollover(view);
-    if (!resumeFrom && error.status === 404) {
+    if (error.status === 404) {
       window.clearStaleWorkspace?.();
       state.error = "That workspace is no longer available. Choose a workspace to continue.";
     } else {
       state.error = error.message;
     }
   } finally {
-    if (resumeFrom && view.rolloverJob === resumeJob) cancelRollover(view);
     previous.starting = false;
     if (nativeView?.key === view.key && currentConversation() === state) {
       renderNativeScope();
@@ -1538,6 +1759,24 @@ document.addEventListener("mode-change", () => {
   changeNativeScope();
 });
 document.addEventListener("chatgpt-auth-change", loadNativePlanModels);
+
+// The host records new work and delegated conversations while a turn is running, so
+// discovery and the active-task count are re-read on a slow timer instead of waiting
+// for a manual reload. A hidden tab does not poll.
+element("active-tasks-open").addEventListener("click", openActiveTasks);
+element("active-tasks-close").addEventListener("click", closeActiveTasks);
+element("active-tasks-panel").addEventListener("close", () => element("active-tasks-open").setAttribute("aria-expanded", "false"));
+
+function refreshNativeFeeds() {
+  if (document.hidden || !activeView?.id) return;
+  if (mode !== "files-view" && mode !== "chat-workbench") return;
+  loadActiveTasks();
+  if (nativeView?.runtimeId) loadNativeHistory(nativeView);
+}
+setInterval(refreshNativeFeeds, 10000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) refreshNativeFeeds();
+});
 async function selectManualNativeRoute(runtimeId, model) {
   if (!runtimeId) return;
   const scope = nativeView;

@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
 import mimetypes
+import notifications
 import os
 from pathlib import Path
 import re
@@ -38,8 +39,14 @@ PROVIDER_TEMPLATE_ROUTE = re.compile(r"/api/provider-templates(?:/([a-f0-9]{32})
 EXPLORE_ROUTE = re.compile(r"/api/mycelia/([a-f0-9]{32})/memories/([^/]{1,2048})")
 WORKSPACE_ROUTE = re.compile(r"/api/workspaces/([a-zA-Z0-9_-]{1,128})/(files|file|search)")
 NATIVE_ROUTE = re.compile(
-    r"/api/mycelia/([a-f0-9]{32})/native/(start|history|([a-zA-Z0-9_-]{1,128})/(events|decide|cancel|steer|rollover|ripcord))"
+    r"/api/mycelia/([a-f0-9]{32})/native/(start|history|([a-zA-Z0-9_-]{1,128})/(events|decide|cancel|steer|rollover|ripcord|answer|grant))"
 )
+# The durable, ordered lifecycle log of one mind (see Conversations.lifecycle):
+# GET a page of checkpoint/continuation/steering facts, oldest first by default.
+LIFECYCLE_ROUTE = re.compile(r"/api/mycelia/([a-f0-9]{32})/lifecycle-events")
+# Everything one mind currently has in flight: live runtime sessions and durable
+# decisions, checkpoints and delegations, independent of the IDE's workspace.
+ACTIVE_TASKS_ROUTE = re.compile(r"/api/mycelia/([a-f0-9]{32})/active-tasks")
 # Plain OpenAI-compatible chat bound to a core card (endpoint + model). POST a
 # turn to the collection; GET history by preset and optional conversation id.
 SIMPLE_CHAT_ROUTE = re.compile(
@@ -65,6 +72,64 @@ PAIR_PAGE = b"""<!doctype html>
 </main>
 </html>
 """
+
+
+def workspace_names(workspaces):
+    """Granted workspaces' display names keyed by id, for a whole feed at once.
+
+    The registry is the live ``Workspaces`` instance, whose ``list`` reports
+    ``{"id", "name"}`` rows. An id a turn still records but the registry no
+    longer grants simply has no name: the feed names it None and the reason is
+    the stale turn, not a wrong lookup."""
+    if workspaces is None:
+        return {}
+    return {row["id"]: row["name"] for row in workspaces.list()}
+
+
+def active_task_feed(scope, agents, conversations, workspaces):
+    """One mind's Active Tasks feed: every turn in a non-terminal state.
+
+    The durable half (pending decisions, pending continuations, in-flight
+    delegations) always exists; the live half exists only while a runtime session
+    holds the turn, which is exactly when its approval requests are answerable.
+    The two are merged by turn id and ordered by last activity, newest first.
+    Nothing here depends on the IDE's current workspace."""
+    entries = {entry["turnId"]: entry for entry in conversations.active_turns(scope)}
+    live = [session for session in (agents.active_sessions(scope) if agents is not None else [])
+            if session["mycelium"] == scope]
+    # A live turn's durable row is usually still running, so the feed's own
+    # durable filter skips it: read those turns directly to keep their question.
+    unknown = [session["turnId"] for session in live if session["turnId"] not in entries]
+    for entry in conversations.turn_entries(scope, unknown):
+        entries[entry["turnId"]] = entry
+    for session in live:
+        entry = entries.get(session["turnId"])
+        if entry is None:
+            # No durable row at all: the live session is the only source.
+            entry = {"id": session["turnId"], "turnId": session["turnId"],
+                     "conversationId": session["conversationId"], "title": "",
+                     "question": "", "workspaceId": session["workspaceId"],
+                     "workspaceName": None, "presetId": None, "runtimeId": None,
+                     "core": None, "origin": session["origin"], "states": [],
+                     "created": session["created"], "updated": session["created"]}
+            entries[session["turnId"]] = entry
+        if session["origin"] == "mercury":
+            entry["origin"] = "mercury"
+        if session["workspaceId"]:
+            entry["workspaceId"] = session["workspaceId"]
+        updated = entry["updated"] or entry["created"]
+        if session["created"] and session["created"] > updated:
+            updated = session["created"]
+        entry["updated"] = updated
+        entry["states"] = sorted(set(entry["states"]) | {"running"}
+                                 | ({"approval"} if session["approvals"] else set()))
+    names = workspace_names(workspaces)
+    tasks = []
+    for entry in entries.values():
+        entry["workspaceName"] = names.get(entry.get("workspaceId"))
+        tasks.append(entry)
+    tasks.sort(key=lambda entry: entry["updated"] or "", reverse=True)
+    return {"count": len(tasks), "tasks": tasks}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -150,6 +215,24 @@ class Handler(BaseHTTPRequestHandler):
         if len(value.encode("utf-8")) > 4096:
             raise InputError("The query may contain at most 4096 UTF-8 bytes.")
         return value
+
+    def queries(self, target, allowed):
+        """Parse a query string into at most the named keys, each at most once,
+        each at most 4096 UTF-8 bytes; any other key is refused."""
+        names = set(allowed)
+        try:
+            params = parse_qs(target.query, keep_blank_values=True, errors="strict",
+                              max_num_fields=len(names))
+        except (UnicodeError, ValueError) as error:
+            raise InputError("Invalid query string.") from error
+        if params.keys() - names:
+            raise InputError("Unsupported query parameter.")
+        for key, values in params.items():
+            if len(values) != 1:
+                raise InputError(f"Use {key} at most once for this request.")
+            if len(values[0].encode("utf-8")) > 4096:
+                raise InputError("The query may contain at most 4096 UTF-8 bytes.")
+        return {key: values[0] for key, values in params.items()}
 
     def authenticated(self):
         try:
@@ -366,18 +449,22 @@ class Handler(BaseHTTPRequestHandler):
             return True
         catalog = re.fullmatch(r"/api/openai-providers/([a-f0-9]{32})/models", path)
         if catalog and self.command == "GET":
-            self.json(200, {"models": self.server.openai_providers.discover_models(catalog[1])})
+            self.json(200, {"models": self.server.openai_providers.discover_models(
+                catalog[1], self.server.presets.models_for_endpoint(catalog[1]))})
             return True
         providers = OPENAI_ROUTE.fullmatch(path)
         if providers:
             store = self.server.openai_providers
             key = providers[1]
             if self.command == "GET" and key is None:
-                self.json(200, store.status())
+                status = store.status()
+                for item in status["providers"]:
+                    item["chatModels"] = self.server.presets.models_for_endpoint(item["id"])
+                self.json(200, status)
             elif self.command == "POST" and key is None:
-                self.json(201, store.configure(self.body(("name", "baseUrl"), ("apiKey", "models"))))
+                self.json(201, store.configure(self.body(("name", "baseUrl"), ("apiKey", "models", "vision"))))
             elif self.command == "PUT" and key is not None:
-                self.json(200, store.configure({**self.body(("name", "baseUrl"), ("apiKey", "models")), "id": key}))
+                self.json(200, store.configure({**self.body(("name", "baseUrl"), ("apiKey", "models", "vision")), "id": key}))
             elif self.command == "DELETE" and key is not None:
                 self.json(200, store.remove(key))
             else:
@@ -469,7 +556,12 @@ class Handler(BaseHTTPRequestHandler):
         route = preset if preset is not None else data
         runtime = clean_text(route.get("runtimeId", "codex"), label="Runtime ID", max_bytes=64)
         provider, model, effort = route.get("provider", "configured"), route.get("model"), route.get("effort")
-        if preset and data.get("workspaceId"):
+        # A plain workspace turn selects its card explicitly. A conversation is
+        # scopeless (no granted workspace yet) but still names its card preset,
+        # so an OpenAI-compatible card resolves to its own ACP runtime there too
+        # instead of falling through to the CLI's configured provider.
+        if preset and (data.get("workspaceId") or (data.get("profile") == "conversation"
+                                                   and provider == "openai-compatible")):
             if runtime == "chatgpt-plan" and preset.get("cli") == "codex" and model and provider == "chatgpt-plan":
                 runtime = "codex"
                 preset = {**preset, "runtimeId": runtime}
@@ -487,6 +579,43 @@ class Handler(BaseHTTPRequestHandler):
         return runtime, dict(provider=provider, model=model, effort=effort, identity=identity, core_preset=preset,
                              memory_grant=data.get("memoryGrant"))
 
+    def lifecycle(self, match, target):
+        mycelium_id = match[1]
+        self.server.library.require_personal(mycelium_id)
+        if self.command != "GET":
+            raise KeyError(target.path)
+        params = self.queries(target, ("conversation", "turn", "after", "since", "limit", "order"))
+        after, limit = params.get("after"), params.get("limit")
+        # Parse only digits, and bound the digits, before touching int().
+        if after is not None and not re.fullmatch(r"[0-9]{1,18}", after):
+            raise InputError("Invalid lifecycle cursor.")
+        if limit is not None and not re.fullmatch(r"[0-9]{1,4}", limit):
+            raise InputError("Invalid lifecycle limit.")
+        conversation, turn = params.get("conversation"), params.get("turn")
+        for name, value in (("conversation", conversation), ("turn", turn)):
+            if value is not None and not re.fullmatch(r"[a-f0-9]{32}", value):
+                raise InputError(f"Invalid lifecycle {name}.")
+        order = params.get("order", "asc")
+        if order not in ("asc", "desc"):
+            raise InputError("Invalid lifecycle order.")
+        self.json(200, self.server.conversations.lifecycle(
+            mycelium_id, conversation=conversation, turn=turn,
+            after=int(after) if after is not None else None, since=params.get("since"),
+            limit=int(limit) if limit is not None else 100, order=order))
+
+    def active_tasks(self, match, target):
+        mycelium_id = match[1]
+        self.server.library.require_personal(mycelium_id)
+        if self.command != "GET":
+            raise KeyError(target.path)
+        try:
+            agents = self.server.agents
+        except AttributeError:
+            agents = None
+        self.json(200, active_task_feed(
+            mycelium_id, agents, self.server.conversations,
+            getattr(self.server, "workspaces", None)))
+
     def native(self, match, target):
         mycelium_id, action, session_id, operation = match.groups()
         self.server.library.require_personal(mycelium_id)
@@ -495,7 +624,9 @@ class Handler(BaseHTTPRequestHandler):
             if action == "history":
                 data = self.body(("workspaceId",), options)
             else:
-                data = self.body(("workspaceId", "question"), options + ("conversationId", "editorContext", "rollover", "resumeFrom"))
+                data = self.body(("workspaceId", "question"), options + ("conversationId", "editorContext",
+                                                                        "rollover", "resumeFrom", "continuationOwner",
+                                                                        "profile", "recallIds"))
             workspace_id = data["workspaceId"]
             if workspace_id is not None:
                 workspace_id = clean_text(workspace_id, label="Workspace ID", max_bytes=128)
@@ -521,12 +652,71 @@ class Handler(BaseHTTPRequestHandler):
                 clean_text(attachment["text"], label="Editor context", max_bytes=12 * 1024, strip=False)
                 editor_context = "User-attached editor context (quoted source):\n" + json.dumps(attachment, ensure_ascii=False)
             memories = [] if config["identity"] else self.server.library.memories(mycelium_id, _split_inline_images(question)[0], limit=4)
+            # The host resolves the profile and validates the caller's per-turn
+            # recall selection, so the runtime never infers either from the
+            # request. Only an explicit conversation is named: a card chat
+            # sends neither field and keeps its published behaviour.
+            if data.get("profile") not in (None, "conversation"):
+                raise InputError("A turn may only be narrowed to a conversation.")
+            recall_ids = data.get("recallIds")
+            if recall_ids is not None and (
+                    not isinstance(recall_ids, list) or len(recall_ids) > 16
+                    or not all(isinstance(item, str) and re.fullmatch(r"[a-f0-9]{32}", item)
+                               for item in recall_ids)):
+                raise InputError("Recall ids name at most 16 memory IDs.")
+            if recall_ids is not None and data.get("profile") != "conversation":
+                # The runtime refuses a recall selection outside a conversation;
+                # the host refuses it here so the caller gets the boundary's 400
+                # rather than a generic 500 from a request it just validated.
+                raise InputError("Recall ids are only valid for a conversation.")
+            config = {**config, "profile": data.get("profile"), "recall_ids": recall_ids}
+            # Who manages this turn's continuation: the host, or a caller (e.g.
+            # Mercury) that starts it itself. Defaults to the host. Only a turn
+            # that asks for a checkpoint has a continuation to own, so the owner
+            # is refused without one instead of being silently ignored.
+            if "continuationOwner" in data and data["continuationOwner"] not in ("host", "caller"):
+                raise InputError("Invalid continuation owner.")
             if "rollover" in data or "resumeFrom" in data:
                 config = {**config, "rollover": data.get("rollover", False), "resume_from": data.get("resumeFrom")}
+                if "continuationOwner" in data:
+                    config = {**config, "continuation_owner": data["continuationOwner"]}
+            elif "continuationOwner" in data:
+                raise InputError("Continuation ownership needs a rollover or resume request.")
             self.json(201, self.server.agents.start(runtime_id, mycelium_id, workspace_id, workspace_path, conversation_id,
                                          question, memories, editor_context=editor_context, **config))
             return
-        runtime = self.server.agents.for_turn(mycelium_id, session_id)
+        if operation == "grant":
+            # The execution grant is a property of one conversation, not of a
+            # live turn, so it is resolved before the session lookup: a granted
+            # workspace survives a restart and a rollover of that conversation,
+            # and is never reachable by any other conversation.
+            service = self.server.conversations
+            if self.command == "GET":
+                self.json(200, {"grant": service.grant(mycelium_id, session_id)})
+                return
+            if self.command == "POST":
+                data = self.body(("workspaceId", "mode"))
+                workspace_id = clean_text(data["workspaceId"], label="Workspace ID", max_bytes=128)
+                if data["mode"] not in ("read", "write"):
+                    raise InputError("Choose read or write for this grant.")
+                try:
+                    path = str(self.server.workspaces.root(workspace_id))
+                except KeyError:
+                    raise InputError("Choose a granted workspace.") from None
+                self.json(200, {"grant": service.set_grant(mycelium_id, session_id, workspace_id,
+                                                          path, data["mode"])})
+                return
+            if self.command == "DELETE":
+                self.json(200, {"revoked": service.clear_grant(mycelium_id, session_id)})
+                return
+            raise KeyError(target.path)
+        runtime = self.server.agents.owns(mycelium_id, session_id)
+        if runtime is None:
+            # No live session holds this turn: a checkpoint paused across a
+            # restart has only its durable decision left, and that is resolved
+            # here rather than mistaken for an unknown turn.
+            self.orphan_decision(mycelium_id, session_id, operation)
+            return
         if operation == "events" and self.command == "GET":
             after = self.query(target, "after", "0")
             if not re.fullmatch(r"[0-9]{1,12}", after):
@@ -545,13 +735,61 @@ class Handler(BaseHTTPRequestHandler):
             self.body()
             self.json(200, runtime.request_ripcord(mycelium_id, session_id))
         elif operation == "rollover" and self.command == "POST":
-            data = self.body(("workspaceId",))
-            self.json(200, runtime.rollover_ready(mycelium_id, session_id, data["workspaceId"]))
+            data = self.body(("workspaceId",), ("resume", "memoryGrant"))
+            resume = data.get("resume", False)
+            memory_grant = data.get("memoryGrant")
+            if type(resume) is not bool or (
+                    memory_grant is not None and (not isinstance(memory_grant, str) or len(memory_grant) > 128)):
+                raise InputError("Invalid continuation request.")
+            self.json(200, runtime.rollover_ready(mycelium_id, session_id, data["workspaceId"],
+                                                  resume=resume, memory_grant=memory_grant))
         elif operation == "steer" and self.command == "POST":
             data = self.body(("message",))
             self.json(200, runtime.steer(mycelium_id, session_id, data["message"]))
+        elif operation == "answer" and self.command == "POST":
+            data = self.body(("decisionId", "answer"), ("memoryGrant",))
+            decision_id = clean_text(data["decisionId"], label="Decision ID", max_bytes=64)
+            answer = clean_text(data["answer"], label="Answer", max_bytes=MAX_MESSAGE_BYTES, strip=False)
+            memory_grant = data.get("memoryGrant")
+            if memory_grant is not None and (not isinstance(memory_grant, str) or len(memory_grant) > 128):
+                raise InputError("Invalid memory grant.")
+            self.json(200, runtime.answer_decision(mycelium_id, session_id, decision_id, answer,
+                                                   memory_grant=memory_grant))
         else:
             raise KeyError(target.path)
+
+    def orphan_decision(self, mycelium_id, session_id, operation):
+        """Resolve a paused checkpoint whose runtime session did not survive a
+        restart.
+
+        The durable decision stays visible and cancellable. Answering replays
+        the continuation snapshot recorded with it through the registry, which
+        re-resolves the runtime that started the turn; a decision recorded
+        before snapshots existed stays visible but unanswerable."""
+        service = self.server.conversations
+        decision = service.decision(mycelium_id, session_id)
+        if decision is None:
+            raise ValueError("Unknown turn for this conversation.")
+        if operation == "cancel" and self.command == "POST":
+            if decision["state"] not in ("pending", "starting"):
+                raise ValueError("Unknown turn for this conversation.")
+            self.body()
+            service.mark_decision_cancelled(
+                mycelium_id, session_id, decision["id"],
+                "Cancelled after the restart that left the decision without a runtime session.")
+            self.json(200, {"status": "cancelled", "stopped": [], "continuation": None,
+                            "decision": decision["id"]})
+        elif operation == "answer" and self.command == "POST":
+            data = self.body(("decisionId", "answer"), ("memoryGrant",))
+            decision_id = clean_text(data["decisionId"], label="Decision ID", max_bytes=64)
+            answer = clean_text(data["answer"], label="Answer", max_bytes=MAX_MESSAGE_BYTES, strip=False)
+            memory_grant = data.get("memoryGrant")
+            if memory_grant is not None and (not isinstance(memory_grant, str) or len(memory_grant) > 128):
+                raise InputError("Invalid memory grant.")
+            self.json(200, self.server.agents.answer_decision(
+                mycelium_id, session_id, decision_id, answer, memory_grant=memory_grant))
+        else:
+            raise ValueError("Unknown turn for this conversation.")
 
     def simple_chat(self, match, target):
         mycelium_id, preset_id, action = match.groups()
@@ -756,6 +994,14 @@ class Handler(BaseHTTPRequestHandler):
             except RuntimeError as error:
                 self.json(503, {"error": str(error)})
             return
+        active_match = ACTIVE_TASKS_ROUTE.fullmatch(target.path)
+        if active_match:
+            self.active_tasks(active_match, target)
+            return
+        lifecycle_match = LIFECYCLE_ROUTE.fullmatch(target.path)
+        if lifecycle_match:
+            self.lifecycle(lifecycle_match, target)
+            return
         match = MEMORY_ROUTE.fullmatch(target.path)
         explore_match = EXPLORE_ROUTE.fullmatch(target.path)
         library = self.server.library
@@ -822,6 +1068,10 @@ def main():
                         help="JSON file of ACP agent commands and isolated settings")
     parser.add_argument("--omp-model", action="append", metavar="PROVIDER/MODEL",
                         help="Enable a credential-free Oh My Pi provider and its models; the first model is the default")
+    requested_notifications = os.environ.get("CONTROL_ROOM_NOTIFICATIONS", "").strip().lower()
+    parser.add_argument("--notifications", choices=notifications.MODES,
+                        default=requested_notifications if requested_notifications in notifications.MODES else "auto",
+                        help="Desktop notifications: auto (where a desktop session can show them), on, or off")
     parser.add_argument("--service", action="store_true", help="Print only the stable local address at startup")
     parser.add_argument("--print-launch-url", action="store_true",
                         help="Print a new private browser pairing link for the running local host")
@@ -838,6 +1088,10 @@ def main():
             parser.exit(1, f"Could not open the local Control Room. {error}\n")
         print(pairing.launch_url(), flush=True)
         return
+
+    # The mode this process was started with governs its notifications, and
+    # nothing else in the host reads it: an unconfigured process stays inert.
+    notifications.configure(args.notifications)
 
     from conversations import Conversations, route as conversation_route
     from acp_runtime import AgentRuntimes

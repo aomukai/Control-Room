@@ -4,6 +4,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from cleanup import clean_profile, sweep_profiles
+from tests.support import symlinks_available
 
 
 class CleanupTest(unittest.TestCase):
@@ -92,6 +93,7 @@ class CleanupTest(unittest.TestCase):
         self.assertFalse(other.exists())
         self.assertFalse(state.exists())
 
+    @unittest.skipUnless(symlinks_available(), "creating symlinks is not permitted")
     def test_sweep_ignores_unrelated_files_and_symlinks(self):
         unrelated = self.make("acp-profiles/README.txt")
         target = self.make("outside/keep.txt")

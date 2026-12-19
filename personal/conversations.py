@@ -1,7 +1,7 @@
 """Scoped direct and Codex transcripts with a restartable capture outbox."""
 
 from contextlib import closing, contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import sys
 if sys.platform == "win32":
     import msvcrt
@@ -18,11 +18,63 @@ from uuid import uuid4
 from chatgpt_plan import MODEL, last_compaction
 from memory_processing import JOB_STATE, SCHEMA as PROCESSING_SCHEMA, migrate as migrate_processing
 from memories import InputError, checked_database, clean_text, MAX_MESSAGE_BYTES
+from native_runtime import CONVERSATION_PROFILE
 
 ID = r"[0-9a-f]{32}"
 PLAN_CORE = "chatgpt-plan:"
 UNSET = object()
+# Final turn states. A turn also needs its continuation chain resolved (see read).
+TERMINAL_TURN_STATES = ("complete", "failed", "interrupted", "canceled")
+# Terminal recorded outcomes of one delegated subagent execution (see
+# acp_runtime._delegation_records / _settle). Anything else is still in flight.
+DELEGATION_TERMINAL = ("completed", "failed", "aborted", "cancelled")
+# The stored chat title is "<provider name> · <truncated question>" (see
+# begin_native). A reader that has no turn question left to show strips that
+# leading provider prefix rather than presenting it as the title.
+TITLE_LIMIT = 120
+QUESTION_LIMIT = 200
 ROUTE = re.compile(rf"/api/mycelia/({ID})/conversations(?:/({ID})(?:/(turns|retry))?)?")
+# Durable, ordered lifecycle events for host-owned continuation and steering.
+# Each kind names one fact the runtime actually observed when it wrote the row,
+# and nothing more: there is no delivery confirmation the runtime cannot make.
+LIFECYCLE_KINDS = (
+    # The runtime accepted and validated a handover. Not the save: the turn row
+    # written by the terminal capture is what makes the checkpoint durable.
+    "checkpoint.accepted",
+    # The runtime refused a handoff in this turn, with the reason it refused it.
+    "checkpoint.rejected",
+    # A saved checkpoint the host is holding for the user's reply.
+    "checkpoint.decision_requested",
+    # The user's answer was accepted and its single successor started.
+    "decision.answered",
+    # The pending decision was cancelled instead, so no successor will run.
+    "decision.cancelled",
+    # The host started the single successor turn for a verified checkpoint.
+    "continuation.started",
+    # The host resolved a continuation with no successor (failed, cancelled, or
+    # a restart). Never emitted for a plain clear, which starts nothing.
+    "continuation.failed",
+    # A verified checkpoint the host deliberately did not continue, with the
+    # reason. Never a pause: a held decision is reported as the decision it is.
+    "continuation.skipped",
+    # The live turn accepted a steering message into its queue.
+    "steer.accepted",
+    # The live agent reported it injected the steering message.
+    "steer.delivered",
+    # The live agent reported the steering message failed, or never answered.
+    "steer.failed",
+)
+# The execution grant: one capability, for one conversation, for a bounded
+# time. A grant is a lease, never an immortal capability: a leaked or abandoned
+# one must stop working on its own, exactly as if it had been revoked. The table
+# is kept separate from the schema literal so the store can recreate it if an
+# early layout keyed a grant by mind alone (see migrate_conversations).
+GRANT_TTL = 24 * 60 * 60
+EXECUTION_GRANTS = """
+CREATE TABLE IF NOT EXISTS execution_grants(
+ scope TEXT NOT NULL, conversation TEXT NOT NULL, workspace TEXT NOT NULL, path TEXT NOT NULL,
+ mode TEXT NOT NULL, created TEXT NOT NULL, expires TEXT NOT NULL, PRIMARY KEY (scope, conversation));
+"""
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY,title TEXT NOT NULL,created TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS turns(
@@ -59,11 +111,58 @@ CREATE TABLE IF NOT EXISTS memory_events(
  created TEXT NOT NULL,
  UNIQUE(turn,memory,kind,channel));
 CREATE INDEX IF NOT EXISTS memory_events_turn ON memory_events(turn);
-""" + PROCESSING_SCHEMA
+CREATE TABLE IF NOT EXISTS lifecycle_events(
+ seq INTEGER PRIMARY KEY AUTOINCREMENT,
+ scope TEXT NOT NULL,
+ conversation TEXT NOT NULL,
+ turn TEXT NOT NULL,
+ pred_turn TEXT,
+ succ_turn TEXT,
+ kind TEXT NOT NULL,
+ state TEXT,
+ detail TEXT,
+ created TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS lifecycle_events_scope ON lifecycle_events(scope, conversation, seq);
+CREATE INDEX IF NOT EXISTS lifecycle_events_turn ON lifecycle_events(turn, seq);
+CREATE TABLE IF NOT EXISTS pending_decisions(
+ id TEXT PRIMARY KEY,scope TEXT NOT NULL,conversation TEXT NOT NULL,turn TEXT NOT NULL,
+ question TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending',successor TEXT,reason TEXT,
+ created TEXT NOT NULL,resolved TEXT,continuation TEXT);
+CREATE UNIQUE INDEX IF NOT EXISTS pending_decision_turn ON pending_decisions(scope, turn);
+""" + EXECUTION_GRANTS + PROCESSING_SCHEMA
 
 
 def now():
     return datetime.now(timezone.utc).isoformat()
+
+
+def grant_expiry(created=None):
+    """The instant a grant stops being in force, bounded from its creation.
+
+    Called with ``None`` for a grant written now, or with a stored ``created``
+    when an old row without an expiry has to be bounded from when it was made.
+    An unreadable creation time yields an already-expired lease: a legacy grant
+    is never silently kept forever."""
+    if created is None:
+        base = datetime.now(timezone.utc)
+    else:
+        try:
+            base = datetime.fromisoformat(utc_timestamp(created))
+        except InputError:
+            base = datetime.now(timezone.utc) - timedelta(seconds=GRANT_TTL)
+    return (base + timedelta(seconds=GRANT_TTL)).isoformat()
+
+
+def utc_timestamp(value):
+    """One ISO-8601 instant in the store's canonical UTC form, so timestamps
+    compare lexicographically. A naive value is refused rather than guessed."""
+    try:
+        parsed = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        raise InputError("Invalid timestamp.") from None
+    if parsed.tzinfo is None:
+        raise InputError("The timestamp needs a UTC offset.")
+    return parsed.astimezone(timezone.utc).isoformat()
 
 
 def capture_parts(text):
@@ -88,6 +187,25 @@ def transcript_text(text, limit=None):
     return clean or None
 
 
+def collapse(text):
+    """One line of prose: whitespace collapsed, never empty by accident."""
+    return " ".join(text.split()) if isinstance(text, str) else ""
+
+
+def readable_title(question, stored):
+    """The readable conversation title: its first turn question, or the stored
+    title with the "<provider name> · " prefix begin_native wrote removed.
+
+    A question is always preferred: the stored title holds only its first 44
+    characters after the provider prefix, so returning it here would truncate a
+    conversation a reader can fully see in its first turn."""
+    text = collapse(question)[:TITLE_LIMIT]
+    if text:
+        return text
+    title = re.sub(r"^[^·\n]{1,64} · ", "", collapse(stored))
+    return title[:TITLE_LIMIT]
+
+
 def delegation_ids(execution_id):
     """Stable (chat_id, turn_id) for one subagent execution, so a duplicate
     completion, retry or parent-rollover replay lands on the same rows."""
@@ -96,12 +214,111 @@ def delegation_ids(execution_id):
     return chat, turn
 
 
+def decision_id(conversation, turn):
+    """Stable id for one checkpoint's pending decision, so a duplicate answer,
+    a retry or a browser reply lands on the same row and the same successor."""
+    return hashlib.sha256(f"decision:{conversation}:{turn}".encode()).hexdigest()[:32]
+
+
 def migrate_conversations(db):
     """Additive, idempotent migration: tolerate a turns table created before
-    mid-turn steering was recorded."""
+    mid-turn steering was recorded, or before host-owned continuation links."""
+    added = {
+        "steers": "TEXT NOT NULL DEFAULT '[]'",
+        # Host-owned continuation of a saved checkpoint. ``continuation`` is the
+        # turn's own state (pending -> started | failed); ``continued_into`` is
+        # the successor turn it was continued into; ``continuation_owner`` says
+        # who may manage it ('host', the default, or 'caller'); the error is the
+        # reason a pending continuation was resolved without a successor.
+        "continuation": "TEXT",
+        "continued_into": "TEXT",
+        "continuation_owner": "TEXT",
+        "continuation_error": "TEXT",
+        # The turn this one continues (a rollover or an answered decision). The
+        # chain is structural, so a reader never has to infer it from prose.
+        "predecessor": "TEXT",
+    }
     columns = {row["name"] for row in db.execute("PRAGMA table_info(turns)")}
-    if "steers" not in columns:
-        db.execute("ALTER TABLE turns ADD COLUMN steers TEXT NOT NULL DEFAULT '[]'")
+    for name, declaration in added.items():
+        if name not in columns:
+            db.execute(f"ALTER TABLE turns ADD COLUMN {name} {declaration}")
+    # A decision recorded before continuation snapshots existed cannot recover
+    # its checkpoint after a restart; it stays visible and cancellable, and a
+    # reader is never asked to answer one the host cannot rebuild.
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_decisions'").fetchone():
+        decision_columns = {row["name"] for row in db.execute("PRAGMA table_info(pending_decisions)")}
+        if "continuation" not in decision_columns:
+            db.execute("ALTER TABLE pending_decisions ADD COLUMN continuation TEXT")
+    # An early execution grant was keyed by mind alone, so its row cannot say
+    # which conversation the capability belonged to. A grant is revocable consent
+    # re-read on every turn, so the mis-shaped table is dropped, not guessed at.
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_grants'").fetchone():
+        grant_columns = {row["name"] for row in db.execute("PRAGMA table_info(execution_grants)")}
+        if "conversation" not in grant_columns:
+            db.execute("DROP TABLE execution_grants")
+            db.executescript(EXECUTION_GRANTS)
+        elif "expires" not in grant_columns:
+            # A grant recorded before expiries existed becomes a bounded lease
+            # from its own creation, so a fresh one keeps working and an ancient
+            # one stops, instead of being silently kept forever.
+            db.execute("ALTER TABLE execution_grants ADD COLUMN expires TEXT")
+            for row in db.execute("SELECT rowid, created FROM execution_grants "
+                                  "WHERE expires IS NULL").fetchall():
+                db.execute("UPDATE execution_grants SET expires=? WHERE rowid=?",
+                           (grant_expiry(row["created"]), row["rowid"]))
+
+
+def _task_entry(row, titles, *, require=True):
+    """One durable turn as an Active Tasks entry, or None when a feed that only
+    shows real state has nothing to show for it.
+
+    ``states`` is a subset of the feed's own vocabulary: running and approval
+    come only from a live session, so here only the durable facts appear —
+    decision, checkpoint, delegated."""
+    snapshot = json.loads(row["snapshot"]) if row["snapshot"] else {}
+    delegated = row["core"] == "delegation"
+    if delegated and snapshot.get("status") in DELEGATION_TERMINAL:
+        return None
+    decision = row["decision_state"] in ("pending", "starting")
+    owner = "caller" if row["continuation_owner"] == "caller" else "host"
+    states = []
+    if decision:
+        states.append("decision")
+    # A saved checkpoint awaiting continuation: the turn's own pending
+    # continuation, or the continuation snapshot a pending decision can replay.
+    if row["continuation"] == "pending" or (
+            decision and row["decision_continuation"] is not None):
+        states.append("checkpoint")
+    if delegated:
+        states.append("delegated")
+    if require and not states:
+        return None
+    if delegated:
+        origin = "delegation"
+    elif snapshot.get("profile") == CONVERSATION_PROFILE or owner == "caller":
+        origin = "mercury"
+    else:
+        origin = "ide"
+    updated = row["created"]
+    for candidate in (row["decision_created"], snapshot.get("completedAt")):
+        if isinstance(candidate, str) and isinstance(updated, str) and candidate > updated:
+            updated = candidate
+    return {
+        "id": row["id"],
+        "turnId": row["id"],
+        "conversationId": row["chat"],
+        "title": titles.get(row["chat"]) or "",
+        "question": collapse(row["question"])[:QUESTION_LIMIT],
+        "workspaceId": snapshot.get("workspace"),
+        "workspaceName": None,
+        "presetId": snapshot.get("presetId"),
+        "runtimeId": snapshot.get("runtime") or snapshot.get("runtimeName"),
+        "core": row["core"] or snapshot.get("core"),
+        "origin": origin,
+        "states": states,
+        "created": row["created"],
+        "updated": updated,
+    }
 
 
 class Conversations:
@@ -164,6 +381,33 @@ class Conversations:
                     self.complete_provenance(db, turn["id"])
                     if turn["capture"]:
                         self.queue(db, turn["chat"], turn["id"], turn["question"], turn["answer"], activity)
+                # A continuation recorded as pending has no waiter after a
+                # restart. Resolve it to a non-pending state so no reader is
+                # left waiting on a continuation that cannot start.
+                reason = "The host restarted before the continuation started."
+                for turn in db.execute("SELECT id, chat FROM turns WHERE continuation='pending'").fetchall():
+                    db.execute("UPDATE turns SET continuation='failed', continuation_error=? WHERE id=?",
+                               (reason, turn["id"]))
+                    # Same transaction as the resolution: the log can never show
+                    # a failed continuation that no event explains.
+                    self._insert_lifecycle(db, scope, turn["chat"], turn["id"], "continuation.failed",
+                                           state="failed", detail={"reason": reason, "restart": True})
+                # A decision claimed for answering has no answer after a restart:
+                # the start it belonged to cannot be recovered, so it resolves
+                # like any other continuation with no successor. A decision still
+                # pending stays pending: it is durable, visible and cancellable.
+                claimed = "The host restarted while the decision was being answered."
+                for decision in db.execute(
+                    "SELECT id, conversation, turn FROM pending_decisions WHERE scope=? AND state='starting'",
+                    (scope,),
+                ).fetchall():
+                    db.execute("UPDATE pending_decisions SET state='failed',reason=?,resolved=? WHERE id=?",
+                               (claimed, now(), decision["id"]))
+                    db.execute("UPDATE turns SET continuation='failed',continuation_error=? WHERE id=?",
+                               (claimed, decision["turn"]))
+                    self._insert_lifecycle(db, scope, decision["conversation"], decision["turn"],
+                                           "continuation.failed", state="failed",
+                                           detail={"reason": claimed, "restart": True})
             self.recovered_scope = scope
 
     @contextmanager
@@ -301,6 +545,8 @@ class Conversations:
             if r is None:
                 raise KeyError(chat)
             turns = []
+            decisions = {row["turn"]: row for row in db.execute(
+                "SELECT * FROM pending_decisions WHERE scope=? AND conversation=?", (scope, chat))}
             for t in db.execute(f"""SELECT turns.*, activity, turn_provenance.snapshot,
                                 {JOB_STATE} AS processingState, processing_jobs.error AS processingError FROM turns
                                 LEFT JOIN native_details ON native_details.turn=turns.id
@@ -325,8 +571,182 @@ class Conversations:
                 turn["steers"] = json.loads(turn["steers"] or "[]")
                 turn["receipts"] = [dict(row) for row in db.execute(
                     "SELECT role,part,state,error,receipt FROM outbox WHERE turn=? ORDER BY rowid", (t["id"],))]
+                owner = turn.pop("continuation_owner")
+                turn["continuation"] = {
+                    "state": turn.pop("continuation"),
+                    "owner": "caller" if owner == "caller" else "host",
+                    "sessionId": turn.pop("continued_into"),
+                    "message": turn.pop("continuation_error"),
+                }
+                # A decision is visible only while it is unresolved: an answered
+                # or cancelled one is history, kept on the row and in the log.
+                decision = decisions.get(t["id"])
+                turn["pendingDecision"] = (self._decision(decision)
+                                           if decision is not None
+                                           and decision["state"] in ("pending", "starting") else None)
                 turns.append(turn)
+            # A turn is terminal only when its own state is final and the whole
+            # continuation chain it started has resolved. Following the chain is
+            # how a reader sees a complete turn that is still being continued.
+            by_id = {turn["id"]: turn for turn in turns}
+
+            def resolved(turn, seen):
+                if turn["state"] not in TERMINAL_TURN_STATES:
+                    return False
+                if turn["continuation"]["state"] in ("pending", "starting", "awaiting_decision"):
+                    return False
+                successor = by_id.get(turn["continuation"]["sessionId"])
+                if successor is None or successor["id"] in seen:
+                    return True
+                return resolved(successor, seen | {turn["id"]})
+
+            for turn in turns:
+                turn["terminal"] = resolved(turn, set())
             return {**dict(r), "turns": turns}
+
+    # One durable turn with everything the feed and discovery read: its own
+    # facts, the provenance snapshot, and its unresolved decision, when any.
+    TASK_TURNS = """
+        SELECT turns.id, turns.chat, turns.question, turns.created, turns.core,
+               turns.continuation, turns.continuation_owner,
+               turn_provenance.snapshot,
+               pending_decisions.state AS decision_state,
+               pending_decisions.created AS decision_created,
+               pending_decisions.continuation AS decision_continuation
+        FROM turns
+        LEFT JOIN turn_provenance ON turn_provenance.turn = turns.id
+        LEFT JOIN pending_decisions ON pending_decisions.turn = turns.id
+        WHERE {where}
+        ORDER BY turns.rowid
+    """
+
+    @staticmethod
+    def _readable_titles(db, chats):
+        """One readable title per conversation: its first non-empty question,
+        else the stored title with the provider prefix removed."""
+        chats = [chat for chat in dict.fromkeys(chats) if chat]
+        titles = {}
+        if not chats:
+            return titles
+        marks = ",".join("?" for _ in chats)
+        stored = {row["id"]: row["title"] for row in db.execute(
+            f"SELECT id,title FROM chats WHERE id IN ({marks})", tuple(chats))}
+        first: dict = {}
+        for row in db.execute(
+                f"SELECT chat,question FROM turns WHERE chat IN ({marks}) ORDER BY turns.rowid",
+                tuple(chats)):
+            if row["chat"] not in first:
+                text = collapse(row["question"])
+                if text:
+                    first[row["chat"]] = text
+        for chat in chats:
+            titles[chat] = readable_title(first.get(chat), stored.get(chat, ""))
+        return titles
+
+    def _task_entries(self, db, rows, *, require=True):
+        titles = self._readable_titles(db, {row["chat"] for row in rows})
+        entries = []
+        for row in rows:
+            entry = _task_entry(row, titles, require=require)
+            if entry is not None:
+                entries.append(entry)
+        return entries
+
+    def active_turns(self, scope):
+        """The durable Active Tasks feed: turns still waiting on a reader.
+
+        A pending decision, a turn whose continuation is still pending, or a
+        delegation execution whose recorded status is not terminal. One entry
+        per turn, with the states it actually carries."""
+        where = ("pending_decisions.state IN ('pending','starting')"
+                 " OR turns.continuation='pending' OR turns.core='delegation'")
+        with self.db(scope) as db:
+            rows = db.execute(self.TASK_TURNS.format(where=where)).fetchall()
+            return self._task_entries(db, rows)
+
+    def turn_entries(self, scope, turn_ids):
+        """The same entries for named turns, including a still-running one that
+        a feed filter would skip. Used to enrich a live session's own turn."""
+        turn_ids = [turn for turn in dict.fromkeys(turn_ids) if turn]
+        if not turn_ids:
+            return []
+        marks = ",".join("?" for _ in turn_ids)
+        with self.db(scope) as db:
+            rows = db.execute(self.TASK_TURNS.format(where=f"turns.id IN ({marks})"),
+                              tuple(turn_ids)).fetchall()
+            return self._task_entries(db, rows, require=False)
+
+    def chat_details(self, scope, chats):
+        """Readable title, last activity, origin and durable status for the named
+        conversations, for the IDE's saved-chat discovery.
+
+        ``status`` never reports "running": only the live runtime knows that, and
+        the caller overlays it. A conversation that is both delegated and paused
+        reports the pause, which is what a reader must act on."""
+        chats = [chat for chat in dict.fromkeys(chats) if chat]
+        if not chats:
+            return {}
+        marks = ",".join("?" for _ in chats)
+        with self.db(scope) as db:
+            titles = self._readable_titles(db, chats)
+            created = {row["id"]: row["created"] for row in db.execute(
+                f"SELECT id,created FROM chats WHERE id IN ({marks})", tuple(chats))}
+            rows = db.execute(f"""
+                SELECT turns.chat, turns.created, turns.core, turns.continuation,
+                       turns.continuation_owner, turn_provenance.snapshot,
+                       pending_decisions.state AS decision_state
+                FROM turns
+                LEFT JOIN turn_provenance ON turn_provenance.turn = turns.id
+                LEFT JOIN pending_decisions ON pending_decisions.turn = turns.id
+                WHERE turns.chat IN ({marks}) ORDER BY turns.rowid
+            """, tuple(chats)).fetchall()
+        details = {chat: {"title": titles[chat], "updated": created.get(chat), "origin": "ide",
+                          "decision": False, "checkpoint": False, "delegated": False}
+                   for chat in chats}
+        for row in rows:
+            detail = details[row["chat"]]
+            if isinstance(row["created"], str) and (
+                    detail["updated"] is None or row["created"] > detail["updated"]):
+                detail["updated"] = row["created"]
+            snapshot = json.loads(row["snapshot"]) if row["snapshot"] else {}
+            if row["core"] == "delegation":
+                detail["delegated"] = True
+                detail["origin"] = "delegation"
+            elif detail["origin"] != "delegation" and (
+                    snapshot.get("profile") == CONVERSATION_PROFILE
+                    or row["continuation_owner"] == "caller"):
+                detail["origin"] = "mercury"
+            if row["decision_state"] in ("pending", "starting"):
+                detail["decision"] = True
+            if row["continuation"] == "pending":
+                detail["checkpoint"] = True
+        for detail in details.values():
+            detail["status"] = ("decision" if detail["decision"] else
+                                "checkpoint" if detail["checkpoint"] else
+                                "delegated" if detail["delegated"] else "saved")
+        return details
+
+    def delegation_chats(self, scope, workspace):
+        """Delegation conversations recorded for one workspace grant.
+
+        A delegation execution has no conversations/conversation_providers row of
+        its own, so the workspace it ran in — recorded in its provenance by the
+        runtime that captured it — is the key a reader binds it to. A record
+        without one is not discoverable this way, and is never guessed."""
+        if not workspace:
+            return []
+        with self.db(scope) as db:
+            rows = db.execute("""SELECT turns.chat, turns.id, turns.created,
+                                        turn_provenance.snapshot
+                FROM turns LEFT JOIN turn_provenance ON turn_provenance.turn = turns.id
+                WHERE turns.core='delegation'""").fetchall()
+        found = []
+        for row in rows:
+            snapshot = json.loads(row["snapshot"]) if row["snapshot"] else {}
+            if snapshot.get("workspace") == workspace:
+                found.append({"chat": row["chat"], "turnId": row["id"],
+                              "created": row["created"], "status": snapshot.get("status")})
+        return found
 
     @staticmethod
     def check_identity(identity, expected_id):
@@ -357,6 +777,65 @@ class Conversations:
             ).fetchone():
                 self.bind_identity(db, conversation_id, identity, persist=False)
             return identity
+
+    def grant(self, scope, conversation_id):
+        """This conversation's execution grant: the one workspace a turn of it
+        may act in, and whether it may write there.
+
+        The grant is a capability for one conversation, never for the mind at
+        large: it is the only path from that conversation to execution, it is
+        read on every turn, and a revocation, a narrower mode or an elapsed
+        lease takes effect at the next start. A rollover continues the same
+        conversation id, so a legitimate handover keeps the grant while it is
+        still in force; a different conversation never inherits one. An expired
+        grant is absent, so a caller never has to special-case a dead row."""
+        with self.db(scope) as db:
+            row = db.execute(
+                "SELECT workspace, path, mode, created, expires FROM execution_grants "
+                "WHERE scope=? AND conversation=? AND expires > ?",
+                (scope, conversation_id, now())).fetchone()
+        return None if row is None else {"scopeId": scope, "conversationId": conversation_id,
+                                         "workspaceId": row["workspace"], "path": row["path"],
+                                         "mode": row["mode"], "createdAt": row["created"],
+                                         "expiresAt": row["expires"]}
+
+    def set_grant(self, scope, conversation_id, workspace, path, mode):
+        """Record (or replace) one conversation's execution grant.
+
+        Only a native conversation this mind owns may hold a grant, so an id
+        from another mind (or a chat of another kind) is refused here rather than
+        at the turn that would have used it. Replacing a grant never rewrites a
+        conversation: the next turn re-reads whatever is granted now. The lease
+        is bounded from this write, so a grant never outlives its own TTL."""
+        if not isinstance(conversation_id, str) or not re.fullmatch(ID, conversation_id):
+            raise InputError("Invalid conversation for an execution grant.")
+        if mode not in ("read", "write"):
+            raise InputError("Invalid execution grant mode.")
+        workspace, path = transcript_text(workspace, 128), transcript_text(path, 4096)
+        if not workspace or not path:
+            raise InputError("Invalid execution grant workspace.")
+        with self.db(scope) as db:
+            if not db.execute("SELECT 1 FROM chat_kinds WHERE id=? AND kind='native'",
+                              (conversation_id,)).fetchone():
+                raise InputError("Unknown conversation for this Mycelium.")
+            created = now()
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                "INSERT INTO execution_grants(scope,conversation,workspace,path,mode,created,expires) "
+                "VALUES (?,?,?,?,?,?,?) ON CONFLICT(scope,conversation) DO UPDATE SET "
+                "workspace=excluded.workspace, path=excluded.path, mode=excluded.mode, "
+                "created=excluded.created, expires=excluded.expires",
+                (scope, conversation_id, workspace, path, mode, created, grant_expiry(created)))
+        return self.grant(scope, conversation_id)
+
+    def clear_grant(self, scope, conversation_id):
+        """Revoke one conversation's execution grant, reporting whether one
+        existed. The next turn of that conversation starts with no execution
+        scope instead of the workspace just revoked."""
+        with self.db(scope) as db:
+            db.execute("BEGIN IMMEDIATE")
+            return bool(db.execute("DELETE FROM execution_grants WHERE scope=? AND conversation=?",
+                                   (scope, conversation_id)).rowcount)
 
     @staticmethod
     def record_provenance(db, scope, chat, turn, origin, identity, **details):
@@ -612,10 +1091,12 @@ class Conversations:
                            (op, key, role, i, f"{role.capitalize()}: {part}"))
 
     def begin_native(self, scope, conversation_id, turn_id, question, *, runtime_name="Codex",
-                     provenance=None, identity=UNSET):
+                     provenance=None, identity=UNSET, continuation_owner=None, predecessor=None):
         if not all(isinstance(value, str) and re.fullmatch(ID, value)
                    for value in (conversation_id, turn_id)):
             raise InputError("Invalid conversation or turn ID.")
+        if predecessor is not None and not isinstance(predecessor, str):
+            raise InputError("Invalid predecessor turn.")
         question = clean_text(question, label="Message", max_bytes=MAX_MESSAGE_BYTES, strip=False)
         runtime_name = transcript_text(runtime_name, 64) or "Codex"
         at = now()
@@ -636,9 +1117,10 @@ class Conversations:
             core = "codex-native" if runtime_name == "Codex" else runtime_name
             provenance = dict(provenance or {})
             initial_retrieval = list(dict.fromkeys(provenance.get("retrievalIds") or []))
-            db.execute("INSERT INTO turns(id,chat,created,question,core,state,capture,evidence) "
-                       "VALUES(?,?,?,?,?,'running',1,?)",
-                       (turn_id, conversation_id, at, question, core, json.dumps(initial_retrieval)))
+            db.execute("INSERT INTO turns(id,chat,created,question,core,state,capture,evidence,continuation_owner,"
+                       "predecessor) VALUES(?,?,?,?,?,'running',1,?,?,?)",
+                       (turn_id, conversation_id, at, question, core, json.dumps(initial_retrieval),
+                        continuation_owner, predecessor))
             db.execute("INSERT INTO native_details VALUES (?,NULL)", (turn_id,))
             self.record_provenance(
                 db, scope, conversation_id, turn_id, "native", selected_identity,
@@ -651,6 +1133,8 @@ class Conversations:
                 presetId=provenance.get("presetId"), corePreset=provenance.get("corePreset"), startedAt=at,
                 openaiRecall=provenance.get("openaiRecall") if type(provenance.get("openaiRecall")) is bool else None,
                 memoryDestination=provenance.get("memoryDestination"),
+                profile=provenance.get("profile"), predecessor=provenance.get("predecessor"),
+                executionGrant=provenance.get("executionGrant"),
             )
             self._record_memory_events(
                 db, turn_id,
@@ -700,9 +1184,11 @@ class Conversations:
         return len(steers)
 
     def finish_native(self, scope, conversation_id, turn_id, state, answer=None, *, activity=None,
-                      error=None, observed=None, capture=None, delegations=None):
-        if state not in ("complete", "failed", "interrupted", "canceled"):
+                      error=None, observed=None, capture=None, delegations=None, continuation=None):
+        if state not in TERMINAL_TURN_STATES:
             raise InputError("Invalid final turn state.")
+        if continuation not in (None, "pending"):
+            raise InputError("Invalid continuation state.")
         with self.db(scope) as db:
             db.execute("BEGIN IMMEDIATE")
             turn = self.native_turn(db, conversation_id, turn_id)
@@ -710,8 +1196,11 @@ class Conversations:
                 return
             answer = transcript_text(answer) or turn["answer"]
             activity = transcript_text(activity, 6000) or turn["activity"]
-            db.execute("UPDATE turns SET state=?,answer=?,error=? WHERE id=?",
-                       (state, answer, transcript_text(error, 2000), turn_id))
+            # A pending continuation is written with the terminal state in the
+            # same transaction, so a reader that sees this turn finished also
+            # sees, in one read, that its continuation is still to run.
+            db.execute("UPDATE turns SET state=?,answer=?,error=?,continuation=? WHERE id=?",
+                       (state, answer, transcript_text(error, 2000), continuation, turn_id))
             db.execute("UPDATE native_details SET activity=? WHERE turn=?", (activity, turn_id))
             self._note_used(db, turn_id, answer)
             actual: dict = {key: value for key, value in (observed or {}).items()
@@ -733,6 +1222,293 @@ class Conversations:
                 if self.memory_processing is not None and answer:
                     self.memory_processing.enqueue(db, turn_id)
         self.wake.set()
+
+    def set_continuation(self, scope, conversation_id, turn_id, state, *, session_id=None, error=None):
+        """Persist one turn's host-owned continuation state and its successor.
+
+        Idempotent and additive: the same state may be recorded again, and a
+        successor id once recorded is never cleared by a later failure. Only the
+        host writes this; ``read`` exposes it per turn as ``continuation``."""
+        if state not in (None, "pending", "started", "failed", "awaiting_decision"):
+            raise InputError("Invalid continuation state.")
+        if session_id is not None and not isinstance(session_id, str):
+            raise InputError("Invalid continuation session.")
+        with self.db(scope) as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.native_turn(db, conversation_id, turn_id)
+            db.execute("UPDATE turns SET continuation=?, continued_into=COALESCE(?,continued_into), "
+                       "continuation_error=? WHERE id=?",
+                       (state, session_id, transcript_text(error, 2000), turn_id))
+
+    def record_decision(self, scope, conversation, turn, question, *, continuation=None):
+        """Record the host-owned decision one paused checkpoint waits on.
+
+        One row per turn, written once: the answer, the successor and the reason
+        a decision was resolved all live on that row, and a reader finds it
+        through the turn. The lifecycle event is written in the same
+        transaction, so a decision is never announced twice or without the
+        question the user is answering.
+
+        ``continuation`` is the bounded snapshot the runtime needs to rebuild the
+        paused turn after a restart. It holds no secret and nothing live: only
+        the checkpoint digest to verify the sealed handover, the turn's binding,
+        and the options it was started with."""
+        question = clean_text(question, label="Decision question", max_bytes=4096, strip=False)
+        continuation = self._continuation_snapshot(continuation)
+        key, at = decision_id(conversation, turn), now()
+        with self.db(scope) as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.native_turn(db, conversation, turn)
+            cursor = db.execute(
+                "INSERT OR IGNORE INTO pending_decisions"
+                "(id,scope,conversation,turn,question,state,created,continuation) "
+                "VALUES (?,?,?,?,?,'pending',?,?)", (key, scope, conversation, turn, question, at, continuation))
+            if not cursor.rowcount:
+                return key  # already recorded for this turn: no second event
+            db.execute("UPDATE turns SET continuation='awaiting_decision' WHERE id=?", (turn,))
+            self._insert_lifecycle(db, scope, conversation, turn, "checkpoint.decision_requested",
+                                   state="awaiting_decision",
+                                   detail={"decisionId": key, "question": question})
+        return key
+
+    def decision(self, scope, turn):
+        """The durable decision for this turn, or None when it never had one."""
+        with self.db(scope) as db:
+            row = db.execute("SELECT * FROM pending_decisions WHERE scope=? AND turn=?",
+                             (scope, turn)).fetchone()
+        return self._decision(row) if row is not None else None
+
+    @staticmethod
+    def _decision(row):
+        return {"id": row["id"], "turnId": row["turn"], "conversationId": row["conversation"],
+                "question": row["question"], "state": row["state"], "successorId": row["successor"],
+                "message": row["reason"], "createdAt": row["created"]}
+
+    @staticmethod
+    def _continuation_snapshot(continuation):
+        """One decision's continuation snapshot as bounded stored JSON, or None.
+
+        A caller never reaches this with prose: the runtime supplies only the
+        fields it needs to replay, and an oversized or unencodable value is
+        refused rather than truncated into a misleading continuation."""
+        if continuation is None:
+            return None
+        if not isinstance(continuation, dict):
+            raise InputError("Invalid continuation snapshot.")
+        try:
+            snapshot = json.dumps(continuation, sort_keys=True, allow_nan=False, separators=(",", ":"))
+        except (TypeError, ValueError):
+            raise InputError("Invalid continuation snapshot.") from None
+        if len(snapshot.encode("utf-8")) > 16 * 1024:
+            raise InputError("The continuation snapshot is too large.")
+        return snapshot
+
+    def decision_snapshot(self, scope, turn):
+        """The continuation snapshot recorded with this turn's decision, or None
+        when it never had one (or a store row predates the snapshot)."""
+        with self.db(scope) as db:
+            row = db.execute("SELECT continuation FROM pending_decisions WHERE scope=? AND turn=?",
+                             (scope, turn)).fetchone()
+        if row is None or row["continuation"] is None:
+            return None
+        try:
+            snapshot = json.loads(row["continuation"])
+        except (TypeError, ValueError):
+            return None
+        return snapshot if isinstance(snapshot, dict) else None
+
+    def recoverable_decision(self, scope, conversation):
+        """The conversation's still-pending decision the host can rebuild, or None.
+
+        Recovery needs the decision's turn to be the conversation's newest and
+        already complete, so nothing superseded the pause, and a continuation
+        snapshot the runtime can replay. A claimed (``starting``) decision is
+        never recovered: an answer already in flight owns it."""
+        with self.db(scope) as db:
+            row = db.execute(
+                "SELECT pending_decisions.*, turns.state AS turn_state FROM pending_decisions "
+                "JOIN turns ON turns.id=pending_decisions.turn "
+                "WHERE pending_decisions.scope=? AND pending_decisions.conversation=? "
+                "AND pending_decisions.state='pending' "
+                "ORDER BY pending_decisions.rowid DESC LIMIT 1", (scope, conversation)).fetchone()
+            if row is None:
+                return None
+            latest = db.execute("SELECT id FROM turns WHERE chat=? ORDER BY rowid DESC LIMIT 1",
+                                (conversation,)).fetchone()
+            if latest is None or latest["id"] != row["turn"] or row["turn_state"] != "complete":
+                return None
+        snapshot = self.decision_snapshot(scope, row["turn"])
+        if snapshot is None:
+            return None
+        return {"decision": self._decision(row), "snapshot": snapshot}
+
+    def claim_decision(self, scope, turn, id):
+        """Atomically take an unresolved decision for answering.
+
+        pending -> starting, so two callers cannot both start the successor for
+        one decision. The row is returned either way: a decision already
+        answered is reported, not mistaken for a missing one."""
+        with self.db(scope) as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM pending_decisions WHERE scope=? AND turn=?",
+                             (scope, turn)).fetchone()
+            if row is None or row["id"] != id:
+                raise InputError("Unknown or stale decision for this checkpoint.")
+            if row["state"] == "pending":
+                db.execute("UPDATE pending_decisions SET state='starting' WHERE id=?", (id,))
+                row = db.execute("SELECT * FROM pending_decisions WHERE id=?", (id,)).fetchone()
+            return self._decision(row)
+
+    def mark_decision_answered(self, scope, turn, id, successor, owner="host"):
+        """Resolve a claimed decision into its successor, in one transaction.
+
+        Idempotent: an already answered decision reports the successor it has
+        rather than starting a second one. The decision row and the turn's own
+        continuation are written together, so no reader sees an answered
+        decision without the successor turn it names."""
+        with self.db(scope) as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM pending_decisions WHERE scope=? AND turn=?",
+                             (scope, turn)).fetchone()
+            if row is None or row["id"] != id:
+                raise InputError("Unknown or stale decision for this checkpoint.")
+            conversation = row["conversation"]
+            self.native_turn(db, conversation, turn)
+            if row["state"] == "answered":
+                return self._decision(row)
+            if row["state"] not in ("pending", "starting"):
+                raise InputError("This decision is no longer pending.")
+            db.execute("UPDATE pending_decisions SET state='answered',successor=?,reason=NULL,resolved=? "
+                       "WHERE id=?", (successor, now(), id))
+            db.execute("UPDATE turns SET continuation='started',continued_into=?,continuation_error=NULL "
+                       "WHERE id=?", (successor, turn))
+            self._insert_lifecycle(db, scope, conversation, turn, "decision.answered",
+                                   state="answered", succ_turn=successor, detail={"decisionId": id})
+            self._insert_lifecycle(db, scope, conversation, turn, "continuation.started",
+                                   state="started", succ_turn=successor, detail={"owner": owner})
+            return self._decision(db.execute("SELECT * FROM pending_decisions WHERE id=?",
+                                             (id,)).fetchone())
+
+    def mark_decision_cancelled(self, scope, turn, id, reason):
+        """Resolve a pending decision with no successor, in one transaction.
+
+        Idempotent for an already cancelled decision; an answered one is not
+        cancellable, because its successor is already running."""
+        reason = transcript_text(reason, 2000) or "The decision was cancelled."
+        with self.db(scope) as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM pending_decisions WHERE scope=? AND turn=?",
+                             (scope, turn)).fetchone()
+            if row is None or row["id"] != id:
+                raise InputError("Unknown or stale decision for this checkpoint.")
+            conversation = row["conversation"]
+            self.native_turn(db, conversation, turn)
+            if row["state"] == "cancelled":
+                return self._decision(row)
+            if row["state"] not in ("pending", "starting"):
+                raise InputError("This decision is no longer pending.")
+            db.execute("UPDATE pending_decisions SET state='cancelled',reason=?,resolved=? WHERE id=?",
+                       (reason, now(), id))
+            db.execute("UPDATE turns SET continuation='failed',continuation_error=? WHERE id=?",
+                       (reason, turn))
+            self._insert_lifecycle(db, scope, conversation, turn, "decision.cancelled",
+                                   state="cancelled", detail={"decisionId": id, "reason": reason})
+            self._insert_lifecycle(db, scope, conversation, turn, "continuation.failed",
+                                   state="failed", detail={"reason": reason})
+            return self._decision(db.execute("SELECT * FROM pending_decisions WHERE id=?",
+                                             (id,)).fetchone())
+
+    def release_decision(self, scope, turn, id):
+        """Return a claimed decision to pending: the start it belonged to
+        produced no successor, so it may be answered again."""
+        with self.db(scope) as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE pending_decisions SET state='pending' WHERE scope=? AND turn=? "
+                       "AND id=? AND state='starting'", (scope, turn, id))
+
+    @staticmethod
+    def _insert_lifecycle(db, scope, conversation, turn, kind, *, state=None, pred_turn=None,
+                          succ_turn=None, detail=None, created=None):
+        """Append one observed lifecycle fact inside the caller's transaction.
+        Nothing is rewritten later: the log is the order the runtime saw."""
+        if kind not in LIFECYCLE_KINDS:
+            raise InputError("Invalid lifecycle kind.")
+        if detail is not None and not isinstance(detail, dict):
+            raise InputError("Invalid lifecycle detail.")
+        cursor = db.execute(
+            "INSERT INTO lifecycle_events(scope,conversation,turn,pred_turn,succ_turn,kind,state,"
+            "detail,created) VALUES (?,?,?,?,?,?,?,?,?)",
+            (scope, conversation, turn, pred_turn, succ_turn, kind, state,
+             json.dumps(detail, allow_nan=False) if detail else None, created or now()))
+        return cursor.lastrowid
+
+    def record_lifecycle(self, scope, conversation, turn, kind, *, state=None, pred_turn=None,
+                         succ_turn=None, detail=None, created=None):
+        """Record one ordered lifecycle fact about a turn, durable across a
+        restart. The turn must exist in this scope, so the log never points at
+        a turn a reader cannot resolve."""
+        with self.db(scope) as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.native_turn(db, conversation, turn)
+            return self._insert_lifecycle(db, scope, conversation, turn, kind, state=state,
+                                          pred_turn=pred_turn, succ_turn=succ_turn, detail=detail,
+                                          created=created)
+
+    def lifecycle(self, scope, *, conversation=None, turn=None, after=None, since=None,
+                  limit=100, order="asc"):
+        """Read the durable lifecycle log for one scope, one page at a time.
+
+        Ordered by sequence, oldest first unless ``order='desc'``. ``after`` is
+        an exclusive cursor in that order (a previous page's ``cursor``), and
+        ``since`` restricts to events at or after an instant. The response
+        carries ``cursor`` and ``more`` so a caller follows the log with no gap
+        and no reordering."""
+        if order not in ("asc", "desc"):
+            raise InputError("Invalid lifecycle order.")
+        try:
+            limit = int(limit)
+        except (TypeError, ValueError):
+            raise InputError("Invalid lifecycle limit.") from None
+        if not 1 <= limit <= 1000:
+            raise InputError("Invalid lifecycle limit.")
+        if after is not None:
+            try:
+                after = int(after)
+            except (TypeError, ValueError):
+                raise InputError("Invalid lifecycle cursor.") from None
+            if after < 0:
+                raise InputError("Invalid lifecycle cursor.")
+        if since is not None:
+            since = utc_timestamp(since)
+        where, params = ["scope=?"], [scope]
+        if conversation is not None:
+            where.append("conversation=?")
+            params.append(conversation)
+        if turn is not None:
+            where.append("turn=?")
+            params.append(turn)
+        if after is not None:
+            # The bound follows the page direction, so the same cursor value
+            # walks the log either way.
+            where.append("seq>?" if order == "asc" else "seq<?")
+            params.append(after)
+        if since is not None:
+            where.append("created>=?")
+            params.append(since)
+        with self.db(scope) as db:
+            rows = db.execute(
+                f"SELECT * FROM lifecycle_events WHERE {' AND '.join(where)} "
+                f"ORDER BY seq {'DESC' if order == 'desc' else 'ASC'} LIMIT ?", (*params, limit + 1)
+            ).fetchall()
+        more = len(rows) > limit
+        events = [{
+            "id": row["seq"], "kind": row["kind"], "state": row["state"], "scope": row["scope"],
+            "conversationId": row["conversation"], "turnId": row["turn"],
+            "predTurnId": row["pred_turn"], "succTurnId": row["succ_turn"], "at": row["created"],
+            "detail": json.loads(row["detail"]) if row["detail"] else None,
+        } for row in rows[:limit]]
+        return {"scope": scope, "order": order, "count": len(events),
+                "cursor": events[-1]["id"] if events else after, "more": more, "events": events}
 
     def retry(self, scope, chat):
         with self.db(scope) as db:

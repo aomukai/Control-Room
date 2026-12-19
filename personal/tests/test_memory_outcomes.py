@@ -6,7 +6,7 @@ evidence of use; confirmations are only recorded explicitly and never inferred
 from delivery. Dream associations count confirmations, not delivered receipts.
 """
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import json
 from pathlib import Path
 import sqlite3
@@ -75,7 +75,7 @@ class MemoryOutcomeTests(unittest.TestCase):
         self.addCleanup(self.conversations.close)
 
     def events(self, chat=CHAT, turn=TURN):
-        with sqlite3.connect(self.root / f"chat-{SCOPE}.sqlite3") as db:
+        with closing(sqlite3.connect(self.root / f"chat-{SCOPE}.sqlite3")) as db, db:
             db.row_factory = sqlite3.Row
             return [dict(row) for row in db.execute(
                 "SELECT memory,kind,channel,detail FROM memory_events "
@@ -138,7 +138,7 @@ class MemoryOutcomeTests(unittest.TestCase):
             SCOPE, chat, "question", f"Used {FIRST}.",
             provenance={"origin": "chat", "model": "test", "retrievalIds": []},
             memory_events=[{"id": FIRST, "kind": "requested", "channel": "recall_memories"}])
-        with sqlite3.connect(self.root / f"chat-{SCOPE}.sqlite3") as db:
+        with closing(sqlite3.connect(self.root / f"chat-{SCOPE}.sqlite3")) as db, db:
             db.row_factory = sqlite3.Row
             row = db.execute("SELECT * FROM turns WHERE chat=? ORDER BY rowid DESC LIMIT 1", (chat,)).fetchone()
             snapshot = json.loads(db.execute(

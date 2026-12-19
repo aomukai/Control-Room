@@ -3,6 +3,7 @@
 Run with PYTHONPATH=personal python3 -m pytest personal/tests -q
 """
 
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -142,7 +143,8 @@ class SimpleChatTest(unittest.TestCase):
         self.provider = EchoProvider()
         self.addCleanup(self.provider.close)
         self.provider_id = self.store.configure(
-            {"name": "Local", "baseUrl": self.provider.base_url, "apiKey": "sk-test"})["id"]
+            {"name": "Local", "baseUrl": self.provider.base_url, "apiKey": "sk-test",
+             "models": [MODEL], "vision": {MODEL: True}})["id"]
         self.card = {"id": CARD, "name": "Chatty", "endpoint": self.provider_id,
                      "model": MODEL, "cli": None, "runtimeId": self.provider_id,
                      "provider": "openai-compatible", "internet": False, "effort": None}
@@ -248,6 +250,43 @@ class SimpleChatTest(unittest.TestCase):
         url = user["content"][1]["image_url"]["url"]
         self.assertTrue(url.startswith("data:image/png;base64,"))
         self.assertTrue(url.endswith(png))
+
+    def test_text_only_model_withholds_the_image_and_announces_it(self):
+        import base64
+        png = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 48).decode()
+        self.store.configure({"id": self.provider_id, "name": "Local", "baseUrl": self.provider.base_url,
+                              "models": [MODEL], "vision": {MODEL: False}})
+        result = self.service.turn(SCOPE, {
+            "presetId": CARD, "question": "what is this?",
+            "files": [{"name": "shot.png", "mime": "image/png", "data": png}],
+        })
+        body = self.provider.requests[-1][2]
+        # The base64 never reaches a model that cannot read it; the message stays text.
+        self.assertNotIn(png, json.dumps(body))
+        self.assertNotIn("image_url", json.dumps(body))
+        user = [m for m in body["messages"] if m["role"] == "user"][-1]
+        self.assertEqual(user["content"], "what is this?")
+        self.assertIn("text only", result["attachmentNotice"])
+
+    def test_card_model_absent_from_the_provider_still_reads_images_by_override(self):
+        import base64
+        png = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 48).decode()
+        # The operator grants image support to a conversation-only card model the provider
+        # never declares as an agent runtime.
+        self.store.configure({"id": self.provider_id, "name": "Local", "baseUrl": self.provider.base_url,
+                              "models": [], "vision": {"card/chat": True}})
+        self.service.presets = FakePresets({CARD: {**self.card, "model": "card/chat"}})
+        result = self.service.turn(SCOPE, {
+            "presetId": CARD, "question": "what is this?",
+            "files": [{"name": "shot.png", "mime": "image/png", "data": png}],
+        })
+        self.assertEqual(result["reply"], "canned reply")
+        self.assertNotIn("attachmentNotice", result)
+        body = self.provider.requests[-1][2]
+        self.assertEqual(body["model"], "card/chat")
+        user = [m for m in body["messages"] if m["role"] == "user"][-1]
+        self.assertEqual([p["type"] for p in user["content"]], ["text", "image_url"])
+        self.assertTrue(user["content"][1]["image_url"]["url"].endswith(png))
 
     def test_text_attachment_still_injected_as_text(self):
         self.service.turn(SCOPE, {
@@ -377,6 +416,89 @@ class SimpleChatTest(unittest.TestCase):
             result = self.service.turn(SCOPE, {"presetId": CARD, "question": "test"})
         search.assert_not_called()
         self.assertEqual(result["webActivity"], [])
+
+    def test_executed_tool_receipts_survive_a_silent_model(self):
+        # A tool ran, then the model produced no closing answer twice: the
+        # receipt is disclosed and persisted instead of being discarded behind a
+        # "retry" error, and nothing is replayed.
+        from unittest.mock import patch
+        online = {**self.card, "internet": True}
+        service = SimpleChat(self.root, FakeLibrary(self.root), FakePresets({CARD: online}), self.store)
+        call = {"id": "x", "function": {"name": "web_search", "arguments": '{"query":"quantum"}'}}
+        hits = [{"url": "https://example.org/reactor", "title": "Reactor", "snippet": "snippet text"}]
+        with patch("simple_chat.chat_completion_message",
+                   side_effect=[{"tool_calls": [call]}, {"content": ""}, {"content": ""}]), \
+                patch("web_search.search_with_status", return_value=(hits, "ok")) as search:
+            result = service.turn(SCOPE, {"presetId": CARD, "question": "look it up"})
+            self.assertEqual(search.call_count, 1)
+            reply = result["reply"]
+            self.assertIn("web_search (ran)", reply)
+            self.assertIn("example.org/reactor", reply)
+            self.assertNotIn("Please retry", reply)
+            self.assertEqual([event["status"] for event in result["webActivity"]], ["ok"])
+            self.assertEqual(result["sources"][0]["url"], "https://example.org/reactor")
+            self.assertEqual([(turn["role"], turn["text"]) for turn in result["turns"]],
+                             [("user", "look it up"), ("assistant", reply)])
+            # The conversation stays usable: the next turn carries the disclosure.
+            with patch("simple_chat.chat_completion_message", return_value={"content": "after"}) as provider:
+                follow = service.turn(SCOPE, {"presetId": CARD, "question": "continue"})
+            self.assertEqual(follow["reply"], "after")
+            self.assertIn(reply, [m["content"] for m in provider.call_args.args[3]
+                                  if m.get("role") == "assistant"])
+            self.assertEqual(search.call_count, 1)
+
+    def test_unverified_tool_execution_is_disclosed_not_replayed(self):
+        from unittest.mock import patch
+        online = {**self.card, "internet": True}
+        service = SimpleChat(self.root, FakeLibrary(self.root), FakePresets({CARD: online}), self.store)
+        call = {"id": "x", "function": {"name": "web_fetch", "arguments": '{"url":"https://example.org/page"}'}}
+        with patch("simple_chat.chat_completion_message",
+                   side_effect=[{"tool_calls": [call]}, {"content": ""}, {"content": ""}]), \
+                patch("web_search.fetch_details", side_effect=RuntimeError("connection reset")) as fetch:
+            result = service.turn(SCOPE, {"presetId": CARD, "question": "fetch it"})
+        self.assertEqual(fetch.call_count, 1)
+        self.assertIn("web_fetch (may have run; no verified result)", result["reply"])
+        self.assertNotIn("Please retry", result["reply"])
+
+    def test_refused_tool_call_is_disclosed_without_executing(self):
+        from unittest.mock import patch
+        call = {"id": "x", "function": {"name": "web_search", "arguments": '{"query":"private"}'}}
+        with patch("simple_chat.chat_completion_message",
+                   side_effect=[{"tool_calls": [call]}, {"content": ""}, {"content": ""}]), \
+                patch("web_search.search_with_status") as search:
+            result = self.service.turn(SCOPE, {"presetId": CARD, "question": "search"})
+        search.assert_not_called()
+        self.assertIn("web_search (not run)", result["reply"])
+        self.assertIn("Web tool unavailable for this card.", result["reply"])
+        self.assertNotIn("Please retry", result["reply"])
+        self.assertEqual(result["webActivity"], [])
+
+    def test_tool_requested_after_tool_use_ended_is_never_replayed(self):
+        from unittest.mock import patch
+        online = {**self.card, "internet": True}
+        service = SimpleChat(self.root, FakeLibrary(self.root), FakePresets({CARD: online}), self.store)
+        call = {"id": "x", "function": {"name": "web_search", "arguments": '{"query":"once"}'}}
+        again = {"id": "y", "function": {"name": "web_search", "arguments": '{"query":"again"}'}}
+        hits = [{"url": "https://example.org/one", "title": "One", "snippet": "s"}]
+        with patch("simple_chat.chat_completion_message",
+                   side_effect=[{"tool_calls": [call]}, {"content": ""}, {"tool_calls": [again]}]), \
+                patch("web_search.search_with_status", return_value=(hits, "ok")) as search:
+            result = service.turn(SCOPE, {"presetId": CARD, "question": "search once"})
+        self.assertEqual(search.call_count, 1)
+        self.assertIn("that was not run", result["reply"])
+
+    def test_empty_reply_with_no_tool_call_reports_a_safe_retry(self):
+        from unittest.mock import patch
+        with patch("simple_chat.chat_completion_message",
+                   side_effect=[{"content": ""}, {"content": ""}]), \
+                patch("web_search.search_with_status") as search:
+            with self.assertRaises(InputError) as caught:
+                self.service.turn(SCOPE, {"presetId": CARD, "question": "hello"})
+        self.assertIn("final answer", str(caught.exception))
+        self.assertIn("Nothing was sent to a tool", str(caught.exception))
+        self.assertNotIn("after tool use", str(caught.exception))
+        search.assert_not_called()
+        self.assertEqual(self.service.conversation(SCOPE, CARD)["turns"], [])
 
     def test_unknown_scope_and_card(self):
         with self.assertRaises(KeyError):
@@ -609,7 +731,7 @@ class CardMemoryWriteTest(unittest.TestCase):
         self.assertEqual(result["reply"], "canned reply")
 
         chat_id = SimpleChat._card_chat_id(CARD)
-        with sqlite3.connect(root / f"chat-{SCOPE}.sqlite3") as db:
+        with closing(sqlite3.connect(root / f"chat-{SCOPE}.sqlite3")) as db, db:
             db.row_factory = sqlite3.Row
             chat = db.execute("SELECT id, title FROM chats WHERE id=?", (chat_id,)).fetchone()
             self.assertIsNotNone(chat, "a chat row must exist for the card")
@@ -652,7 +774,7 @@ class CardMemoryWriteTest(unittest.TestCase):
         # And no turn row was written into the shared Conversations store.
         db_path = root / f"chat-{SCOPE}.sqlite3"
         if db_path.exists():
-            with sqlite3.connect(db_path) as db:
+            with closing(sqlite3.connect(db_path)) as db, db:
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
 
     def test_session_remember_true_records_and_enqueues(self):
@@ -660,7 +782,7 @@ class CardMemoryWriteTest(unittest.TestCase):
         result = service.turn(SCOPE, {"presetId": CARD, "question": "on the record", "remember": True})
         self.assertEqual(result["reply"], "canned reply")
         self.assertEqual(len(processing.enqueued), 1)
-        with sqlite3.connect(root / f"chat-{SCOPE}.sqlite3") as db:
+        with closing(sqlite3.connect(root / f"chat-{SCOPE}.sqlite3")) as db, db:
             db.row_factory = sqlite3.Row
             row = db.execute("SELECT question, answer, state FROM turns").fetchone()
         self.assertIsNotNone(row)
@@ -677,7 +799,7 @@ class CardMemoryWriteTest(unittest.TestCase):
         result = service.turn(SCOPE, {"presetId": CARD, "question": "who wrote me"})
         self.assertEqual(result["reply"], "canned reply")
         self.assertEqual(len(processing.enqueued), 1)
-        with sqlite3.connect(root / f"chat-{SCOPE}.sqlite3") as db:
+        with closing(sqlite3.connect(root / f"chat-{SCOPE}.sqlite3")) as db, db:
             db.row_factory = sqlite3.Row
             turn = db.execute("SELECT id FROM turns").fetchone()
             row = db.execute("SELECT snapshot FROM turn_provenance WHERE turn=?", (turn["id"],)).fetchone()
@@ -702,7 +824,7 @@ class CardMemoryWriteTest(unittest.TestCase):
         self.assertEqual(processing.enqueued, [])
         db_path = root / f"chat-{SCOPE}.sqlite3"
         if db_path.exists():
-            with sqlite3.connect(db_path) as db:
+            with closing(sqlite3.connect(db_path)) as db, db:
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM turn_provenance").fetchone()[0], 0)
 
     def test_successive_turns_share_one_chat(self):
@@ -726,7 +848,7 @@ class CardMemoryWriteTest(unittest.TestCase):
                              conversations=conversations)
         service.turn(SCOPE, {"presetId": CARD, "question": "one"})
         service.turn(SCOPE, {"presetId": CARD, "question": "two"})
-        with sqlite3.connect(root / f"chat-{SCOPE}.sqlite3") as db:
+        with closing(sqlite3.connect(root / f"chat-{SCOPE}.sqlite3")) as db, db:
             chats = db.execute("SELECT COUNT(*) FROM chats").fetchone()[0]
             turns = db.execute("SELECT COUNT(*) FROM turns WHERE state='complete'").fetchone()[0]
         self.assertEqual(chats, 1, "every turn from one card lands in the one chat")
@@ -802,7 +924,7 @@ class CrossCardConversationUidTest(unittest.TestCase):
     @staticmethod
     def _seal(root, scope, uid):
         chat_id = SimpleChat._card_chat_id(uid)
-        with sqlite3.connect(root / f"chat-{scope}.sqlite3") as db:
+        with closing(sqlite3.connect(root / f"chat-{scope}.sqlite3")) as db, db:
             turn = db.execute("SELECT id FROM turns WHERE chat=? ORDER BY rowid DESC LIMIT 1", (chat_id,)).fetchone()
             self_turn = turn["id"] if isinstance(turn, sqlite3.Row) else turn[0]
             db.execute("UPDATE outbox SET state='sealed', receipt='rcpt-'||role||'-'||part WHERE turn=?",
@@ -830,7 +952,7 @@ class CrossCardConversationUidTest(unittest.TestCase):
         self.assertIn("[Continuation]", system)
         self.assertNotIn("[New session]", system)
         # The captured exchange continued in the same UID chat, not a card branch.
-        with sqlite3.connect(root / f"chat-{SCOPE}.sqlite3") as db:
+        with closing(sqlite3.connect(root / f"chat-{SCOPE}.sqlite3")) as db, db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM chats WHERE id=?", (old_chat,)).fetchone()[0], 1)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM turns WHERE chat=?", (old_chat,)).fetchone()[0], 2)
             rows = db.execute("SELECT question,answer FROM turns WHERE chat=? ORDER BY rowid", (old_chat,)).fetchall()
@@ -844,7 +966,7 @@ class CrossCardConversationUidTest(unittest.TestCase):
         self.assertIn("[Continuation]", system)
         self._seal(root, SCOPE, uid)
         # Old per-card branch never got new turns or became the continuation branch.
-        with sqlite3.connect(root / f"chat-{SCOPE}.sqlite3") as db:
+        with closing(sqlite3.connect(root / f"chat-{SCOPE}.sqlite3")) as db, db:
             old_turns = db.execute("SELECT COUNT(*) FROM turns WHERE chat=?",
                                    (SimpleChat._card_chat_id(old_uid),)).fetchone()[0]
             self.assertEqual(old_turns, 1)

@@ -9,9 +9,15 @@
   const list = element("openai-provider-list");
   const saveButton = element("openai-provider-save");
   const cancelButton = element("openai-provider-cancel");
+  const visionField = element("openai-provider-vision");
+  const visionList = element("openai-provider-vision-list");
+  const detectButton = element("openai-provider-detect");
   let providers = [];
   let editing = null;
   let busy = false;
+  let detected = {};   // model -> bool, last value the endpoint reported
+  let overrides = {};  // model -> "auto" | "always" | "never", the pending operator choice
+  let chatModels = []; // models active cards name for this endpoint, not declared runtimes
 
   window.openAICompatibleProviders = () => providers.map((item) => ({ ...item }));
 
@@ -19,11 +25,81 @@
     return (modelsField.value || "").split(/[\s,]+/).map((item) => item.trim()).filter(Boolean);
   }
 
+  function visionModels() {
+    const seen = new Set();
+    const models = [];
+    for (const model of [...parseModels(), ...chatModels]) {
+      if (model && !seen.has(model)) { seen.add(model); models.push(model); }
+    }
+    return models;
+  }
+
+  function option(value, label) {
+    const node = document.createElement("option");
+    node.value = value;
+    node.textContent = label;
+    return node;
+  }
+
+  function detectedLabel(model) {
+    const seen = detected[model];
+    return seen === true ? "detected: images" : seen === false ? "detected: text only" : "detected: unknown";
+  }
+
+  function renderVision() {
+    const declared = new Set(parseModels());
+    const models = visionModels();
+    visionField.hidden = models.length === 0;
+    visionList.replaceChildren(...models.map((model) => {
+      const li = document.createElement("li");
+      const label = document.createElement("span");
+      const note = declared.has(model) ? "" : " · card model (not a runtime)";
+      label.textContent = `${model} · ${detectedLabel(model)}${note}`;
+      const select = document.createElement("select");
+      select.setAttribute("aria-label", `Image support for ${model}`);
+      select.append(option("auto", "Auto"), option("always", "Always images"), option("never", "Never images"));
+      select.value = overrides[model] || "auto";
+      select.addEventListener("change", () => { overrides[model] = select.value; });
+      li.append(label, " ", select);
+      return li;
+    }));
+  }
+
+  async function detectVision() {
+    if (busy || !editing) return;
+    busy = true;
+    detectButton.disabled = true;
+    show("openai-provider-error");
+    try {
+      const { models } = await request(`/api/openai-providers/${encodeURIComponent(editing)}/models`);
+      for (const row of models) {
+        if (row && typeof row === "object" && typeof row.vision === "boolean") detected[row.id] = row.vision;
+      }
+      renderVision();
+      // The server recorded the detected values; mirror them on the listed provider
+      // without resetting the form the operator is still editing.
+      const item = providers.find((provider) => provider.id === editing);
+      if (item) item.detected_vision = { ...(item.detected_vision || {}), ...detected };
+      render();
+      show("openai-provider-status", "Checked the endpoint for image support.");
+    } catch (error) {
+      show("openai-provider-error", error.message);
+    } finally {
+      busy = false;
+      detectButton.disabled = false;
+    }
+  }
+
   function reset() {
     editing = null;
+    detected = {};
+    overrides = {};
+    chatModels = [];
     form.reset();
     saveButton.textContent = "Add provider";
     cancelButton.hidden = true;
+    detectButton.hidden = true;
+    renderVision();
   }
 
   function startEdit(item) {
@@ -33,8 +109,14 @@
     keyField.value = "";
     keyField.placeholder = item.hasKey ? "Leave blank to keep the saved key" : "Enter the API key";
     modelsField.value = (item.models || []).join("\n");
+    detected = { ...(item.detected_vision || {}) };
+    overrides = {};
+    chatModels = [...(item.chatModels || [])];
+    for (const [model, flag] of Object.entries(item.vision || {})) overrides[model] = flag ? "always" : "never";
     saveButton.textContent = "Save provider";
     cancelButton.hidden = false;
+    detectButton.hidden = false;
+    renderVision();
     nameField.focus();
   }
 
@@ -106,7 +188,12 @@
     const name = nameField.value.trim();
     const baseUrl = urlField.value.trim();
     if (!name || !baseUrl) return;
-    const body = { name, baseUrl, models: parseModels() };
+    const models = parseModels();
+    const vision = {};
+    for (const model of visionModels()) {
+      if (overrides[model] === "always" || overrides[model] === "never") vision[model] = overrides[model] === "always";
+    }
+    const body = { name, baseUrl, models, vision };
     if (keyField.value.trim()) body.apiKey = keyField.value.trim();
     busy = true;
     saveButton.disabled = true;
@@ -128,6 +215,9 @@
     show("openai-provider-error");
     reset();
   });
+
+  modelsField.addEventListener("input", renderVision);
+  detectButton.addEventListener("click", detectVision);
 
   document.addEventListener("mode-change", () => {
     if (mode === "settings-view") load();

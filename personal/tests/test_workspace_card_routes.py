@@ -8,7 +8,7 @@ import json
 import sqlite3
 from contextlib import closing
 from email.message import Message
-from memories import Library
+from memories import InputError, Library
 from conversations import Conversations
 
 SCOPE = 'a' * 32
@@ -16,7 +16,7 @@ OTHER = 'b' * 32
 
 from acp_runtime import AgentRuntimes, ACPRuntime
 from core_presets import CorePresets
-from host import Handler
+from host import NATIVE_ROUTE, Handler
 from memory_access import MemoryAccess
 from native_runtime import Runtime
 from openai_provider import OpenAICompatible
@@ -194,6 +194,70 @@ class WorkspaceCards(TestCase):
         handler.dispatch()
         handler.native.assert_called_once()
 
+    def test_card_vision_follows_the_provider_store(self):
+        provider = self.endpoint['id']
+        self.providers.configure({'id': provider, 'name': 'Synthetic', 'baseUrl': 'https://example.invalid/v1',
+                                  'models': ['vendor/exact', 'vendor/text'],
+                                  'vision': {'vendor/exact': True, 'vendor/text': False}})
+        sees = self.cards.create({'name': 'Sees', 'endpoint': provider, 'model': 'vendor/exact', 'cli': 'oh-my-pi'})
+        blind = self.cards.create({'name': 'Blind', 'endpoint': provider, 'model': 'vendor/text', 'cli': 'oh-my-pi'})
+        for card, expected in ((sees, True), (blind, False)):
+            self.assertIs(self.cards.lookup(card['id'])['vision'], expected)
+            self.assertIs(self.agents.card_runtime(card).config['vision'], expected)
+        rows = {row['model']: row for row in self.agents.choices(refresh=True)
+                if row['id'].startswith('omp-model-')}
+        self.assertIs(rows['vendor/exact']['vision'], True)
+        self.assertIs(rows['vendor/text']['vision'], False)
+
+    def test_provider_routes_expose_card_models_for_a_conversation_only_chat(self):
+        provider = self.endpoint['id']
+        self.cards.create({'name': 'Chat only', 'endpoint': provider, 'model': 'vendor/chat'})
+        self.handler.command = 'GET'
+        self.handler.json = Mock()
+        self.handler.configuration('/api/openai-providers')
+        status = self.handler.json.call_args.args[1]
+        self.assertEqual(status['providers'][0]['chatModels'], ['vendor/chat'])
+        # The card reads images once the operator says so, though the provider declares no
+        # agent-runtime model for it.
+        self.providers.configure({'id': provider, 'name': 'Synthetic', 'baseUrl': 'https://example.invalid/v1',
+                                  'models': [], 'vision': {'vendor/chat': True}})
+        self.assertIs(self.cards.list()[0]['vision'], True)
+
+    def test_detection_route_records_a_card_model_the_provider_never_declared(self):
+        provider = self.endpoint['id']
+        self.cards.create({'name': 'Chat only', 'endpoint': provider, 'model': 'vendor/chat'})
+        rows = [{'id': 'vendor/chat', 'name': 'Chat', 'vision': True}]
+        with patch.object(self.providers, '_discover_catalog', return_value=rows):
+            self.handler.command = 'GET'
+            self.handler.json = Mock()
+            self.handler.configuration(f'/api/openai-providers/{provider}/models')
+        self.assertEqual(self.handler.json.call_args.args[1], {'models': rows})
+        self.assertEqual(self.providers.get(provider)['detected_vision'], {'vendor/chat': True})
+        self.assertIs(self.cards.list()[0]['vision'], True)
+
+    def test_native_start_negotiates_continuation_ownership(self):
+        card = self.card()
+        handler = self.handler
+        handler.server.workspaces = SimpleNamespace(root=Mock(return_value=self.path))
+        handler.command = 'POST'
+        handler.json = Mock()
+        handler.server.library.memories = Mock(return_value=[])
+        start = handler.server.agents.start = Mock(return_value={'sessionId': '1' * 32})
+        match = NATIVE_ROUTE.fullmatch(f'/api/mycelia/{SCOPE}/native/start')
+        body = {key: card[key] for key in ('runtimeId', 'provider', 'model', 'effort')}
+        body.update(workspaceId='project', presetId=card['id'], question='test')
+        handler.body = Mock(return_value={**body, 'rollover': True, 'continuationOwner': 'caller'})
+        handler.native(match, None)
+        self.assertEqual((handler.json.call_args.args[0], start.call_args.kwargs['rollover'],
+                          start.call_args.kwargs['continuation_owner']), (201, True, 'caller'))
+        # A turn that asks for no checkpoint has no continuation to own, and an
+        # unknown owner is refused rather than defaulting to the host.
+        for changes in ({'rollover': True, 'continuationOwner': 'mercury'}, {'continuationOwner': 'caller'}):
+            handler.body = Mock(return_value={**body, **changes})
+            with self.assertRaises(InputError):
+                handler.native(match, None)
+        start.assert_called_once()
+
     def test_fail_closed(self):
         card = self.card()
         for changes in ({'runtimeId': 'oh-my-pi'}, {'model': 'other'}, {'workspaceId': None}, {'provider': 'configured'}):
@@ -207,3 +271,159 @@ class WorkspaceCards(TestCase):
         self.providers.remove(card['endpoint'])
         with self.assertRaises(ValueError):
             self.route(card)
+
+
+class ConversationCardStart(WorkspaceCards):
+    """A saved endpoint/model card is the only route Mercury's scopeless
+    conversation has to a model.
+
+    Mercury starts a conversation with ``workspaceId: null`` (no grant yet) and
+    no CLI fields, so the host must resolve the card's own ACP runtime and
+    endpoint from the preset — never fall back to a CLI's configured provider.
+    The durable conversation stays scopeless; a later grant adds an execution
+    scope to the same conversation without replacing it.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.handler.server.conversations = self.agents.conversations
+        self.handler.server.workspaces = SimpleNamespace(root=Mock(return_value=self.path))
+        # This mind has no identity, so the host would look memories up for a
+        # scopeless turn; the store's peripheral lookup is not the subject here.
+        self.handler.server.library.memories = Mock(return_value=[])
+        self.start_route = NATIVE_ROUTE.fullmatch(f'/api/mycelia/{SCOPE}/native/start')
+
+    def conversation(self, card, **changes):
+        """Mercury's own start body: scopeless, host-owned, card preset."""
+        body = {'workspaceId': None, 'question': 'hello', 'presetId': card['id'],
+                'profile': 'conversation', 'rollover': True, 'continuationOwner': 'host'}
+        body.update(changes)
+        return body
+
+    def send(self, card, **changes):
+        handler = self.handler
+        handler.command = 'POST'
+        handler.json = Mock()
+        handler.body = Mock(return_value=self.conversation(card, **changes))
+        handler.native(self.start_route, None)
+        return handler.json.call_args.args
+
+    def started(self, card, **changes):
+        """Send a conversation turn through the real route and finish its worker
+        against the card's ACP runtime (the child boundary is patched, never the
+        runtime selection)."""
+        with patch.object(ACPRuntime, '_run') as run:
+            status, report = self.send(card, **changes)
+            agent = self.agents.for_turn(SCOPE, report['sessionId'])
+            session = agent._sessions[report['sessionId']]
+            session.worker.join(2)
+            run.assert_called_once()
+            # The stubbed worker never reached its tail, so publish the terminal
+            # turn row the store's running-turn guard needs before another turn.
+            agent._finish_capture(session, 'completed')
+            session.status = 'completed'
+        return status, report, agent, session
+
+    def grant(self, chat, workspace='project', mode='write'):
+        handler = self.handler
+        handler.command = 'POST'
+        handler.json = Mock()
+        handler.body = Mock(return_value={'workspaceId': workspace, 'mode': mode})
+        handler.native(NATIVE_ROUTE.fullmatch(f'/api/mycelia/{SCOPE}/native/{chat}/grant'), None)
+        return handler.json.call_args.args
+
+    def provenance(self, chat, turn):
+        return {item['id']: item for item in self.agents.conversations.read(SCOPE, chat)['turns']}[turn]['provenance']
+
+    def profile_of(self, agent, chat):
+        with agent._conversation_db() as db:
+            rows = db.execute('SELECT mycelium, workspace, path, thread_id, profile FROM conversations '
+                              'WHERE id=?', (chat,)).fetchall()
+        self.assertEqual(len(rows), 1)
+        return rows[0]
+
+    def files_of(self, agent):
+        return {path.name: json.loads(path.read_text()) for path, _ in agent.config['settings']}
+
+    def test_a_scopeless_conversation_starts_on_the_card_without_a_grant(self):
+        card = self.card()
+        status, report, agent, session = self.started(card)
+        self.assertEqual(status, 201)
+        self.assertIs(agent, self.agents.card_runtime(card))
+        self.assertIsNone(agent.workbench)
+        self.assertEqual((session.provider, session.model), ('configured', None))
+        self.assertEqual(session.conversation, report['conversationId'])
+        # Admission alone grants nothing: the conversation has no execution path.
+        self.assertIsNone(self.agents.conversations.grant(SCOPE, report['conversationId']))
+
+    def test_the_card_endpoint_and_model_are_the_conversation_route(self):
+        card = self.card()
+        _, report, agent, session = self.started(card)
+        files = self.files_of(agent)
+        provider = files['models.yml']['providers'][card['endpoint']]
+        self.assertEqual(provider['baseUrl'], self.endpoint['baseUrl'])
+        self.assertEqual([m['id'] for m in provider['models']], [card['model']])
+        self.assertEqual(set(files['config.yml']['modelRoles'].values()),
+                         {card['endpoint'] + '/' + card['model']})
+        provenance = self.provenance(report['conversationId'], report['sessionId'])
+        self.assertEqual(provenance['runtime'], agent._runtime_id)
+        self.assertEqual(provenance['provider'], 'configured')
+        self.assertEqual(provenance['model'], card['model'])
+        self.assertEqual(provenance['modelProvider'], 'Synthetic')
+        # The card profile stays out of the manually selectable registry, so no
+        # CLI default (omp/oh-my-pi/omp-model) could have supplied the route.
+        self.assertTrue(agent._runtime_id.startswith('omp-card-'))
+        self.assertNotIn(agent._runtime_id, self.agents.catalog)
+        self.assertEqual(session.thread_id, None)
+
+    def test_a_loopback_tool_proxy_endpoint_is_the_conversation_route(self):
+        proxy = self.providers.configure({'name': 'Tool proxy', 'baseUrl': 'http://127.0.0.1:8878/v1'})
+        card = self.cards.create({'name': 'Proxy', 'endpoint': proxy['id'], 'model': 'vendor/proxy',
+                                  'cli': 'oh-my-pi'})
+        _, report, agent, _ = self.started(card)
+        provider = self.files_of(agent)['models.yml']['providers'][proxy['id']]
+        self.assertEqual(provider['baseUrl'], 'http://127.0.0.1:8878/v1')
+        self.assertEqual([m['id'] for m in provider['models']], ['vendor/proxy'])
+        provenance = self.provenance(report['conversationId'], report['sessionId'])
+        self.assertEqual(provenance['model'], 'vendor/proxy')
+        self.assertEqual(provenance['modelProvider'], 'Tool proxy')
+
+    def test_admission_grants_nothing_and_a_grant_belongs_to_one_conversation(self):
+        first, second = self.card('One'), self.card('Two')
+        _, report, _, _ = self.started(first)
+        chat = report['conversationId']
+        self.assertIsNone(self.agents.conversations.grant(SCOPE, chat))
+        status, granted = self.grant(chat)
+        self.assertEqual(status, 200)
+        self.assertEqual(granted['grant']['workspaceId'], 'project')
+        self.assertEqual(self.agents.conversations.grant(SCOPE, chat)['workspaceId'], 'project')
+        # A sibling conversation never inherits the grant.
+        _, other, _, _ = self.started(second)
+        self.assertIsNone(self.agents.conversations.grant(SCOPE, other['conversationId']))
+
+    def test_a_later_granted_turn_reuses_the_conversation_with_an_execution_scope(self):
+        card = self.card()
+        _, first, agent, _ = self.started(card)
+        chat = first['conversationId']
+        self.grant(chat)
+        status, second, second_agent, session = self.started(card, workspaceId='project', conversationId=chat)
+        self.assertEqual(status, 201)
+        self.assertEqual(second['conversationId'], chat)
+        self.assertIs(second_agent, agent)
+        self.assertIsNone(second_agent.workbench)
+        self.assertEqual((session.workspace, session.path), ('project', str(self.path)))
+        self.assertEqual(session.conversation, chat)
+        # The durable binding stays scopeless: the workspace is this turn's
+        # execution scope only, and the conversation was never replaced.
+        self.assertEqual(self.profile_of(agent, chat)[1:3], ('', ''))
+        self.assertEqual(self.profile_of(agent, chat)[4], 'conversation')
+
+    def test_a_scopeless_card_conversation_resolves_without_a_workspace(self):
+        # The restart path (AgentRuntimes.answer_decision) resolves the card from
+        # its conversation snapshot the same way: scopeless, on the card's own
+        # runtime. A plain card turn still requires a granted workspace.
+        card = self.card()
+        agent = self.agents.card_runtime(card)
+        self.assertIs(self.agents._workspace_agent(agent._runtime_id, None, None, card, scopeless=True), agent)
+        with self.assertRaises(InputError):
+            self.agents._workspace_agent(agent._runtime_id, None, None, card)

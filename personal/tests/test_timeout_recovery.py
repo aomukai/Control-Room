@@ -1,5 +1,6 @@
 """Timeout recovery warning and time_left tool tests (no runtime launch)."""
 import json
+import os
 from itertools import chain, repeat
 from pathlib import Path
 import subprocess
@@ -133,8 +134,11 @@ class TimeLeftToolTest(unittest.TestCase):
         bad = rpc(self.url, "time_left", {"unexpected": True})
         self.assertTrue(bad["isError"])
         script = Path(__file__).resolve().parents[1] / "ripcord.py"
+        env = {"CONTROL_ROOM_RECALL_URL": self.url}
+        if sys.platform == "win32" and os.environ.get("SYSTEMROOT"):
+            env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
         cli = subprocess.run([sys.executable, "-I", str(script), "--time-left"],
-                             env={"CONTROL_ROOM_RECALL_URL": self.url},
+                             env=env,
                              capture_output=True, text=True, timeout=5)
         self.assertEqual(cli.returncode, 0, cli.stderr)
         self.assertEqual(json.loads(cli.stdout)["remaining_seconds"], 42)

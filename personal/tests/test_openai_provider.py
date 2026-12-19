@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 import unittest
@@ -19,7 +20,7 @@ from core_presets import CorePresets
 from memory_models import MemoryModels
 from memory_processing import MemoryProcessing
 from memories import InputError
-from openai_provider import OpenAICompatible
+from openai_provider import OpenAICompatible, vision_for
 
 MODEL = "deepseek/deepseek-v4.1-flash"
 
@@ -111,6 +112,7 @@ class StoreTest(unittest.TestCase):
         with self.assertRaises(InputError):
             self.store.configure({"name": "X", "baseUrl": "https://openrouter.ai/api/v1", "apiKey": " "})
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX permission bits")
     def test_file_is_owner_private(self):
         self.store.configure({"name": "OpenRouter", "baseUrl": "https://openrouter.ai/api/v1", "apiKey": "k"})
         path = self.root / "openai-compatible.json"
@@ -118,6 +120,150 @@ class StoreTest(unittest.TestCase):
         os.chmod(path, 0o644)
         with self.assertRaises(InputError):
             OpenAICompatible(self.root)
+
+
+class CatalogServer:
+    """A minimal OpenAI-compatible ``GET /v1/models`` endpoint."""
+
+    def __init__(self, payload):
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path != "/v1/models":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                body = json.dumps(outer.payload).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                pass
+
+        self.payload = payload
+        self.requests = 0
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def base_url(self):
+        return f"http://127.0.0.1:{self.server.server_port}/v1"
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=3)
+
+
+CATALOG = {"data": [
+    {"id": "a/vision", "name": "A Vision", "architecture": {"input_modalities": ["text", "image"],
+                                                            "modality": "text+image->text"}},
+    {"id": "b/text", "name": "B Text", "architecture": {"modality": "text->text"}},
+    {"id": "c/silent"},
+]}
+
+
+class VisionStoreTest(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.store = OpenAICompatible(self.root)
+
+    def test_detection_records_only_declared_models_and_never_invents_vision(self):
+        catalog = CatalogServer(CATALOG)
+        self.addCleanup(catalog.close)
+        provider_id = self.store.configure(
+            {"name": "Endpoint", "baseUrl": catalog.base_url,
+             "models": ["a/vision", "b/text", "c/silent"]})["id"]
+        rows = self.store.discover_models(provider_id)
+        self.assertEqual([(row["id"], row["vision"]) for row in rows],
+                         [("a/vision", True), ("b/text", False), ("c/silent", None)])
+        self.assertEqual(rows[0]["name"], "A Vision")
+        entry = self.store.get(provider_id)
+        # A silent row is never recorded as detected: it stays text-only by default.
+        self.assertEqual(entry["detected_vision"], {"a/vision": True, "b/text": False})
+        self.assertTrue(vision_for(entry, "a/vision"))
+        self.assertFalse(vision_for(entry, "b/text"))
+        self.assertFalse(vision_for(entry, "c/silent"))
+        self.assertFalse(vision_for(entry, "not-declared"))
+
+    def test_operator_override_wins_and_is_validated(self):
+        catalog = CatalogServer(CATALOG)
+        self.addCleanup(catalog.close)
+        provider_id = self.store.configure(
+            {"name": "Endpoint", "baseUrl": catalog.base_url, "models": ["a/vision", "b/text"]})["id"]
+        self.store.discover_models(provider_id)
+        updated = self.store.configure({"id": provider_id, "name": "Endpoint", "baseUrl": catalog.base_url,
+                                        "vision": {"a/vision": False, "b/text": True},
+                                        "models": ["a/vision", "b/text"]})
+        self.assertFalse(vision_for(updated, "a/vision"))  # override beats detection
+        self.assertTrue(vision_for(updated, "b/text"))
+        self.assertEqual(updated["detected_vision"], {"a/vision": True, "b/text": False})
+        # Clearing the override falls back to the detected value.
+        cleared = self.store.configure({"id": provider_id, "name": "Endpoint",
+                                        "baseUrl": catalog.base_url, "vision": {},
+                                        "models": ["a/vision", "b/text"]})
+        self.assertTrue(vision_for(cleared, "a/vision"))
+        self.assertFalse(vision_for(cleared, "b/text"))
+
+    def test_override_may_name_a_conversation_only_model_and_must_be_boolean(self):
+        provider_id = self.store.configure(
+            {"name": "Endpoint", "baseUrl": "https://openrouter.ai/api/v1",
+             "models": ["a/vision"]})["id"]
+        base = {"id": provider_id, "name": "Endpoint", "baseUrl": "https://openrouter.ai/api/v1",
+                "models": ["a/vision"]}
+        # A card model this provider never declares is a valid override key: the card is
+        # not an agent runtime, but the operator still decides whether it reads images.
+        saved = self.store.configure({**base, "vision": {"card/chat": True}})
+        self.assertEqual(saved["vision"], {"card/chat": True})
+        self.assertTrue(vision_for(saved, "card/chat"))
+        for bad in ({"a vision": True}, {"a/vision": "yes"}, {"a/vision": 1}, ["a/vision"]):
+            with self.assertRaises(InputError):
+                self.store.configure({**base, "vision": bad})
+
+    def test_detection_records_a_card_model_alongside_declared_ones(self):
+        catalog = CatalogServer({"data": [
+            {"id": "a/vision", "architecture": {"input_modalities": ["text", "image"]}},
+            {"id": "card/chat", "architecture": {"input_modalities": ["text", "image"]}},
+        ]})
+        self.addCleanup(catalog.close)
+        provider_id = self.store.configure(
+            {"name": "Endpoint", "baseUrl": catalog.base_url, "models": ["a/vision"]})["id"]
+        self.store.discover_models(provider_id, extra_models=["card/chat"])
+        entry = self.store.get(provider_id)
+        self.assertEqual(entry["detected_vision"], {"a/vision": True, "card/chat": True})
+        self.assertTrue(vision_for(entry, "card/chat"))
+
+    def test_declaring_a_new_model_drops_stale_vision_records(self):
+        catalog = CatalogServer(CATALOG)
+        self.addCleanup(catalog.close)
+        provider_id = self.store.configure(
+            {"name": "Endpoint", "baseUrl": catalog.base_url, "models": ["a/vision", "b/text"]})["id"]
+        self.store.discover_models(provider_id)
+        self.store.configure({"id": provider_id, "name": "Endpoint", "baseUrl": catalog.base_url,
+                              "models": ["a/vision", "b/text"], "vision": {"card/chat": True}})
+        entry = self.store.configure({"id": provider_id, "name": "Endpoint", "baseUrl": catalog.base_url,
+                                      "models": ["a/vision"]})
+        # A declared model the operator removed is stale; a card-only entry is preserved.
+        self.assertEqual(entry["detected_vision"], {"a/vision": True})
+        self.assertEqual(entry["vision"], {"card/chat": True})
+
+    def test_store_round_trips_vision_maps_through_the_file(self):
+        provider_id = self.store.configure(
+            {"name": "Endpoint", "baseUrl": "https://openrouter.ai/api/v1", "models": ["a/vision"],
+             "vision": {"a/vision": True}})["id"]
+        reloaded = OpenAICompatible(self.root).get(provider_id)
+        self.assertEqual(reloaded["vision"], {"a/vision": True})
+        self.assertEqual(reloaded["detected_vision"], {})
+        row = self.store.agent_providers()[0]
+        self.assertEqual(row["vision"], {"a/vision": True})
+        self.assertEqual(row["detected_vision"], {})
 
 
 class CorePresetsCompatibleTest(unittest.TestCase):

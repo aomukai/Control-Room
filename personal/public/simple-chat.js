@@ -34,6 +34,18 @@
     return attachments;
   }
 
+  // Warn before sending when this card's model is set to text only: the attached
+  // image is sent as a note rather than as pixels, so it is never silently dropped.
+  function renderAttachmentWarning() {
+    const warning = active.card?.vision === false && attachmentsCtl().items.some((item) => item.kind === "image")
+      ? "This model is set to text only, so the attached image is described as a note, not sent as pixels. Set image support under Settings → OpenAI-compatible providers."
+      : "";
+    show("simple-chat-attachment-warning", warning);
+    element("simple-chat-attachment-warning").hidden = !warning;
+  }
+
+  new MutationObserver(renderAttachmentWarning).observe(element("simple-chat-chips"), { childList: true });
+
   function setBusy(busy) {
     active.sending = busy;
     const blocked = busy || loading;
@@ -365,6 +377,7 @@
     const chat = element("native-view");
     if (chat) chat.hidden = true;
     attachmentsCtl().clear();
+    renderAttachmentWarning();
     setBusy(false);
     renderTranscript();
     populateConversations();
@@ -432,7 +445,11 @@
       });
       if (token !== generation) return;
       selection = data.conversationId;
-      if (data.memoryWarning) show("simple-chat-error", "Reply saved to chat, but Mycelium capture failed. The next turn may lack context.");
+      const notices = [
+        data.memoryWarning ? "Reply saved to chat, but Mycelium capture failed. The next turn may lack context." : "",
+        data.attachmentNotice || "",
+      ].filter(Boolean);
+      if (notices.length) show("simple-chat-error", notices.join(" "));
       active.turns = data.turns;
       const first = active.turns.find(({ role }) => role === "user");
       const description = savedConversations.find(({ id }) => id === selection)?.title;

@@ -221,10 +221,15 @@ class _MCPHandler(BaseHTTPRequestHandler):
                 else:
                     raise ValueError("Tool unavailable.")
                 result = {"content": [{"type": "text", "text": text}]}
-            except (ValueError, KeyError, RuntimeError, OSError, sqlite3.Error):
-                message = ("Ripcord unavailable or handoff rejected." if handoff else
-                           "The requested skill was unavailable." if skill_call else
-                           "The requested memory lookup was unavailable.")
+            except (ValueError, KeyError, RuntimeError, OSError, sqlite3.Error) as error:
+                if handoff:
+                    # The precise cause, not a generic refusal: the caller has to
+                    # tell an ineligible turn from an unreachable tool.
+                    message = ("Ripcord is unavailable for this turn." if server.ripcord is None
+                               else f"Handoff rejected: {error}")
+                else:
+                    message = ("The requested skill was unavailable." if skill_call else
+                               "The requested memory lookup was unavailable.")
                 result = {"content": [{"type": "text", "text": message}],
                           "isError": True}
         else:

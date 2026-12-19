@@ -15,6 +15,7 @@ import sqlite3
 from uuid import uuid4
 
 from memories import InputError, checked_database, clean_name, clean_text, name_key
+from openai_provider import vision_for
 
 DIRECT_PLAN = "chatgpt-plan"
 TASKS = ("conversation", "coding")
@@ -219,11 +220,39 @@ class CorePresets:
         db.execute("ALTER TABLE assignments_new RENAME TO assignments")
         db.commit()
 
-    @staticmethod
-    def _preset(row):
+    def _vision(self, endpoint, model):
+        """Whether the card's model reads images, or None when the card names none.
+
+        The composer warns on an explicit False: a card with a stored endpoint and
+        model reports the provider store's decision, while a CLI-only or ChatGPT-plan
+        card leaves it undecided so no warning is raised for a route the store does
+        not own.
+        """
+        if self.providers is None or not endpoint or not model:
+            return None
+        try:
+            entry = self.providers.get(endpoint)
+        except InputError:
+            return None
+        return vision_for(entry, model)
+
+    def models_for_endpoint(self, provider_id):
+        """Sorted unique models the active cards name for one OpenAI-compatible endpoint.
+
+        A card's model is a conversation model, not necessarily one the provider declares
+        as an agent runtime, so the provider Settings picker lists these alongside the
+        declared models.
+        """
+        with self._db() as db:
+            rows = db.execute("SELECT DISTINCT model FROM presets WHERE archived=0 AND endpoint=?",
+                              (provider_id,))
+            return sorted({row["model"] for row in rows if row["model"]})
+
+    def _preset(self, row):
         if row is None:
             raise KeyError("Unknown core preset.")
         endpoint, model, cli = row["endpoint"], row["model"], row["cli"]
+        vision = self._vision(endpoint, model)
         # Compatibility projection for the chat/IDE surfaces that still route by
         # a (runtimeId, provider) pair. Derived, never stored.
         if endpoint == DIRECT_PLAN and cli == "oh-my-pi" and model:
@@ -242,7 +271,7 @@ class CorePresets:
             "internet": bool(row["internet"]),
             "parentId": row["parent_id"], "archived": bool(row["archived"]),
             "sealedAt": row["sealed_at"], "sealOrigin": "migration" if row["migrated"] else "save",
-            "runtimeId": runtime_id, "provider": provider, "effort": None,
+            "runtimeId": runtime_id, "provider": provider, "effort": None, "vision": vision,
         }
 
     @staticmethod

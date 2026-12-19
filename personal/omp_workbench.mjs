@@ -194,16 +194,24 @@ async function openSession(id, rows, system) {
 }
 
 async function prompt(params) {
-    if (!Array.isArray(params.prompt) || params.prompt.length !== 1 ||
-        params.prompt[0]?.type !== "text" || typeof params.prompt[0].text !== "string" || activeTurn) {
+    const blocks = params.prompt;
+    const first = Array.isArray(blocks) ? blocks[0] : undefined;
+    if (!Array.isArray(blocks) || first?.type !== "text" || typeof first.text !== "string" || activeTurn) {
         throw new Error();
+    }
+    const images = [];
+    for (const block of blocks.slice(1)) {
+        if (block?.type !== "image" || typeof block.data !== "string" || typeof block.mimeType !== "string") {
+            throw new Error();
+        }
+        images.push({ type: "image", data: block.data, mimeType: block.mimeType });
     }
     cancelled = false;
     messageId = undefined;
-    const text = params.prompt[0].text;
+    const text = first.text;
     activeTurn = (async () => {
         try {
-            await session.prompt(text, { expandPromptTemplates: false, synthetic: true,
+            await session.prompt(text, { images, expandPromptTemplates: false, synthetic: true,
                 userInitiated: true, attribution: "user", throwOnDrop: true });
             if (cancelled) return { stopReason: "cancelled" };
             const last = session.getLastAssistantMessage();
