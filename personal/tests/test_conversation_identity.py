@@ -7,8 +7,11 @@ the real native route, the real card-runtime resolver and the real
 """
 import hmac
 import json
+import shutil
 import sqlite3
+import sys
 import threading
+import unittest
 from contextlib import closing
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -190,6 +193,7 @@ class BridgeTransport(TestCase):
                  {"Authorization": "Bearer " + bridge.capability})
 
 
+@unittest.skipUnless(sys.platform == "linux" and shutil.which("bwrap"), "requires Linux Bubblewrap")
 class ConversationIdentity(TestCase):
     """The real route and launch produce a per-turn, signed, keyless route."""
 

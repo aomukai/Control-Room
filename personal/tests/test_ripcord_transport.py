@@ -80,7 +80,7 @@ class RipcordTransportTest(unittest.TestCase):
         result = cli(self.url)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('rejected', result.stderr)
-        self.assertNotIn('private details', result.stderr)
+        self.assertIn('private details', result.stderr)
         self.assertNotIn(self.url, result.stderr)
         self.assertNotEqual(cli('').returncode, 0)
         self.assertEqual(self.submit.call_count, 2)

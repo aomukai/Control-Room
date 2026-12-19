@@ -228,6 +228,7 @@ class PerWorkspaceMountsTest(unittest.TestCase):
         self.assertIn("/java/jdk", argv)
 
 
+@unittest.skipUnless(sys.platform == "linux" and shutil.which("bwrap"), "requires Linux Bubblewrap")
 class ReadOnlyWorkspaceTest(unittest.TestCase):
     """A read-only grant binds the workspace read-only; every other mode binds
     it read-write, exactly as before."""

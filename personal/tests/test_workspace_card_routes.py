@@ -2,10 +2,13 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+import unittest
 from unittest import TestCase
 from unittest.mock import Mock, patch
 import json
+import shutil
 import sqlite3
+import sys
 from contextlib import closing
 from email.message import Message
 from memories import InputError, Library
@@ -273,6 +276,7 @@ class WorkspaceCards(TestCase):
             self.route(card)
 
 
+@unittest.skipUnless(sys.platform == "linux" and shutil.which("bwrap"), "requires Linux Bubblewrap")
 class ConversationCardStart(WorkspaceCards):
     """A saved endpoint/model card is the only route Mercury's scopeless
     conversation has to a model.
