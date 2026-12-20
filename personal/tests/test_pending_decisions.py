@@ -26,7 +26,7 @@ from acp_runtime import AgentRuntimes
 from conversations import Conversations, decision_id
 from core_presets import CorePresets
 from host import NATIVE_ROUTE, Handler
-from memories import InputError, Library as MemoryLibrary
+from memories import InputError, Library as MemoryLibrary, STATE_KINDS, ensure_catalog
 from memory_access import MemoryAccess
 from native_runtime import CONTINUATION_QUESTION, Runtime, _Session
 from openai_provider import OpenAICompatible
@@ -39,8 +39,9 @@ PAYLOAD = ("Objective: ship the durable decision pause\n"
 class Library:
     """The store's library surface, bound to one explicit scope."""
 
-    def __init__(self, scope):
+    def __init__(self, scope, root):
         self.scope = scope
+        self.root = Path(root)
 
     def personal_ai(self):
         return {"id": self.scope, "name": "Mind"}
@@ -48,6 +49,10 @@ class Library:
     def require_personal(self, scope):
         if scope != self.scope:
             raise KeyError(scope)
+
+    def state_path(self, scope, kind):
+        prefix, suffix = STATE_KINDS[kind]
+        return self.root / f"{prefix}{scope}{suffix}"
 
     @contextmanager
     def identity_guard(self, scope):
@@ -60,7 +65,7 @@ class Store(Conversations):
     single-instance lock file and background worker."""
 
     def __init__(self, root, scope):
-        self.library = Library(scope)
+        self.library = Library(scope, root)
         self.root = Path(root).resolve()  # the store only accepts canonical paths
         self.plan = None
         self.memory_processing = None
@@ -584,14 +589,10 @@ class HeadlessCardRestartTest(unittest.TestCase):
         self.path.mkdir()
         library = MemoryLibrary.__new__(MemoryLibrary)
         library.root, library.catalog, library.attachments = self.root, self.root / "catalog.sqlite3", {}
+        library._layouts = {}
         with closing(sqlite3.connect(library.catalog)) as db, db:
-            db.executescript("""
-                CREATE TABLE mycelia(id PRIMARY KEY,name,normalized_name);
-                CREATE TABLE identities(id PRIMARY KEY,name);
-                CREATE TABLE identity_bindings(scope PRIMARY KEY,identity);
-                CREATE TABLE personal_ai(singleton PRIMARY KEY,scope,source_scope);
-            """)
-            db.execute("INSERT INTO mycelia VALUES (?,?,?)", (self.scope, self.scope, self.scope))
+            ensure_catalog(db)
+            db.execute("INSERT INTO mycelia (id,name,normalized_name) VALUES (?,?,?)", (self.scope, self.scope, self.scope))
             with closing(sqlite3.connect(self.root / f"{self.scope}.sqlite3")) as store, store:
                 store.execute("CREATE TABLE legacy(value)")
                 store.execute("INSERT INTO legacy VALUES (?)", (self.scope,))

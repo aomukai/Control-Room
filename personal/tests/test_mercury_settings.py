@@ -25,7 +25,7 @@ from unittest.mock import Mock, patch
 
 import mercury_settings
 from host import AGENTIC_CORE_ROUTE, MERCURY_SETTINGS_ROUTE, Handler
-from memories import InputError, Library
+from memories import InputError, Library, ensure_catalog
 from pairing import Pairing
 
 SCOPE = "a" * 32
@@ -468,14 +468,10 @@ class RenameMindTest(unittest.TestCase):
         self.identity = "b" * 32
         self.library = Library.__new__(Library)
         self.library.catalog = self.root / "control-room.sqlite3"
+        self.library._layouts = {}
         with closing(sqlite3.connect(self.library.catalog)) as db, db:
-            db.executescript("""
-                CREATE TABLE mycelia(id PRIMARY KEY, name, normalized_name);
-                CREATE TABLE identities(id PRIMARY KEY, name);
-                CREATE TABLE identity_bindings(scope PRIMARY KEY, identity);
-                CREATE TABLE personal_ai(singleton PRIMARY KEY, scope, source_scope);
-            """)
-            db.execute("INSERT INTO mycelia VALUES (?,?,?)", (self.scope, "Vestia", "vestia"))
+            ensure_catalog(db)
+            db.execute("INSERT INTO mycelia (id,name,normalized_name) VALUES (?,?,?)", (self.scope, "Vestia", "vestia"))
             db.execute("INSERT INTO identities VALUES (?,?)", (self.identity, "Vestia"))
             db.execute("INSERT INTO identity_bindings VALUES (?,?)", (self.scope, self.identity))
             db.execute("INSERT INTO personal_ai VALUES (1,?,NULL)", (self.scope,))

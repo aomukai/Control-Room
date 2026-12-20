@@ -24,6 +24,7 @@ from time import monotonic, sleep
 
 from acp_runtime import ACPRuntime
 from conversations import Conversations
+from memories import STATE_KINDS
 from native_runtime import CONTINUATION_QUESTION, Runtime, _Session
 from rollover import MARKER
 
@@ -35,8 +36,9 @@ PAYLOAD = ("Objective: ship the durable continuation link\n"
 class Library:
     """The store's library surface, bound to one explicit scope."""
 
-    def __init__(self, scope):
+    def __init__(self, scope, root):
         self.scope = scope
+        self.root = Path(root)
 
     def personal_ai(self):
         return {"id": self.scope, "name": "Mind"}
@@ -44,6 +46,10 @@ class Library:
     def require_personal(self, scope):
         if scope != self.scope:
             raise KeyError(scope)
+
+    def state_path(self, scope, kind):
+        prefix, suffix = STATE_KINDS[kind]
+        return self.root / f"{prefix}{scope}{suffix}"
 
     @contextmanager
     def identity_guard(self, scope):
@@ -56,7 +62,7 @@ class Store(Conversations):
     single-instance lock file and background worker."""
 
     def __init__(self, root, scope):
-        self.library = Library(scope)
+        self.library = Library(scope, root)
         self.root = Path(root).resolve()  # the store only accepts canonical paths
         self.plan = None
         self.memory_processing = None

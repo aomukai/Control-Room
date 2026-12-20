@@ -16,6 +16,7 @@ import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 
+from memories import STATE_KINDS
 from conversations import Conversations, delegation_ids
 
 SCOPE = "a" * 32
@@ -28,6 +29,10 @@ class FakeLibrary:
     def require_personal(self, scope):
         if scope != SCOPE:
             raise KeyError(scope)
+
+    def state_path(self, scope, kind):
+        prefix, suffix = STATE_KINDS[kind]
+        return self.root / f"{prefix}{scope}{suffix}"
 
     def personal_ai(self):
         return None

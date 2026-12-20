@@ -344,7 +344,7 @@ class Conversations:
 
     def stored_scopes(self):
         active = self.library.personal_ai()
-        if active is not None and (self.root / f"chat-{active['id']}.sqlite3").is_file():
+        if active is not None and self.library.state_path(active["id"], "chat").is_file():
             yield active["id"]
 
     def recover(self, db, scope):
@@ -403,7 +403,7 @@ class Conversations:
     @contextmanager
     def db(self, scope):
         self.library.require_personal(scope)
-        with closing(sqlite3.connect(checked_database(self.root / f"chat-{scope}.sqlite3"), timeout=8)) as db:
+        with closing(sqlite3.connect(self.library.state_path(scope, "chat"), timeout=8)) as db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
             db.executescript(SCHEMA)

@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 import unittest
 
-from memories import InputError
+from memories import InputError, STATE_KINDS
 from openai_provider import OpenAICompatible
 from conversations import Conversations
 from memory_processing import MemoryProcessing
@@ -74,6 +74,10 @@ class FakeLibrary:
     def require_personal(self, scope):
         if scope != SCOPE:
             raise KeyError(scope)
+
+    def state_path(self, scope, kind):
+        prefix, suffix = STATE_KINDS[kind]
+        return self.root / f"{prefix}{scope}{suffix}"
 
 
 class FakePresets:

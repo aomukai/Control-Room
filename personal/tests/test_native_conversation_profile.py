@@ -46,8 +46,8 @@ class RecallLibrary(Library):
     so a test can prove the runtime resolved exactly the selection it was given
     and skipped the rest."""
 
-    def __init__(self, scope, entries=None):
-        super().__init__(scope)
+    def __init__(self, scope, root, entries=None):
+        super().__init__(scope, root)
         self.entries = dict(entries or {})
         self.looked_up = []
 
@@ -67,7 +67,7 @@ class RuntimeConversations(RuntimeBase):
 
     def setUp(self):
         super().setUp()
-        self.store.library = RecallLibrary(self.scope)
+        self.store.library = RecallLibrary(self.scope, self.tmp.name)
         self.other = TemporaryDirectory()
         self.addCleanup(self.other.cleanup)
         self.other_path = str(Path(self.other.name).resolve())

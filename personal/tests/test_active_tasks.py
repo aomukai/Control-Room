@@ -20,6 +20,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from conversations import Conversations, delegation_ids, decision_id, readable_title
+from memories import STATE_KINDS
 from host import ACTIVE_TASKS_ROUTE, Handler, active_task_feed
 from native_runtime import Runtime
 from workspaces import Workspaces
@@ -35,8 +36,9 @@ TASK_KEYS = {"id", "conversationId", "turnId", "title", "question", "workspaceId
 class Library:
     """The store's library surface, bound to one explicit scope."""
 
-    def __init__(self, scope):
+    def __init__(self, scope, root):
         self.scope = scope
+        self.root = Path(root)
 
     def personal_ai(self):
         return {"id": self.scope, "name": "Mind"}
@@ -45,13 +47,17 @@ class Library:
         if scope != self.scope:
             raise KeyError(scope)
 
+    def state_path(self, scope, kind):
+        prefix, suffix = STATE_KINDS[kind]
+        return self.root / f"{prefix}{scope}{suffix}"
+
 
 class Store(Conversations):
     """The real schema and read path on a temp file, without the host's
     single-instance lock file and background worker."""
 
     def __init__(self, root, scope):
-        self.library = Library(scope)
+        self.library = Library(scope, root)
         self.root = Path(root).resolve()  # the store only accepts canonical paths
         self.plan = None
         self.memory_processing = None

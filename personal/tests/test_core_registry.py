@@ -34,7 +34,7 @@ from core_registry import CoreRegistryHub, RegistryPresets, execution_digest, lo
 from host import CORE_REGISTRY_ROUTE, NATIVE_ROUTE, SIMPLE_CHAT_ROUTE, Handler
 from identity_bridge import card_route, destination_fingerprint
 from memory_access import MemoryAccess
-from memories import InputError, Library
+from memories import InputError, Library, ensure_catalog
 from native_runtime import Runtime
 from openai_provider import OpenAICompatible
 from pairing import Pairing
@@ -137,15 +137,11 @@ class RegistryHost(TestCase):
         self.plan.auth.status.return_value = {"planUsage": True, "account": {"id": "test-account"}}
         library = Library.__new__(Library)
         library.root, library.catalog, library.attachments = self.root, self.root / "catalog.sqlite3", {}
+        library._layouts = {}
         with closing(sqlite3.connect(library.catalog)) as db, db:
-            db.executescript("""
-                CREATE TABLE mycelia(id PRIMARY KEY,name,normalized_name);
-                CREATE TABLE identities(id PRIMARY KEY,name);
-                CREATE TABLE identity_bindings(scope PRIMARY KEY,identity);
-                CREATE TABLE personal_ai(singleton PRIMARY KEY,scope,source_scope);
-            """)
+            ensure_catalog(db)
             for scope in (SCOPE, OTHER):
-                db.execute("INSERT INTO mycelia VALUES (?,?,?)", (scope, scope, scope))
+                db.execute("INSERT INTO mycelia (id,name,normalized_name) VALUES (?,?,?)", (scope, scope, scope))
                 with closing(sqlite3.connect(self.root / f"{scope}.sqlite3")) as store, store:
                     store.execute("CREATE TABLE legacy(value)")
                     store.execute("INSERT INTO legacy VALUES (?)", (scope,))

@@ -28,7 +28,7 @@ from conversations import Conversations
 from core_presets import CorePresets
 from hashlib import sha256
 from host import NATIVE_ROUTE, Handler
-from memories import InputError, Library
+from memories import InputError, Library, ensure_catalog
 from memory_access import MemoryAccess
 from native_runtime import Runtime, CONVERSATION_PROFILE
 from omp_catalog import KEY_ENV
@@ -219,15 +219,11 @@ class ConversationIdentity(TestCase):
         self.cards = CorePresets(root, None, None, self.providers)
         library = Library.__new__(Library)
         library.root, library.catalog, library.attachments = root, root / 'catalog.sqlite3', {}
+        library._layouts = {}
         with closing(sqlite3.connect(library.catalog)) as db, db:
-            db.executescript('''
-                CREATE TABLE mycelia(id PRIMARY KEY,name,normalized_name);
-                CREATE TABLE identities(id PRIMARY KEY,name);
-                CREATE TABLE identity_bindings(scope PRIMARY KEY,identity);
-                CREATE TABLE personal_ai(singleton PRIMARY KEY,scope,source_scope);
-            ''')
+            ensure_catalog(db)
             for scope in (SCOPE, OTHER):
-                db.execute('INSERT INTO mycelia VALUES (?,?,?)', (scope, scope, scope))
+                db.execute('INSERT INTO mycelia (id,name,normalized_name) VALUES (?,?,?)', (scope, scope, scope))
                 with closing(sqlite3.connect(root / f'{scope}.sqlite3')) as store, store:
                     store.execute('CREATE TABLE legacy(value)')
                     store.execute('INSERT INTO legacy VALUES (?)', (scope,))

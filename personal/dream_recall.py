@@ -6,7 +6,7 @@ import sqlite3
 
 from conversations import capture_parts
 from dream_audit import _key, _verify
-from memories import checked_database, checked_path
+from memories import checked_database
 
 MAX_PLAN = 2 ** 20
 MAX_PARTS = 4
@@ -18,7 +18,7 @@ def verified_message(library, store, scope, key, source):
     if not match:
         return None
     try:
-        path = checked_path(library.root / f'dream-plan-{scope}.json')
+        path = library.state_path(scope, 'plan')
         if not path.is_file() or path.stat().st_size > MAX_PLAN:
             return None
         with path.open('rb') as stream:
@@ -37,7 +37,7 @@ def verified_message(library, store, scope, key, source):
         groups = [g for g in plan['messageParts'] if not set(ids).isdisjoint(g)]
         if groups != [ids]:
             return None
-        path = checked_database(library.root / f'chat-{scope}.sqlite3')
+        path = library.state_path(scope, 'chat')
         with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=.05)) as db:
             db.execute('BEGIN')
             # Older outboxes lack a turn index. Stop rather than scan indefinitely.

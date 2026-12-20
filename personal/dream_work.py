@@ -177,7 +177,7 @@ class DreamWork:
         try:
             if interrupted():
                 return 'Yielded before publishing.'
-            os.replace(path, root/f'dream-plan-{scope}.json')
+            os.replace(path, s.library.state_path(scope, 'plan'))
         finally:
             path.unlink(missing_ok=True)
         return ', '.join(stats) or 'No eligible memories yet.'

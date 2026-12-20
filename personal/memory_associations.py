@@ -10,7 +10,6 @@ Requested/activated delivery receipts never contribute.
 
 from contextlib import closing
 from datetime import datetime, timezone
-from pathlib import Path
 import sqlite3
 
 
@@ -84,7 +83,7 @@ def reduce_events(events, *, now=None):
 
 def read_scope_events(library, scope):
     """Read complete-turn used/confirmed events for one scope from its chat DB."""
-    path = Path(library.root) / f"chat-{scope}.sqlite3"
+    path = library.state_path(scope, "chat")
     if not path.is_file():
         return []
     try:

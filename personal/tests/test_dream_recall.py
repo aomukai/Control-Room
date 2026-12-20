@@ -9,7 +9,7 @@ from unittest import TestCase
 from conversations import SCHEMA, capture_parts
 from dream_audit import audit, _key
 from dream_recall import MAX_PLAN
-from memories import Library, PROVENANCE_SCHEMA
+from memories import Library, PROVENANCE_SCHEMA, ensure_catalog
 from memory_access import MemoryAccess
 from recall_tools import RecallTools
 
@@ -34,14 +34,12 @@ class Inspection(TestCase):
         root = Path(tmp.name)
         lib = self.lib = Library.__new__(Library)
         lib.root, lib.catalog, lib.attachments = root, root/'catalog.sqlite3', {}
+        lib._layouts = {}
         lib.store_type, lib.cell_bytes = Cells, 256
         with closing(sqlite3.connect(lib.catalog)) as db, db:
-            db.executescript('''CREATE TABLE mycelia(id PRIMARY KEY,name,normalized_name);
-                CREATE TABLE identities(id PRIMARY KEY,name);
-                CREATE TABLE identity_bindings(scope PRIMARY KEY,identity);
-                CREATE TABLE personal_ai(singleton PRIMARY KEY,scope,source_scope);''')
+            ensure_catalog(db)
             for scope in (ACTIVE, OTHER):
-                db.execute('INSERT INTO mycelia VALUES (?,?,?)', (scope, scope, scope))
+                db.execute('INSERT INTO mycelia (id,name,normalized_name) VALUES (?,?,?)', (scope, scope, scope))
                 self.populate(scope, TEXT if scope == ACTIVE else 'private'*800)
         lib.start_personal_ai('Test', source_id=ACTIVE)
         self.access = MemoryAccess(lib.catalog)

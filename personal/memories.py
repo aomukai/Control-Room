@@ -27,6 +27,14 @@ EXCERPT_PROVENANCE = {
     "scopeId", "origin", "identity", "runtime", "provider", "modelProvider", "model", "effort",
     "turnId", "startedAt", "completedAt", "messageAt", "ingestedAt", "derivedMemory",
 }
+MANIFEST_KIND = "control-room.mycelium"
+MANIFEST_VERSION = 1
+STORE_FORMAT = "control-room.mycelium.store"
+STATE_KINDS = {
+    "chat": ("chat-", ".sqlite3"),
+    "workbench": ("workbench-", ".sqlite3"),
+    "plan": ("dream-plan-", ".json"),
+}
 
 
 class InputError(ValueError):
@@ -63,11 +71,52 @@ def name_key(name):
     return unicodedata.normalize("NFKC", name).casefold()
 
 
+def mind_slug(name):
+    """Directory name for a mind: the NFKC-casefolded key transliterated to [a-z0-9-]."""
+    ascii_key = unicodedata.normalize("NFKD", name_key(name)).encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^a-z0-9]+", "-", ascii_key).strip("-") or "mind"
+
+
+def file_digest(path, *, chunk=1024 * 1024):
+    digest = sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(chunk), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 def checked_path(path):
     path = Path(os.path.abspath(path))
     if path != path.resolve():
         raise ValueError("Paths must be canonical and contain no symlinks.")
     return path
+
+
+def ensure_catalog(db):
+    """Create the registry schema, migrating an existing catalog in place.
+
+    One function so that hand-built catalogs mirror the product schema instead
+    of drifting from it."""
+    db.execute(f"PRAGMA application_id = {CATALOG_ID}")
+    db.execute("""CREATE TABLE IF NOT EXISTS mycelia (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, normalized_name TEXT NOT NULL UNIQUE
+    )""")
+    stored = {row[1] for row in db.execute("PRAGMA table_info(mycelia)")}
+    for column, declaration in (("layout", "TEXT NOT NULL DEFAULT 'legacy'"),
+                                ("slug", "TEXT"), ("manifest_fingerprint", "TEXT")):
+        if column not in stored:
+            db.execute(f"ALTER TABLE mycelia ADD COLUMN {column} {declaration}")
+    db.execute("""CREATE TABLE IF NOT EXISTS identities (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL
+    )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS identity_bindings (
+        scope TEXT PRIMARY KEY REFERENCES mycelia(id), identity TEXT NOT NULL REFERENCES identities(id)
+    )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS personal_ai (
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+        scope TEXT NOT NULL UNIQUE REFERENCES mycelia(id),
+        source_scope TEXT REFERENCES mycelia(id)
+    )""")
 
 
 def checked_database(path):
@@ -104,14 +153,24 @@ class CaptureTransaction:
 
 
 class Library:
-    def __init__(self, root, source, attachments=()):
+    def __init__(self, root, source, attachments=(), mycelium_root=None):
         self.root = checked_path(root)
+        self.mycelium_root = self.root if mycelium_root is None else checked_path(mycelium_root)
         source = checked_path(source)
         if self.root == source or source in self.root.parents or self.root in source.parents:
             raise ValueError("The data directory must be separate from the memory source code.")
         markers = (p / ".git" for p in (self.root, *self.root.parents))
         if any(marker.is_file() or (marker / "HEAD").is_file() for marker in markers):
             raise ValueError("The data directory must be outside repositories.")
+        if self.mycelium_root != self.root:
+            if (self.mycelium_root == source or source in self.mycelium_root.parents
+                    or self.mycelium_root in source.parents):
+                raise ValueError("The Mycelium directory must be separate from the memory source code.")
+            if self.mycelium_root in self.root.parents or self.root in self.mycelium_root.parents:
+                raise ValueError("The Mycelium directory must not contain the data directory or sit inside it.")
+            if any((p / ".git").is_file() or ((p / ".git") / "HEAD").is_file()
+                   for p in (self.mycelium_root, *self.mycelium_root.parents)):
+                raise ValueError("The Mycelium directory must be outside repositories.")
         if not (source / "mycelium" / "store.py").is_file():
             raise ValueError("The configured memory source directory is missing the native store code.")
 
@@ -139,10 +198,15 @@ class Library:
         self.cell_reader = getattr(memory, "BIT_READER", memory.READER)
         self.cell_max_bytes = getattr(memory, "CELL_MAX_BYTES", memory.MAX_BYTES)
         self.attachments = {}
+        self._layouts = {}
 
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         if not _WINDOWS and self.root.stat().st_mode & 0o077:
             raise ValueError("The data directory must be private to its owner (chmod 700).")
+        if self.mycelium_root != self.root:
+            self.mycelium_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if not _WINDOWS and self.mycelium_root.stat().st_mode & 0o077:
+                raise ValueError("The Mycelium directory must be private to its owner (chmod 700).")
         self.catalog = checked_database(self.root / "control-room.sqlite3")
         if self.catalog.exists():
             with closing(sqlite3.connect(self.catalog.as_uri() + "?mode=ro", uri=True)) as db:
@@ -151,21 +215,7 @@ class Library:
         elif any(self.root.iterdir()):
             raise ValueError("Choose an empty directory for Control Room data.")
         with closing(sqlite3.connect(self.catalog)) as db, db:
-            db.execute(f"PRAGMA application_id = {CATALOG_ID}")
-            db.execute("""CREATE TABLE IF NOT EXISTS mycelia (
-                id TEXT PRIMARY KEY, name TEXT NOT NULL, normalized_name TEXT NOT NULL UNIQUE
-            )""")
-            db.execute("""CREATE TABLE IF NOT EXISTS identities (
-                id TEXT PRIMARY KEY, name TEXT NOT NULL
-            )""")
-            db.execute("""CREATE TABLE IF NOT EXISTS identity_bindings (
-                scope TEXT PRIMARY KEY REFERENCES mycelia(id), identity TEXT NOT NULL REFERENCES identities(id)
-            )""")
-            db.execute("""CREATE TABLE IF NOT EXISTS personal_ai (
-                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-                scope TEXT NOT NULL UNIQUE REFERENCES mycelia(id),
-                source_scope TEXT REFERENCES mycelia(id)
-            )""")
+            ensure_catalog(db)
             db.execute("BEGIN IMMEDIATE")
             for marker in self.root.glob(".setup-*"):
                 instance_id = marker.name.removeprefix(".setup-")
@@ -174,6 +224,7 @@ class Library:
                     self.clear_setup(marker, instance_id, registered=bool(registered))
         from memory_access import MemoryAccess
         self.memory_access = MemoryAccess(self.catalog)
+        self.discover_minds()
         used_names = {name_key(item["name"]) for item in self.list()}
         for attachment in attachments:
             raw_name, separator, raw_path = attachment.partition("=")
@@ -238,6 +289,218 @@ class Library:
                 readers).fetchone():
             raise InputError("The configured memory reader cannot open this snapshot.")
 
+    # --- storage resolution (contract §5.1) ----------------------------------
+
+    def _layout_row(self, scope):
+        """Return (layout, slug) for a registered scope, or None when it has no row.
+
+        Only registered scopes are cached, so a scope that is registered later
+        (adopt, restore) can never be served from a stale miss."""
+        cached = self._layouts.get(scope)
+        if cached is not None:
+            return cached
+        with closing(sqlite3.connect(checked_database(self.catalog))) as db:
+            row = db.execute("SELECT layout, slug FROM mycelia WHERE id=?", (scope,)).fetchone()
+        if row is None:
+            return None
+        entry = ("manifest", row[1] or None) if row[0] == "manifest" and row[1] else ("legacy", None)
+        self._layouts[scope] = entry
+        return entry
+
+    def _remember_layout(self, scope, layout, slug):
+        self._layouts[scope] = (layout, slug) if layout == "manifest" and slug else ("legacy", None)
+
+    def layout(self, scope):
+        row = self._layout_row(scope)
+        return row[0] if row else "legacy"
+
+    def store_path(self, scope):
+        """The one authoritative writable path of a mind's memory store."""
+        row = self._layout_row(scope)
+        if row and row[0] == "manifest":
+            return checked_database(self.mycelium_root / row[1] / "store.sqlite3")
+        return checked_database(self.root / f"{scope}.sqlite3")
+
+    def state_path(self, scope, kind):
+        """Installation-owned per-mind state; it stays at the data root (decision D2)."""
+        try:
+            prefix, suffix = STATE_KINDS[kind]
+        except KeyError:
+            raise ValueError(f"Unknown per-mind state kind: {kind!r}.") from None
+        return checked_database(self.root / f"{prefix}{scope}{suffix}")
+
+    def _cleanup_paths(self, scope):
+        """Store and state paths to unlink for a scope, before canonical checks.
+
+        Deletion must remove the exact file the anomaly scanner reported, so this
+        resolution tolerates a leftover or a symlinked file; every path a reader
+        or writer receives still goes through `checked_database`."""
+        row = self._layout_row(scope)
+        if row and row[0] == "manifest":
+            store = self.mycelium_root / row[1] / "store.sqlite3"
+        else:
+            store = self.root / f"{scope}.sqlite3"
+            if row is None and self.mycelium_root != self.root:
+                leftover = self.mycelium_root / f"{scope}.sqlite3"
+                if leftover.is_symlink() or leftover.is_file():
+                    store = leftover
+        return [store, *(self.root / f"{prefix}{scope}{suffix}"
+                         for prefix, suffix in STATE_KINDS.values())]
+
+    def manifest_path(self, scope):
+        row = self._layout_row(scope)
+        if row and row[0] == "manifest":
+            return self.mycelium_root / row[1] / "manifest.json"
+        return None
+
+    @staticmethod
+    def read_manifest(path):
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) and data.get("kind") == MANIFEST_KIND else None
+
+    def write_manifest(self, scope, slug, identity, *, origin=None):
+        """Write the mind's self-describing manifest (contract §4).
+
+        Written after the store is durable and verified, and before the registry
+        switch; it carries no credentials and no transcript text. Returns the
+        fingerprint the caller must record in the catalog."""
+        directory = self.mycelium_root / slug
+        path = checked_database(directory / "store.sqlite3")
+        if not path.is_file() or not self._valid_store(path):
+            raise InputError("The mind's memory store is not ready for a manifest.")
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            if db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise InputError("The mind's memory store failed its integrity check.")
+        existing = self.read_manifest(directory / "manifest.json") or {}
+        now = datetime.now(timezone.utc).isoformat()
+        info = path.stat()
+        manifest = {
+            "kind": MANIFEST_KIND,
+            "version": MANIFEST_VERSION,
+            "id": scope,
+            "identity": {"id": identity.get("id") or "", "name": identity.get("name") or ""},
+            "created": existing.get("created") or now,
+            "updated": now,
+            "store": {"engine": "sqlite", "path": "store.sqlite3", "format": STORE_FORMAT,
+                      "bytes": info.st_size, "integrity": file_digest(path)},
+            "origin": origin or existing.get("origin")
+                      or {"kind": "native", "source": None, "migratedAt": None},
+            "volume": {"dev": self.mycelium_root.stat().st_dev},
+        }
+        payload = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+        temporary = directory / ".manifest.json.partial"
+        with temporary.open("w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, directory / "manifest.json")
+        self._fsync_directory(directory)
+        return sha256(payload.encode("utf-8")).hexdigest()
+
+    def discover_minds(self):
+        """Adopt mind directories that carry a manifest but no registry row.
+
+        This is how a fresh data root is pointed at an existing Mycelium root:
+        identity and store id come from the manifest, so a copied directory stays
+        the same mind. A store without a manifest is left alone and reported by
+        `scan_anomalies` instead."""
+        if not self.mycelium_root.is_dir():
+            return []
+        found = []
+        for directory in sorted(self.mycelium_root.iterdir()):
+            manifest = self.read_manifest(directory / "manifest.json")
+            if manifest is None:
+                continue
+            if manifest.get("version") != MANIFEST_VERSION:
+                raise ValueError(f"Unsupported Mycelium manifest version in {directory}.")
+            scope = manifest.get("id")
+            declared = manifest.get("store")
+            if not isinstance(scope, str) or not ID.fullmatch(scope) or not isinstance(declared, dict):
+                continue
+            if declared.get("path") != "store.sqlite3" or not (directory / "store.sqlite3").is_file():
+                continue
+            found.append((scope, directory.name, manifest))
+        if not found:
+            return []
+        adopted = []
+        with closing(sqlite3.connect(checked_database(self.catalog))) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            for scope, slug, manifest in found:
+                if db.execute("SELECT 1 FROM mycelia WHERE id=?", (scope,)).fetchone():
+                    self._remember_layout(scope, "manifest", slug)
+                    continue
+                snapshot = manifest.get("identity")
+                snapshot = snapshot if isinstance(snapshot, dict) else {}
+                name = snapshot.get("name")
+                name = name.strip()[:120] if isinstance(name, str) else ""
+                name = name or f"Mind {scope[:8]}"
+                if any(unicodedata.category(c).startswith("C") or c in "/\\" for c in name) or name in {".", ".."}:
+                    name = f"Mind {scope[:8]}"
+                normalized = name_key(name)
+                if db.execute("SELECT 1 FROM mycelia WHERE normalized_name=?", (normalized,)).fetchone():
+                    name = f"{name} ({slug})"
+                    normalized = name_key(name)
+                db.execute("INSERT INTO mycelia (id, name, normalized_name, layout, slug) VALUES (?,?,?,?,?)",
+                           (scope, name, normalized, "manifest", slug))
+                identity_id = snapshot.get("id")
+                if (not isinstance(identity_id, str) or not ID.fullmatch(identity_id)
+                        or db.execute("SELECT 1 FROM identities WHERE id=?", (identity_id,)).fetchone()):
+                    identity_id = uuid4().hex
+                db.execute("INSERT INTO identities VALUES (?,?)", (identity_id, name))
+                db.execute("INSERT INTO identity_bindings VALUES (?,?)", (scope, identity_id))
+                adopted.append(scope)
+                self._remember_layout(scope, "manifest", slug)
+            if adopted and self._personal_ai(db) is None:
+                db.execute("INSERT INTO personal_ai VALUES (1,?,NULL)", (adopted[0],))
+        return adopted
+
+    def _new_store(self, db, scope, name):
+        """Reserve a store location for a new mind under the current root policy."""
+        if self.mycelium_root == self.root:
+            return "legacy", None, checked_database(self.root / f"{scope}.sqlite3")
+        slug = mind_slug(name)
+        number = 2
+        while (db.execute("SELECT 1 FROM mycelia WHERE slug=?", (slug,)).fetchone()
+               or (self.mycelium_root / slug).exists()):
+            slug = f"{mind_slug(name)}-{number}"
+            number += 1
+        return "manifest", slug, checked_database(self.mycelium_root / slug / "store.sqlite3")
+
+    @staticmethod
+    def _fsync_directory(directory):
+        if _WINDOWS:
+            return
+        handle = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(handle)
+        finally:
+            os.close(handle)
+
+    def _write_marker(self, marker, path):
+        """Record the pending store's exact location so a crash cannot orphan it."""
+        with marker.open("xb") as pending:
+            pending.write(os.fsencode(path))
+            pending.flush()
+            os.fsync(pending.fileno())
+        self._fsync_directory(self.root)
+        if path.parent != self.root:
+            self._fsync_directory(path.parent)
+
+    def _remove_mind_directory(self, directory):
+        """Remove a mind directory this installation created inside the Mycelium root."""
+        if directory.parent != self.mycelium_root or directory == self.root or not directory.is_dir():
+            return
+        for name in ("manifest.json", ".manifest.json.partial", "store.sqlite3",
+                     "store.sqlite3-journal", "store.sqlite3-wal", "store.sqlite3-shm"):
+            (directory / name).unlink(missing_ok=True)
+        try:
+            directory.rmdir()
+        except OSError:
+            pass
+
     def list(self):
         with closing(sqlite3.connect(checked_database(self.catalog))) as db:
             personal = [
@@ -297,6 +560,12 @@ class Library:
             db.execute("""UPDATE identities SET name=? WHERE id=(
                 SELECT identity FROM identity_bindings JOIN personal_ai
                 ON personal_ai.scope=identity_bindings.scope WHERE personal_ai.singleton=1)""", (name,))
+            row = db.execute("SELECT layout, slug FROM mycelia WHERE id=?", (scope,)).fetchone()
+            if row and row[0] == "manifest" and row[1] and self.store_path(scope).is_file():
+                # A rename is display-only; the directory is not renamed, but the
+                # manifest's identity snapshot is refreshed opportunistically.
+                fingerprint = self.write_manifest(scope, row[1], {"id": identity_id, "name": name})
+                db.execute("UPDATE mycelia SET manifest_fingerprint=? WHERE id=?", (fingerprint, scope))
         return self._scope_row(scope, name, {"id": identity_id, "name": name})
 
     def legacy_candidates(self):
@@ -305,14 +574,20 @@ class Library:
                 return []
             rows = db.execute("SELECT id, name FROM mycelia ORDER BY normalized_name").fetchall()
         return [{"id": scope, "name": name} for scope, name in rows
-                if checked_database(self.root / f"{scope}.sqlite3").is_file()]
+                if self.store_path(scope).is_file()]
 
     def clear_setup(self, marker, instance_id, *, registered):
         checked_path(marker)
         if not registered:
-            path = checked_database(self.root / f"{instance_id}.sqlite3")
+            try:
+                target = Path(marker.read_text(encoding="utf-8").strip())
+            except (OSError, ValueError):
+                target = None
+            if target is None or not target.is_absolute():
+                target = self.root / f"{instance_id}.sqlite3"
             for suffix in ("-journal", "-wal", "-shm", ""):
-                Path(f"{path}{suffix}").unlink(missing_ok=True)
+                Path(f"{target}{suffix}").unlink(missing_ok=True)
+            self._remove_mind_directory(target.parent)
         marker.unlink(missing_ok=True)
 
     def create_scope(self, name, *, personal_ai, source_id=None):
@@ -322,6 +597,7 @@ class Library:
         identity = {"id": uuid4().hex, "name": name} if personal_ai else None
         marker = self.root / f".setup-{instance_id}"
         marked = registered = False
+        layout = slug = None
         try:
             with closing(sqlite3.connect(checked_database(self.catalog))) as db, db:
                 db.execute("BEGIN IMMEDIATE")
@@ -338,25 +614,22 @@ class Library:
                     store_name = name
                     if personal_ai and db.execute("SELECT 1 FROM mycelia WHERE normalized_name=?", (normalized_name,)).fetchone():
                         store_name = f"{name} ({instance_id})"
-                    db.execute("INSERT INTO mycelia VALUES (?, ?, ?)", (instance_id, store_name, name_key(store_name)))
-                    path = checked_database(self.root / f"{instance_id}.sqlite3")
+                    layout, slug, path = self._new_store(db, instance_id, store_name)
                     if path.exists():
                         raise InputError("Could not allocate a new memory store. Try again.")
-                    with marker.open("xb") as pending:
-                        marked = True
-                        os.fsync(pending.fileno())
-                    if not _WINDOWS:
-                        directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
-                        try:
-                            os.fsync(directory)
-                        finally:
-                            os.close(directory)
+                    if layout == "manifest":
+                        (self.mycelium_root / slug).mkdir(mode=0o700, exist_ok=True)
+                    db.execute("""INSERT INTO mycelia (id, name, normalized_name, layout, slug)
+                        VALUES (?,?,?,?,?)""",
+                        (instance_id, store_name, name_key(store_name), layout, slug))
+                    self._write_marker(marker, path)
+                    marked = True
                     with closing(self.store_type(path)) as store:
                         self.retrieval.setup(store)
                 else:
                     if not db.execute("SELECT 1 FROM mycelia WHERE id=?", (source_id,)).fetchone():
                         raise KeyError(source_id)
-                    if not checked_database(self.root / f"{source_id}.sqlite3").is_file():
+                    if not self.store_path(source_id).is_file():
                         raise InputError("The selected memory store is missing.")
                 if identity is not None:
                     legacy = self._identity(db, instance_id)
@@ -367,7 +640,16 @@ class Library:
                         db.execute("""INSERT INTO identity_bindings VALUES (?,?) ON CONFLICT(scope)
                             DO UPDATE SET identity=excluded.identity""", (instance_id, identity["id"]))
                     db.execute("INSERT INTO personal_ai VALUES (1,?,?)", (instance_id, source_id))
+                if slug:
+                    bound = db.execute("""SELECT identities.id, identities.name FROM identity_bindings
+                        JOIN identities ON identities.id=identity_bindings.identity WHERE scope=?""",
+                        (instance_id,)).fetchone()
+                    snapshot = {"id": bound[0], "name": bound[1]} if bound else {"id": "", "name": name}
+                    fingerprint = self.write_manifest(instance_id, slug, snapshot)
+                    db.execute("UPDATE mycelia SET manifest_fingerprint=? WHERE id=?", (fingerprint, instance_id))
             registered = True
+            if slug:
+                self._remember_layout(instance_id, layout, slug)
         except sqlite3.IntegrityError as error:
             raise InputError("That mind name is already in use.") from error
         finally:
@@ -378,15 +660,17 @@ class Library:
     def minds(self):
         """List registered minds that have a usable memory store."""
         with closing(sqlite3.connect(checked_database(self.catalog))) as db:
-            rows = db.execute("""SELECT mycelia.id, mycelia.name, identities.id, identities.name
+            rows = db.execute("""SELECT mycelia.id, mycelia.name, mycelia.layout, mycelia.slug,
+                    identities.id, identities.name
                 FROM mycelia JOIN identity_bindings ON identity_bindings.scope=mycelia.id
                 JOIN identities ON identities.id=identity_bindings.identity
                 ORDER BY mycelia.normalized_name, mycelia.id""").fetchall()
         active = self.personal_ai()
         active_id = active["id"] if active else None
         result = []
-        for scope, _store_name, identity_id, identity_name in rows:
-            path = checked_database(self.root / f"{scope}.sqlite3")
+        for scope, _store_name, stored_layout, slug, identity_id, identity_name in rows:
+            self._remember_layout(scope, stored_layout, slug)
+            path = self.store_path(scope)
             if not path.is_file():
                 continue
             memory_count = 0
@@ -416,6 +700,9 @@ class Library:
             result.append({
                 **self._scope_row(scope, identity_name, {"id": identity_id, "name": identity_name}),
                 "active": scope == active_id,
+                "layout": self.layout(scope),
+                "slug": slug,
+                "path": str(path),
                 "memoryCount": memory_count,
                 "memoryBreakdown": {
                     "generated": generated_count,
@@ -433,6 +720,7 @@ class Library:
         instance_id = uuid4().hex
         marker = self.root / f".setup-{instance_id}"
         marked = registered = False
+        layout = slug = None
         try:
             with closing(sqlite3.connect(checked_database(self.catalog))) as db, db:
                 db.execute("BEGIN IMMEDIATE")
@@ -441,25 +729,26 @@ class Library:
                 if any(name_key(attached_name) == normalized_name
                        for attached_name, _, _ in self.attachments.values()):
                     raise InputError("That mind name is already in use.")
-                db.execute("INSERT INTO mycelia VALUES (?,?,?)", (instance_id, name, normalized_name))
-                path = checked_database(self.root / f"{instance_id}.sqlite3")
+                layout, slug, path = self._new_store(db, instance_id, name)
                 if path.exists():
                     raise InputError("Could not allocate a new memory store. Try again.")
-                with marker.open("xb") as pending:
-                    marked = True
-                    os.fsync(pending.fileno())
-                if not _WINDOWS:
-                    directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
-                    try:
-                        os.fsync(directory)
-                    finally:
-                        os.close(directory)
+                if layout == "manifest":
+                    (self.mycelium_root / slug).mkdir(mode=0o700, exist_ok=True)
+                db.execute("""INSERT INTO mycelia (id, name, normalized_name, layout, slug)
+                    VALUES (?,?,?,?,?)""", (instance_id, name, normalized_name, layout, slug))
+                self._write_marker(marker, path)
+                marked = True
                 with closing(self.store_type(path)) as store:
                     self.retrieval.setup(store)
                 identity_id = uuid4().hex
                 db.execute("INSERT INTO identities VALUES (?,?)", (identity_id, name))
                 db.execute("INSERT INTO identity_bindings VALUES (?,?)", (instance_id, identity_id))
+                if slug:
+                    fingerprint = self.write_manifest(instance_id, slug, {"id": identity_id, "name": name})
+                    db.execute("UPDATE mycelia SET manifest_fingerprint=? WHERE id=?", (fingerprint, instance_id))
             registered = True
+            if slug:
+                self._remember_layout(instance_id, layout, slug)
         except sqlite3.IntegrityError as error:
             raise InputError("That mind name is already in use.") from error
         finally:
@@ -479,7 +768,7 @@ class Library:
                 WHERE mycelia.id=?""", (scope,)).fetchone()
             if row is None:
                 raise KeyError(scope)
-            if not checked_database(self.root / f"{scope}.sqlite3").is_file():
+            if not self.store_path(scope).is_file():
                 raise InputError("That mind's memory store is missing.")
             active = self._personal_ai(db)
             if active is None:
@@ -508,7 +797,7 @@ class Library:
         known = {row[0] for row in rows}
         anomalies = []
         for scope, name, bound in rows:
-            path = checked_database(self.root / f"{scope}.sqlite3")
+            path = self.store_path(scope)
             exists = path.is_file()
             if not bound:
                 anomalies.append({"id": scope, "name": name, "kind": "unregistered",
@@ -517,11 +806,14 @@ class Library:
                 anomalies.append({"id": scope, "name": name,
                                   "kind": "missing" if not exists else "invalid",
                                   "hasStore": exists, "bytes": path.stat().st_size if exists else 0})
-        for path in sorted(self.root.iterdir()):
-            match = re.fullmatch(r"([a-f0-9]{32})\.sqlite3", path.name)
-            if match and match[1] not in known and path.is_file():
-                anomalies.append({"id": match[1], "name": "", "kind": "orphan",
-                                  "hasStore": True, "bytes": path.stat().st_size})
+        seen = set()
+        for directory in (self.root, self.mycelium_root):
+            for path in sorted(directory.iterdir()):
+                match = re.fullmatch(r"([a-f0-9]{32})\.sqlite3", path.name)
+                if match and match[1] not in known and path.is_file() and path not in seen:
+                    seen.add(path)
+                    anomalies.append({"id": match[1], "name": "", "kind": "orphan",
+                                      "hasStore": True, "bytes": path.stat().st_size})
         return anomalies
 
     def restore_mind(self, scope, name):
@@ -530,13 +822,13 @@ class Library:
             raise InputError("Choose a memory store to restore.")
         name = clean_name(name)
         normalized_name = name_key(name)
-        path = checked_database(self.root / f"{scope}.sqlite3")
+        path = self.store_path(scope)
         marker = self.root / f".setup-{scope}"
         marked = registered = False
         try:
             with closing(sqlite3.connect(checked_database(self.catalog))) as db, db:
                 db.execute("BEGIN IMMEDIATE")
-                row = db.execute("SELECT name FROM mycelia WHERE id=?", (scope,)).fetchone()
+                row = db.execute("SELECT name, layout, slug FROM mycelia WHERE id=?", (scope,)).fetchone()
                 if db.execute("SELECT 1 FROM identity_bindings WHERE scope=?", (scope,)).fetchone():
                     raise InputError("That memory store is already a registered mind.")
                 if db.execute("SELECT 1 FROM mycelia WHERE normalized_name=? AND id<>?",
@@ -548,7 +840,8 @@ class Library:
                 if row is None:
                     if not path.is_file():
                         raise InputError("The memory store file is missing.")
-                    db.execute("INSERT INTO mycelia VALUES (?,?,?)", (scope, name, normalized_name))
+                    db.execute("INSERT INTO mycelia (id, name, normalized_name) VALUES (?,?,?)",
+                               (scope, name, normalized_name))
                 else:
                     db.execute("UPDATE mycelia SET name=?, normalized_name=? WHERE id=?",
                                (name, normalized_name, scope))
@@ -556,21 +849,21 @@ class Library:
                     if not self._valid_store(path):
                         raise InputError("That file is not a compatible memory store.")
                 else:
-                    with marker.open("xb") as pending:
-                        marked = True
-                        os.fsync(pending.fileno())
-                    if not _WINDOWS:
-                        directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
-                        try:
-                            os.fsync(directory)
-                        finally:
-                            os.close(directory)
+                    if row is not None and row[1] == "manifest" and row[2]:
+                        (self.mycelium_root / row[2]).mkdir(mode=0o700, exist_ok=True)
+                    self._write_marker(marker, path)
+                    marked = True
                     with closing(self.store_type(path)) as store:
                         self.retrieval.setup(store)
                 identity_id = uuid4().hex
                 db.execute("INSERT INTO identities VALUES (?,?)", (identity_id, name))
                 db.execute("INSERT INTO identity_bindings VALUES (?,?)", (scope, identity_id))
+                if path.is_file() and row is not None and row[1] == "manifest" and row[2]:
+                    fingerprint = self.write_manifest(scope, row[2], {"id": identity_id, "name": name})
+                    db.execute("UPDATE mycelia SET manifest_fingerprint=? WHERE id=?", (fingerprint, scope))
             registered = True
+            if row is not None and row[1] == "manifest" and row[2]:
+                self._remember_layout(scope, "manifest", row[2])
         except sqlite3.IntegrityError as error:
             raise InputError("That mind name is already in use.") from error
         finally:
@@ -588,6 +881,7 @@ class Library:
         active = self.personal_ai()
         if active and active["id"] == scope:
             raise InputError("The active mind cannot be deleted here.")
+        stored_layout = self._layout_row(scope)
         with closing(sqlite3.connect(checked_database(self.catalog))) as db, db:
             db.execute("BEGIN IMMEDIATE")
             bound = db.execute("SELECT identity FROM identity_bindings WHERE scope=?", (scope,)).fetchone()
@@ -597,13 +891,14 @@ class Library:
                            "(SELECT 1 FROM identity_bindings WHERE identity=?)", (bound[0], bound[0]))
             db.execute("UPDATE personal_ai SET source_scope=NULL WHERE source_scope=?", (scope,))
             db.execute("DELETE FROM mycelia WHERE id=?", (scope,))
-        for name in (f"{scope}.sqlite3", f"chat-{scope}.sqlite3", f"workbench-{scope}.sqlite3"):
-            base = self.root / name
+        for base in self._cleanup_paths(scope):
             for suffix in ("", "-journal", "-wal", "-shm"):
                 target = Path(f"{base}{suffix}")
                 if target.is_symlink() or target.is_file():
                     target.unlink()
-        (self.root / f"dream-plan-{scope}.json").unlink(missing_ok=True)
+        if stored_layout and stored_layout[0] == "manifest":
+            self._remove_mind_directory(self.mycelium_root / stored_layout[1])
+        self._layouts.pop(scope, None)
         return {"id": scope, "deleted": True}
 
     def validate_recall_ids(self, instance_id, ids):
@@ -614,7 +909,7 @@ class Library:
             raise InputError("Invalid recalled memory IDs.")
         if not ids:
             return
-        path = checked_database(self.root / f"{instance_id}.sqlite3")
+        path = self.store_path(instance_id)
         placeholders = ",".join("?" for _ in ids)
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
             found = {row[0] for row in db.execute(
@@ -660,7 +955,7 @@ class Library:
                 yield store
             return
         self.require_personal(instance_id)
-        path = checked_database(self.root / f"{instance_id}.sqlite3")
+        path = self.store_path(instance_id)
         if not path.is_file():
             raise ValueError("The selected mind's memory store is missing.")
         with closing(self.store_type(path)) as store:
