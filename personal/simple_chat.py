@@ -25,6 +25,7 @@ memory-processing pipeline uses — so request shape, limits and error handling
 stay in one place.
 """
 
+from storage_authority import activity
 import base64
 import logging
 import time
@@ -387,8 +388,8 @@ class SimpleChat:
         self.keep_recent = _int_env("CONTROL_ROOM_CHAT_KEEP_RECENT", DEFAULT_KEEP_RECENT)
 
     @contextmanager
-    def _db(self):
-        with closing(sqlite3.connect(checked_database(self._path), timeout=5)) as db:
+    def _db(self, scope=None):
+        with activity(self.library, scope), closing(sqlite3.connect(checked_database(self._path), timeout=5)) as db:
             db.row_factory = sqlite3.Row
             db.executescript(SCHEMA)
             with db:
@@ -478,7 +479,7 @@ class SimpleChat:
     def conversation(self, scope, preset_id):
         scope = self._scope(scope)
         self._card(preset_id)  # validate the card exists
-        with self._db() as db:
+        with self._db(scope) as db:
             return {"turns": self._turns(db, scope, preset_id)}
 
     @staticmethod
@@ -505,7 +506,7 @@ class SimpleChat:
     def history(self, scope, preset_id, conversation_id=None):
         scope = self._scope(scope)
         self._card(preset_id)
-        with self._db() as db:
+        with self._db(scope) as db:
             rows = [dict(r) for r in db.execute(
                 "SELECT id,title,updated FROM simple_chat_threads WHERE scope=? AND preset=?",
                 (scope, preset_id))]
@@ -532,7 +533,7 @@ class SimpleChat:
     def clear(self, scope, preset_id):
         scope = self._scope(scope)
         self._card(preset_id)
-        with self._db() as db:
+        with self._db(scope) as db:
             db.execute("DELETE FROM simple_chat_turns WHERE scope=? AND preset=?", (scope, preset_id))
             db.execute("DELETE FROM simple_chat_summaries WHERE scope=? AND preset=?", (scope, preset_id))
             db.execute("DELETE FROM simple_chat_sources WHERE scope=? AND preset=?", (scope, preset_id))
@@ -577,7 +578,7 @@ class SimpleChat:
                      "key": None, "reviewEnabled": False}
         else:
             state = self._consent_from_settings(processing.settings(scope))
-        with self._db() as db:
+        with self._db(scope) as db:
             row = db.execute(
                 "SELECT choice, key FROM simple_chat_memory_consent WHERE scope=? AND preset=?",
                 (scope, preset_id),
@@ -610,7 +611,7 @@ class SimpleChat:
             if processing is None:
                 raise InputError("Memory processing is unavailable for this mind.")
             processing.approve(scope)
-        with self._db() as db:
+        with self._db(scope) as db:
             if decision is None:
                 db.execute("DELETE FROM simple_chat_memory_consent WHERE scope=? AND preset=?",
                            (scope, preset_id))
@@ -853,7 +854,12 @@ class SimpleChat:
         return {"events": item.snapshot() if item else [], "waitingForMemory": bool(item and item.waiting)}
 
     def turn(self, scope, data, *, allowed=None):
-        scope = self._scope(scope)
+        with activity(self.library):
+            scope = self._scope(scope)
+            with activity(self.library, scope):
+                return self._guarded_turn(scope, data, allowed=allowed)
+
+    def _guarded_turn(self, scope, data, *, allowed=None):
         if not isinstance(data, dict):
             raise InputError("Send a question for this card.")
         key = data.get("requestId", str(uuid4()))
@@ -1024,7 +1030,7 @@ class SimpleChat:
             if new_thread:
                 thread = uuid4().hex
             using_uid = False
-        with self._db() as db:
+        with self._db(scope) as db:
             row_exists = True
             if using_uid:
                 storage = "thread:" + thread

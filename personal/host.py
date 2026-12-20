@@ -618,7 +618,7 @@ class Handler(BaseHTTPRequestHandler):
             if data.get("dryRun"):
                 self.json(200, library.migration_plan(data["mind"]))
             elif data.get("confirm") is True:
-                self.json(200, library.migrate_mind(data["mind"], confirm=True))
+                raise InputError("Production migration is disabled pending recovery and deployment approval.")
             else:
                 raise InputError("Confirm the migration before it moves the mind's memory store.")
             return True

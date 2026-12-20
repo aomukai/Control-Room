@@ -176,8 +176,7 @@ else:
                 workspaces.add(str(path))
 
     def test_paused_operations_and_incomplete_journal(self):
-        for action in (lambda: self.lib.migrate_mind(self.scope, confirm=True),
-                       lambda: self.lib.restore_backup(self.scope, "missing"),
+        for action in (lambda: self.lib.restore_backup(self.scope, "missing"),
                        lambda: self.lib.prune_backups(self.scope), lambda: self.lib.delete_anomaly(self.scope)):
             with self.assertRaisesRegex(InputError, "disabled"):
                 action()
@@ -238,6 +237,13 @@ else:
                     store.teach(scope, name, scope, None, "fixture")
         reopened = Library(data, SOURCE)
         reopened.start_personal_ai("West", source_id=scopes[1])
+        identity = reopened.identity(scopes[1])
+        reopened.set_mycelium_root(str(self.base / "selected"))
+        reopened.migrate_mind(scopes[1], confirm=True)
+        reopened = Library(data, SOURCE)
+        self.assertEqual(reopened.identity(scopes[1]), identity)
+        self.assertEqual(reopened.layout(scopes[0]), "legacy")
+        self.assertEqual(reopened.layout(scopes[1]), "manifest")
         self.assertEqual([r["text"] for r in reopened.memories(scopes[1])], ["West"])
         with self.assertRaises(KeyError):
             reopened.capture(scopes[0], "wrong")

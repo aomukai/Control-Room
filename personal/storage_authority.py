@@ -148,3 +148,15 @@ def reserve_mounts(data_root, mounts):
     if owner is not None and owner.workspaces is not None:
         owner.check()
         owner.workspaces.reserve_mounts(source for source, _, _ in mounts)
+
+
+@contextmanager
+def activity(library, scope=None):
+    """Hold the shared gate across multi-database work, including receipts."""
+    if not hasattr(type(library), "operation"):  # Standalone clients without managed storage.
+        yield
+        return
+    with library.operation(exclusive=False):
+        if scope is not None:
+            library.require_volume(scope)
+        yield

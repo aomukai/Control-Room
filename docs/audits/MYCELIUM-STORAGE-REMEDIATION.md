@@ -1,11 +1,11 @@
 # Mycelium storage remediation
 
-Baseline [independent audit](MYCELIUM-STORAGE-AUDIT.md) at `9179e97`. Production migration remains **NO-GO**. Phase 1 is the only authorized implementation. Future phases require separate approval.
+Baseline [independent audit](MYCELIUM-STORAGE-AUDIT.md) at `9179e97`. Production migration remains **NO-GO**. Phases 1 and 2 have been authorized. Stop for separate approval before Phase 3. The Phase 2 handover below supersedes the Phase 1 status for migration.
 
 | Phase | Scope | Findings and prerequisites |
 |---|---|---|
 | 1 | Storage authority, identity and operation locking | C2, C5, H1, H2, H8. Contain M3 and unsafe operations first. |
-| 2 | Migration, journal recovery and archival | C1, C6, M2, M3 and migration integration of C2/C5. Requires 1. |
+| 2 | Migration, journal recovery and archival | C1, C6, M2, M3 and migration integration of C2/C5/H1. Requires 1. |
 | 3 | Backup, restore, retention, scheduling and disaster recovery | C3, C4, H3, H4, H5, H9. Requires 1 and the recovery protocol of 2. |
 | 4 | Runtime scratch provisioning and safe cleanup | H6, H7. Requires 1 and durable task ownership before deletion. |
 | 5 | Settings, Mercury integration, platform compatibility and documentation | M1, M4, M5, M6. Requires verified capabilities from 1–4. |
@@ -79,3 +79,68 @@ Linux, Python 3.12.3 and the available development Mycelium checkout. Temporary 
 ### Next authorized checkpoint
 
 Stop after the local Phase 1 commit. No Phase 2 work is authorized yet. After approval, begin with the interruption matrix in audit §2 using disposable child processes. Preserve the original and all post-switch writes, establish durable generation tracking, and prove that failed verification freezes access. Keep production migration disabled until the independent recovery, backup, deployment and operator approval requirements in audit §§8–10 have been met.
+
+### Phase 2 context checkpoint
+
+Reviewed references and baseline 910b6ff. No implementation changes or tests yet. All migration, recovery, archival and requalification work remains outstanding. Scratch is /tmp/control-room-phase2-910b6ff.
+
+## Phase 2 handover — migration, recovery and archival
+
+Based on Phase 1 commit `910b6ff5085eb5d67eac3307f27b38a8c8fabdd4`. Locate this checkpoint with `git log --diff-filter=A -- personal/storage_migration.py`. The original audit remains unchanged. **Production migration remains NO-GO.** The confirmed library operation is available for isolated rehearsals. HTTP permits planning only. The Settings activation surface remains disabled. Restore, scheduling, pruning, destructive anomaly handling and destructive runtime cleanup remain suspended.
+
+### Finding register update
+
+| Finding | Phase 2 disposition | Evidence and remaining dependency |
+|---|---|---|
+| C1 | Resolved for the version 2 protocol | A locked source generation is compared on every resume. A stale pre-switch generation is preserved and recopied. A changed destination or divergence after switch freezes the operation. No fallback or merge. |
+| C2 | Resolved for cooperating host writers in migration | The installation barrier precedes planning and remains held through index publication. Two requests serialize. A waiting opener resolves the committed binding. Capture through receipt sealing, processing jobs, simple chat and Dream work hold shared access. Active native turns and starting decisions cause a refusal before copying. Phase 3 must use the same gate. |
+| C5 | Phase 1 ownership retained | Catalog, installation, root claim and registered file identities remain authoritative. Migration adds no adoption path or second owner. |
+| C6 | Resolved for the version 2 protocol on the tested local filesystem | Two independent SQLite backups, verified archive publication and one index/completion transaction. Pending and published paths are reconciled on restart. Original remains intact. Physical cross-device and power-cut qualification remains a deployment prerequisite. |
+| M2 | Resolved for the supported native schema | Application and schema versions, reader support, required columns, foreign keys, full logical contents, provenance, receipts, permanent identity, active registration and normal-path recall are checked. Pending capture was exercised through real worker completion. See limitations below. |
+| H1 | Migration portion resolved, overall partial | Manifest bytes, identity, store digest at publication, generations and filesystem pins are verified. Backup, reinstall and deliberate reattachment remain with phases 3 and 5. |
+| M3 | Migration reconciliation implemented, overall partial | The retained original is identified separately from an unresolved leftover. Missing or replaced evidence blocks recovery. Stale and failed staging attempts remain diagnostic evidence. No cleanup or automatic adoption is authorized. Historical incomplete operations and anomaly cleanup still require an independently reviewed recovery procedure. |
+
+### Ownership and durable evidence
+
+- `personal/memories.py` takes the Phase 1 exclusive barrier before entering `personal/storage_migration.py`. The dry run uses shared access, reports page count times page size including committed WAL state, two copies plus 1 MiB allowance, destinations and writer inventory. Filesystem free space is an estimate. It cannot reserve capacity or predict journal, quota or catalog overhead. The backup destination is informational. No routine backup is created here.
+- Only the explicitly active, identity-bound legacy store can migrate. Resolve from the catalog and validated scope, slug, timestamp and random attempt ID. Never act on an absolute path recovered from journal text. Validate the pinned registration, owner, source, destination root, stage, target file, archive directory and archive file as applicable. A stray destination is never cleared. Duplicate journal claims, incompatible layouts and conflicting index entries require intervention.
+- The lease excludes other cooperating processes. The exclusive barrier drains active managed readers and writers. Shared activity covers conversation schema and recovery, outbox selection through capture and receipt, processing jobs, simple chat and dream publication. Startup and polling leave an unavailable mind's outbox alone. A running native turn or decision in the starting state prevents migration. Finish it and retry. New native admission uses the existing identity guard. A long model call may delay an exclusive request.
+- A separate SQLite `BEGIN IMMEDIATE` reservation on the source prevents SQLite writers from committing during verification and copying. The backup API uses a distinct reader in a stable transaction. Reservations also protect existing chat, workbench, simple-chat and destination databases during their checks. There is no forced source checkpoint. Target and archive are created independently from the same reader, closed in DELETE journal mode, flushed and reopened.
+- Version 2 records SHA-256 over the SQLite schema, application/user versions, encoding and typed logical rows with table boundaries, rowids where applicable and counts. It includes descriptors, association evidence, links, provenance, metadata and any additional ordinary tables. Integrity and foreign keys are checked. The tested Mycelium uses application ID and user version zero. The configured readers, memory and link columns and optional association and descriptor columns must match. Provenance is optional for legacy memories. Existing snapshots must belong to the scope. Recall samples both ends of the ID order without invoking constructor setup or reinforcement. The manifest checksum describes the main file at publication. Normal later captures legitimately change the active store.
+- Conversation and workbench state stays under the data root. Compare logical histories and the dream plan digest through handover. Sealed receipts must point to actual memories. Pending work is retained. Production chat databases, accounts and credentials do not enter the migration archive.
+
+### Restart matrix
+
+Use the same confirmed library operation on the same installation to resume a disposable rehearsal. No automatic retry at startup. A pending row fences ordinary store access across process death. Catalog journal updates use FULL synchronous commits. Files and changed destination directories are synced on Linux.
+
+| Durable evidence | Action on retry |
+|---|---|
+| No migration row | Plan again under the gate. Refuse an existing occupied target. |
+| `copy` or `invalid` | Do not trust or unlink partial files. Allocate a fresh hidden directory under M. Keep the old attempt for diagnosis. This includes death during either backup or after manifest creation before the journal commit. |
+| `manifest`, catalog legacy | Require exactly one pinned stage or published directory. Recheck identity, manifest and complete target generation. If the authoritative source or history advanced, return an already published directory to its private attempt name, sync and rebuild. Any changed destination blocks the switch. Sync M again after a previously interrupted rename. |
+| Catalog switch interrupted | Layout, slug, manifest fingerprint, Phase 1 binding and `switched` journal state commit together. SQLite rolls back to the preceding row or exposes all of the switch. A contradictory catalog or journal is refused. |
+| `switched`, pending archive | Require matching source, target and histories. Reopen through Library.open and verify active membership with minds(). Only the exclusive verifier thread can pass the pending fence for this check. On failure the durable row stays switched. Ordinary writes remain blocked. |
+| `switched`, published archive | Recognize the pinned archive after the same-directory rename. Repeat verification, including physical digest, sidecar absence and full logical generation. Sync the directory. Refuse missing, duplicate or corrupt evidence. Index the verified archive and mark done atomically. Death during indexing rolls both changes back. |
+| `done` | Reject another migration. Normal opens check the catalog binding and verified index evidence. Recheck the retained source generation on first access and after observable changes to main, WAL or journal files. Divergence or loss of the original freezes access. Active writes never redirect to the original. |
+
+### Contract deviations and release limits
+
+1. Contract §6 calls for moving the original. The version 2 protocol **retires it in place** with all SQLite sidecars and publishes a separate verified SQLite archive under M. It never moves a live file across devices. Only directory publication and the archive's final rename occur, both local to M. A completed archive rename with no index is resumable. The original must remain available. Do not manually remove it. There is no authenticated automatic recovery for older journals lacking generation evidence, including a historical move that lost its source. Preserve all candidates for offline reconciliation.
+2. In contrast to the §6 interruption table, no managed writes are allowed between switch and verified archive indexing. This is deliberate. An interrupted activation cannot accumulate two managed histories. A failed verification can be retried against unchanged evidence. There is no automatic rollback after the switch. A raw external change to either store after the switch requires independent investigation. Never clear a journal row to force progress.
+3. Full scans trade time for proof. Logical comparison establishes preservation, not that every pre-existing memory is semantically correct. Recall is sampled. The implementation assumes compatible SQLite versions, stable local file identities, reliable locks, private directories and honest flush semantics. The retired-source metadata cache is a change detector for ordinary writes. It cannot defend against an adversarial same-user filesystem race or guarantee instantaneous exclusion of unmanaged writers after handover. Keep older binaries and external writers offline. No physical power cut, drive disconnect, real cross-device mount, remote filesystem or Windows durability qualification occurred.
+4. Source retention, archive and abandoned attempts consume disk space. No deletion policy is introduced. The independent migration archive is excluded from routine backup status and is insufficient for disaster recovery by itself. Phase 3 must protect migration archives from retention, preserve the installation's catalog and history, and explicitly reconcile retained-source authority during restore. Phase 5 still owns operator-facing recovery and platform qualification.
+
+### Verification evidence
+
+Linux, Python 3.12, development Mycelium and real disposable SQLite databases. Sole scratch directory `/tmp/control-room-phase2-910b6ff` held the temporary home, caches, fixtures, logs and extra rehearsal script. Bytecode writes were suppressed. `CONTROL_ROOM_TEST_SINGLE_VOLUME=1` avoided the separate /dev/shm branch. Cross-root EXDEV and archive ENOSPC were simulated. The tests used real SQLite backup and publication operations. SIGKILL tests exercise abrupt process loss with the kernel still running.
+
+- All seven formerly skipped cases are active, updated for the retained original, private failed staging and stricter write fence. The migration module now contains 22 tests. The child test kills independent hosts during each backup, after manifest commit, after directory rename before parent sync, inside the switch transaction, after its commit, before archive publication, after rename and inside indexing. Each fresh host refused premature capture and resumed to exactly one archive and a readable mind.
+- Covered simultaneous requests through two handles, a queued opener, a writer already holding access, a competing raw SQLite writer, a paused worker between committed capture and receipt sealing, an intervening native capture after publication, and recovery of a real pending outbox item. A held WAL reader saw the old generation while the new memory, association and provenance survived in both images opened independently with immutable SQLite connections.
+- Failure cases include normal-path reopen failure, same-count content divergence, target substitution, damaged published archive, invalid receipt, unknown user version, failed validation, conflicting journal and catalog, a running turn and late writes to the retired original. The two-populated-store upgrade test explicitly adopts and migrates West, reopens the same permanent identity and refuses East. The two-card cloud memory access tests remain enabled.
+- Additional scratch-only checks passed 4/4. A WAL writer held a transaction before migration and committed while it waited. Both snapshots contained the committed change. A late legacy-only capture after switch froze recovery and preserved both histories. Replacing the configured M after manifest commit left the substitute untouched. Removing the retired path by renaming the fixture after completion prevented capture without recreating it.
+- Final focused command from personal ran `python -m unittest tests.test_storage_migration tests.test_storage_authority tests.test_storage_backup tests.test_memory_access`. 51 ran, 49 passed and the two Phase 3 destructive cases remained skipped. A separate intermediate simple-chat, selected legacy upgrade and migration run passed 62/62. Repository Python discovery passed 18/18. Node passed 57/57. Counts overlap and must not be added.
+- Final full Python discovery against personal/tests ran 661 tests in 261.179 seconds, 659 passed and 2 skipped with no failures or errors. Only the suspended restore and pruning cases were skipped. Staged whitespace checks passed.
+
+### Stop point
+
+Phase 2 ends at this local commit. No production stores, historical files, services or remote refs were changed. Before enabling production migration, require independent review, real volume and power-loss rehearsals, a verified independent disaster-recovery path including catalog and conversation state, and explicit operator approval. Keep production endpoints suspended. Await approval for Phase 3.

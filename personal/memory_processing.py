@@ -1,6 +1,7 @@
 """Optional, durable writer and reviewer for a mind's completed exchanges."""
 
 from datetime import datetime, timezone
+from storage_authority import activity
 import json
 import re
 import sqlite3
@@ -512,7 +513,8 @@ class MemoryProcessing:
                 for scope in self.conversations.stored_scopes():
                     if self.stopping.is_set():
                         return
-                    progressed = self._job(scope) or progressed
+                    with activity(self.library, scope):
+                        progressed = self._job(scope) or progressed
             except (RuntimeError, ValueError, KeyError, TypeError, OSError, sqlite3.Error):
                 progressed = False
             if not progressed:

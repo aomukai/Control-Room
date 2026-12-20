@@ -13,7 +13,7 @@ from uuid import uuid4
 from chatgpt_plan import MODEL, last_compaction
 from memory_processing import JOB_STATE, SCHEMA as PROCESSING_SCHEMA, migrate as migrate_processing
 from memories import InputError, clean_text, MAX_MESSAGE_BYTES
-from storage_authority import HostLease
+from storage_authority import HostLease, activity
 from native_runtime import CONVERSATION_PROFILE
 
 ID = r"[0-9a-f]{32}"
@@ -372,6 +372,12 @@ class Conversations:
     def stored_scopes(self):
         active = self.library.personal_ai()
         if active is not None and self.library.state_path(active["id"], "chat").is_file():
+            with activity(self.library):
+                if hasattr(type(self.library), "require_volume"):
+                    try:
+                        self.library.require_volume(active["id"])
+                    except (ValueError, OSError, sqlite3.Error):
+                        return  # Leave recovery and the outbox untouched until available.
             yield active["id"]
 
     def recover(self, db, scope):
@@ -429,16 +435,17 @@ class Conversations:
 
     @contextmanager
     def db(self, scope):
-        self.library.require_personal(scope)
-        with closing(sqlite3.connect(self.library.state_path(scope, "chat"), timeout=8)) as db:
-            db.row_factory = sqlite3.Row
-            db.execute("PRAGMA foreign_keys=ON")
-            db.executescript(SCHEMA)
-            migrate_processing(db)
-            migrate_conversations(db)
-            self.recover(db, scope)
-            with db:
-                yield db
+        with activity(self.library, scope):
+            self.library.require_personal(scope)
+            with closing(sqlite3.connect(self.library.state_path(scope, "chat"), timeout=8)) as db:
+                db.row_factory = sqlite3.Row
+                db.execute("PRAGMA foreign_keys=ON")
+                db.executescript(SCHEMA)
+                migrate_processing(db)
+                migrate_conversations(db)
+                self.recover(db, scope)
+                with db:
+                    yield db
 
     def list(self, scope):
         with self.db(scope) as db:
@@ -1545,30 +1552,31 @@ class Conversations:
                 for scope in self.stored_scopes():
                     if self.stopping.is_set():
                         return
-                    with self.db(scope) as db:
-                        item = db.execute("""SELECT outbox.id,body,kind,
-                            COALESCE(memory_derivations.snapshot,turn_provenance.snapshot) AS snapshot,
-                            memory_derivations.outbox AS derived
-                            FROM outbox JOIN turns ON turns.id=outbox.turn
-                            LEFT JOIN chat_kinds ON chat_kinds.id=turns.chat
-                            LEFT JOIN turn_provenance ON turn_provenance.turn=turns.id
-                            LEFT JOIN memory_derivations ON memory_derivations.outbox=outbox.id
-                            WHERE outbox.state='queued' ORDER BY outbox.rowid LIMIT 1""").fetchone()
-                    if not item:
-                        continue
-                    progressed = True
-                    try:
-                        prefix = ("memory-processing" if item["derived"] else
-                                  "chatgpt-import" if item["kind"] == "chatgpt-import" else "conversation")
-                        provenance = json.loads(item["snapshot"]) if item["snapshot"] is not None else None
-                        record = self.library.capture(scope, item["body"], operation_id=item["id"],
-                                                      source=prefix + "/" + item["id"], provenance=provenance)
+                    with activity(self.library, scope):
                         with self.db(scope) as db:
-                            db.execute("UPDATE outbox SET state='sealed',receipt=?,error=NULL WHERE id=?",
-                                       (record["id"], item["id"]))
-                    except (ValueError, RuntimeError, OSError, sqlite3.Error) as error:
-                        with self.db(scope) as db:
-                            db.execute("UPDATE outbox SET state='failed',error=? WHERE id=?", (str(error), item["id"]))
+                            item = db.execute("""SELECT outbox.id,body,kind,
+                                COALESCE(memory_derivations.snapshot,turn_provenance.snapshot) AS snapshot,
+                                memory_derivations.outbox AS derived
+                                FROM outbox JOIN turns ON turns.id=outbox.turn
+                                LEFT JOIN chat_kinds ON chat_kinds.id=turns.chat
+                                LEFT JOIN turn_provenance ON turn_provenance.turn=turns.id
+                                LEFT JOIN memory_derivations ON memory_derivations.outbox=outbox.id
+                                WHERE outbox.state='queued' ORDER BY outbox.rowid LIMIT 1""").fetchone()
+                        if not item:
+                            continue
+                        progressed = True
+                        try:
+                            prefix = ("memory-processing" if item["derived"] else
+                                      "chatgpt-import" if item["kind"] == "chatgpt-import" else "conversation")
+                            provenance = json.loads(item["snapshot"]) if item["snapshot"] is not None else None
+                            record = self.library.capture(scope, item["body"], operation_id=item["id"],
+                                                          source=prefix + "/" + item["id"], provenance=provenance)
+                            with self.db(scope) as db:
+                                db.execute("UPDATE outbox SET state='sealed',receipt=?,error=NULL WHERE id=?",
+                                           (record["id"], item["id"]))
+                        except (ValueError, RuntimeError, OSError, sqlite3.Error) as error:
+                            with self.db(scope) as db:
+                                db.execute("UPDATE outbox SET state='failed',error=? WHERE id=?", (str(error), item["id"]))
             except (ValueError, RuntimeError, OSError, sqlite3.Error):
                 # Leave queued work durable while the data volume is temporarily unavailable.
                 progressed = False

@@ -2,6 +2,7 @@
 from collections import Counter
 from dream_audit import audit, YieldAudit
 from itertools import combinations
+from storage_authority import activity
 import json
 import os
 from pathlib import Path
@@ -51,6 +52,10 @@ class DreamWork:
                 if c.get('endpoint') and c.get('model') and (c['cli']=='oh-my-pi' or (c['cli'] or '').startswith('omp-model-'))]
 
     def run(self, settings, should_yield):
+        with activity(self.server.library):
+            return self._guarded_run(settings, should_yield)
+
+    def _guarded_run(self, settings, should_yield):
         s = self.server
         scope = s.library.personal_ai()['id']
         last_check = 0

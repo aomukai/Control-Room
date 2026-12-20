@@ -4,14 +4,18 @@ Acceptance 4 — a disposable copy keeps the memory/edge counts, the recall
 results and the capture semantics; the registry resolves the new path; `chat-*`
 stays at the data root and still binds.
 
-Acceptance 5 — each row of the §6 interruption matrix, resumed after a
-simulated power loss. A killed process is simulated by raising from the step
-under test and then opening a fresh `Library`, the way the backup suite
-simulates a torn archive.
+Acceptance 5 — simulated exceptions and real process termination.
 """
 from contextlib import closing
 from pathlib import Path
 import os
+import errno
+from unittest.mock import patch
+import subprocess
+import signal
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 import sqlite3
 import tempfile
 import threading
@@ -27,30 +31,13 @@ class _Interrupted(Library):
 
     break_at = None
 
-    def _migration_copy(self, source, target):
-        if self.break_at == "copy":
-            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            target.write_bytes(b"partial copy")
-            raise KeyboardInterrupt("power loss during the copy")
-        return super()._migration_copy(source, target)
-
-    def _migration_validate(self, source, target):
-        if self.break_at == "validate":
-            raise InputError("the copy did not validate")
-        return super()._migration_validate(source, target)
-
-    def _migration_switch(self, scope, slug, fingerprint):
-        if self.break_at == "switch":
-            raise KeyboardInterrupt("power loss after the manifest")
-        return super()._migration_switch(scope, slug, fingerprint)
-
-    def _migration_archive(self, scope, source, directory):
-        if self.break_at == "archive":
-            raise KeyboardInterrupt("power loss before the archive")
-        return super()._migration_archive(scope, source, directory)
+    def _migration_checkpoint(self, step):
+        if step == self.break_at:
+            if step == "validate":
+                raise InputError("the copy did not validate")
+            raise KeyboardInterrupt(step)
 
 
-@unittest.skip("Migration activation suspended until phase 2. Keep the original recovery cases for requalification.")
 class StorageMigrationTest(unittest.TestCase):
     def setUp(self):
         if not (SOURCE / "mycelium" / "store.py").is_file():
@@ -63,7 +50,14 @@ class StorageMigrationTest(unittest.TestCase):
         self.scope = self.library.start_personal_ai("Alpha")["id"]
         self.library.capture(self.scope, "the first remembered fact", operation_id="migrate-op-1")
         self.library.capture(self.scope, "the second remembered fact", operation_id="migrate-op-2")
-        (self.root / f"chat-{self.scope}.sqlite3").write_bytes(b"conversation state")
+        from conversations import SCHEMA
+        with closing(sqlite3.connect(self.library.state_path(self.scope, "chat"))) as db, db:
+            db.executescript(SCHEMA)
+            db.execute("INSERT INTO chats VALUES ('chat','title','now')")
+            db.execute("""INSERT INTO turns(id,chat,created,question,answer,core,state,capture)
+                        VALUES ('t','chat','now','Q','A','card','complete',1)""")
+            receipt = self.library.memories(self.scope)[0]["id"]
+            db.execute("INSERT INTO outbox VALUES ('id','t','answer',1,'A','sealed',NULL,?)", (receipt,))
         self.library.set_mycelium_root(str(self.mycelium))
 
     def tearDown(self):
@@ -120,7 +114,7 @@ class StorageMigrationTest(unittest.TestCase):
         self.assertEqual(len(archives), 1)
         self.assertEqual(Path(archives[0]["path"]).parent, self.mycelium / "alpha" / "archive")
         self.assertTrue(Path(archives[0]["path"]).is_file())
-        self.assertFalse(legacy.exists())
+        self.assertTrue(legacy.exists())
 
         # Conversation state stays at the data root and still binds.
         chat = self.library.state_path(self.scope, "chat")
@@ -170,13 +164,13 @@ class StorageMigrationTest(unittest.TestCase):
         self.assertTrue(legacy.is_file())
         self.assertEqual(self._counts(legacy), before)
         # The target is kept for diagnosis.
-        self.assertTrue((self.mycelium / "alpha" / "store.sqlite3").is_file())
+        self.assertEqual(len(list(self.mycelium.glob(".migration-*/store.sqlite3"))), 1)
         resumed = self._reopen()
         self.assertEqual(resumed.migrate_mind(self.scope, confirm=True)["journal"]["state"], "done")
 
     def test_interruption_after_the_manifest_keeps_the_registry_legacy(self):
         legacy = self.root / f"{self.scope}.sqlite3"
-        broken = self._broken("switch")
+        broken = self._broken("published")
         with self.assertRaises(KeyboardInterrupt):
             broken.migrate_mind(self.scope, confirm=True)
         self.assertEqual(broken.journal(self.scope, "migrate")[0]["state"], "manifest")
@@ -200,18 +194,285 @@ class StorageMigrationTest(unittest.TestCase):
         target = self.mycelium / "alpha" / "store.sqlite3"
         self.assertEqual(broken.layout(self.scope), "manifest")
         self.assertEqual(broken.store_path(self.scope), target)
-        # The mind works from `M` and never falls back to the source.
-        broken.capture(self.scope, "written after the switch", operation_id="post-switch")
-        self.assertEqual(self._counts(target)[0], 3)
+        # No write until both activation and archival have durable proof.
+        with self.assertRaises(InputError):
+            broken.capture(self.scope, "written after the switch", operation_id="post-switch")
+        self.assertEqual(self._counts(target)[0], 2)
         self.assertEqual(self._counts(legacy)[0], 2)
         # A fresh process reports the legacy file as a leftover, then archives it.
         resumed = self._reopen()
         leftovers = {row["id"]: row["leftover"] for row in resumed.storage_minds()}
         self.assertEqual(leftovers[self.scope], str(legacy))
         self.assertEqual(resumed.migrate_mind(self.scope, confirm=True)["journal"]["state"], "done")
-        self.assertFalse(legacy.exists())
-        self.assertIsNone({row["id"]: row["leftover"] for row in resumed.storage_minds()}[self.scope])
+        self.assertTrue(legacy.exists())
+        status = next(row for row in resumed.storage_minds() if row["id"] == self.scope)
+        self.assertIsNone(status["leftover"])
+        self.assertEqual(status["retiredSource"], str(legacy))
+        resumed.capture(self.scope, "written after the switch", operation_id="post-switch")
         self.assertEqual(self._counts(target)[0], 3)
+
+    @unittest.skipUnless(hasattr(signal, "SIGKILL"), "requires process kill")
+    def test_real_process_death(self):
+        child = """
+import os, signal, sys
+from pathlib import Path
+from memories import Library
+class Crash(Library):
+    def _migration_checkpoint(self, step):
+        if step == sys.argv[2]:
+            os.kill(os.getpid(), signal.SIGKILL)
+root = Path(sys.argv[1])
+lib = Crash(root / 'data', Path(sys.argv[3]))
+scope = lib.start_personal_ai('Child')['id']
+lib.capture(scope, 'committed before termination', operation_id='first')
+lib.set_mycelium_root(str(root / 'm'))
+lib.migrate_mind(scope, confirm=True)
+"""
+        for step in ("copy", "archive-copy", "manifest", "published", "switching", "switched",
+                     "archive", "renamed", "index"):
+            with self.subTest(step=step):
+                base = self.root.parent / step
+                result = subprocess.run([sys.executable, "-B", "-c", child, base, step, SOURCE],
+                                        cwd=self.root.parent, env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
+                                        timeout=60)
+                self.assertEqual(result.returncode, -signal.SIGKILL)
+                lib = Library(base / "data", SOURCE)
+                scope = lib.personal_ai()["id"]
+                self.assertEqual(lib.backup_index(scope), [])
+                with self.assertRaises(InputError):
+                    lib.capture(scope, "unsafe write")
+                outcome = lib.migrate_mind(scope, confirm=True)
+                self.assertEqual(outcome["journal"]["state"], "done")
+                self.assertEqual(len(lib.backup_index(scope)), 1)
+                self.assertEqual(lib.memories(scope)[0]["text"], "committed before termination")
+                self.assertEqual(self._counts(Path(outcome["archive"]))[0], 1)
+
+    def test_intervening_native_capture_rebuilds_published_generation(self):
+        with self.assertRaises(KeyboardInterrupt):
+            self._broken("published").migrate_mind(self.scope, confirm=True)
+        source = self.library.store_path(self.scope)
+        with closing(self.library.store_type(source)) as store:
+            store.teach_cell("extra", "intervening capture", "extra", None, "legacy")
+        result = self._reopen().migrate_mind(self.scope, confirm=True)
+        self.assertEqual(self._counts(Path(result["archive"]))[0], 3)
+        self.assertIn("intervening capture", [r["text"] for r in self.library.memories(self.scope)])
+
+    def test_wal_and_associations_and_provenance_survive_in_independent_archive(self):
+        scope = self.scope
+        source = self.library.store_path(scope)
+        with closing(sqlite3.connect(source)) as reader:
+            self.assertEqual(reader.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+            reader.execute("BEGIN")
+            ids = sorted(r[0] for r in reader.execute("SELECT id FROM memories"))
+            last = self.library.capture(scope, "only in WAL", provenance={"scopeId": scope, "turnId": "t"})
+            with closing(sqlite3.connect(source)) as db, db:
+                db.execute(self.library.associations.SCHEMA[0])
+                db.execute("INSERT INTO associations VALUES (?,?,2,1,4,'then','now')", ids)
+            self.assertGreater(Path(str(source) + "-wal").stat().st_size, 0)
+            self.assertEqual(reader.execute("SELECT COUNT(*) FROM memories").fetchone()[0], 2)
+            result = self.library.migrate_mind(scope, confirm=True)
+            for key in ("target", "archive"):
+                with closing(sqlite3.connect(Path(result[key]).as_uri()+"?immutable=1", uri=True)) as db:
+                    self.assertEqual(db.execute("SELECT used,confirmed FROM associations").fetchone(), (2, 1))
+                    self.assertEqual(db.execute("SELECT id FROM memory_provenance").fetchone()[0], last["id"])
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM memories").fetchone()[0], 3)
+            self.assertTrue(self.library.backup_index(scope)[0]["verified"])
+            self.assertEqual(self.library.backup_status()["minds"][0]["verified"], 0)
+
+    def test_foreign_destination_writes_freeze_even_after_restart(self):
+        with self.assertRaises(KeyboardInterrupt):
+            self._broken("switched").migrate_mind(self.scope, confirm=True)
+        target = self.library.store_path(self.scope)
+        with closing(sqlite3.connect(target)) as db, db:
+            db.execute("UPDATE memories SET source='unexpected'")
+        for lib in (self.library, self._reopen()):
+            with self.assertRaisesRegex(InputError, "diverged"):
+                lib.migrate_mind(self.scope, confirm=True)
+            with self.assertRaises(InputError):
+                lib.capture(self.scope, "forbidden")
+        self.assertEqual(self._counts(target)[0], 2)
+
+    def test_late_retired_writer_freezes_access(self):
+        source = self.library.store_path(self.scope)
+        self.library.migrate_mind(self.scope, confirm=True)
+        self.library.capture(self.scope, "legitimate")
+        with closing(sqlite3.connect(source)) as db, db:
+            db.execute("UPDATE memories SET source='late'")
+        for lib in (self.library, self._reopen()):
+            with self.assertRaisesRegex(InputError, "diverged"):
+                lib.capture(self.scope, "blocked")
+
+    def test_turn_in_flight_then_queued_receipt_resumes(self):
+        from conversations import Conversations
+        chat = self.library.state_path(self.scope, "chat")
+        with closing(sqlite3.connect(chat)) as db, db:
+            db.execute("UPDATE turns SET state='running'")
+        with self.assertRaisesRegex(InputError, "active turns"):
+            self.library.migrate_mind(self.scope, confirm=True)
+        with closing(sqlite3.connect(chat)) as db, db:
+            db.execute("UPDATE turns SET state='complete'")
+            db.execute("INSERT INTO outbox VALUES ('queued','t','answer',2,'pending fact','queued',NULL,NULL)")
+        self.library.migrate_mind(self.scope, confirm=True)
+        conversations = Conversations(self._reopen(), self.root)
+        try:
+            for _ in range(100):
+                with conversations.db(self.scope) as db:
+                    rows = db.execute("SELECT state,receipt FROM outbox ORDER BY id").fetchall()
+                if rows[1][0] == "sealed":
+                    break
+                time.sleep(.05)
+            self.assertEqual([row[0] for row in rows], ["sealed", "sealed"])
+            self.assertTrue({row[1] for row in rows} <= {r["id"] for r in self.library.memories(self.scope)})
+        finally:
+            conversations.close()
+
+    def test_simultaneous_requests_and_queued_writer(self):
+        lib = self._reopen()
+        blocked, release = threading.Event(), threading.Event()
+        def pause(step):
+            if step == "switched":
+                blocked.set()
+                release.wait(10)
+        self.library._migration_checkpoint = pause
+        with ThreadPoolExecutor(3) as pool:
+            first = pool.submit(self.library.migrate_mind, self.scope, confirm=True)
+            self.assertTrue(blocked.wait(10))
+            second = pool.submit(lib.migrate_mind, self.scope, confirm=True)
+            capture = pool.submit(lib.capture, self.scope, "lands on destination")
+            release.set()
+            outcome = first.result(timeout=10)
+            with self.assertRaises(InputError):
+                second.result(timeout=10)
+            capture.result(timeout=10)
+        self.assertEqual(self._counts(Path(outcome["source"]))[0], 2)
+        self.assertEqual(self._counts(Path(outcome["target"]))[0], 3)
+        self.assertEqual(len(lib.backup_index(self.scope)), 1)
+
+    def test_activation_failure_is_a_durable_write_fence(self):
+        lib = self._reopen()
+        with patch.object(lib, "open", side_effect=InputError("reopen failed")):
+            with self.assertRaisesRegex(InputError, "reopen failed"):
+                lib.migrate_mind(self.scope, confirm=True)
+        fresh = self._reopen()
+        self.assertEqual(fresh.layout(self.scope), "manifest")
+        self.assertEqual(fresh.journal(self.scope)[0]["state"], "switched")
+        with self.assertRaises(InputError):
+            fresh.capture(self.scope, "premature")
+        self.assertEqual(fresh.migrate_mind(self.scope, confirm=True)["journal"]["state"], "done")
+
+    def test_corrupt_published_archive_is_never_indexed_or_replaced(self):
+        with self.assertRaises(KeyboardInterrupt):
+            self._broken("renamed").migrate_mind(self.scope, confirm=True)
+        archive = Path(self.library.migration_plan(self.scope)["archive"])
+        archive.write_bytes(b"corrupt")
+        with self.assertRaises(InputError):
+            self._reopen().migrate_mind(self.scope, confirm=True)
+        self.assertEqual(archive.read_bytes(), b"corrupt")
+        self.assertEqual(self.library.backup_index(self.scope), [])
+        with self.assertRaises(InputError):
+            self.library.capture(self.scope, "premature")
+
+    def test_failed_archive_write_restarts_in_fresh_directory(self):
+        def fault(step):
+            if step == "archive-copy":
+                raise OSError(errno.ENOSPC, "No space")
+        self.library._migration_checkpoint = fault
+        with self.assertRaises(OSError):
+            self.library.migrate_mind(self.scope, confirm=True)
+        self.assertEqual(self.library.layout(self.scope), "legacy")
+        self.assertEqual(self.library.journal(self.scope)[0]["state"], "invalid")
+        # A cross-root rename would raise EXDEV. Both actual renames stay in M.
+        rename = os.rename
+        def same_device(a, b):
+            if Path(a).is_relative_to(self.mycelium) != Path(b).is_relative_to(self.mycelium):
+                raise OSError(errno.EXDEV, "cross-volume")
+            return rename(a, b)
+        with patch("os.rename", same_device):
+            self._reopen().migrate_mind(self.scope, confirm=True)
+        self.assertEqual(len(list(self.mycelium.glob(".migration-*"))), 1)
+
+    def test_mismatched_receipt_and_unsupported_schema_refused_before_copy(self):
+        with closing(sqlite3.connect(self.library.store_path(self.scope))) as db:
+            db.execute("PRAGMA user_version=42")
+            with self.assertRaisesRegex(InputError, "schema version"):
+                self.library.migrate_mind(self.scope, confirm=True)
+            db.execute("PRAGMA user_version=0")
+        with closing(sqlite3.connect(self.library.state_path(self.scope, "chat"))) as db, db:
+            db.execute("UPDATE outbox SET receipt='foreign'")
+        with self.assertRaisesRegex(InputError, "receipt"):
+            self.library.migrate_mind(self.scope, confirm=True)
+        self.assertEqual(self.library.journal(), [])
+
+    def test_replaced_target_is_never_adopted(self):
+        with self.assertRaises(KeyboardInterrupt):
+            self._broken("published").migrate_mind(self.scope, confirm=True)
+        target = Path(self.library.migration_plan(self.scope)["target"])
+        target.rename(target.with_suffix(".old"))
+        target.write_bytes(target.with_suffix(".old").read_bytes())
+        with self.assertRaises(InputError):
+            self._reopen().migrate_mind(self.scope, confirm=True)
+        self.assertEqual(self.library.layout(self.scope), "legacy")
+        self.assertEqual(self._counts(target)[0], 2)
+
+    def test_raw_sqlite_writer_cannot_commit_during_copy(self):
+        source = self.library.store_path(self.scope)
+        attempts = []
+        def try_write(step):
+            if step == "manifest":
+                with closing(sqlite3.connect(source, timeout=0)) as db:
+                    with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                        db.execute("UPDATE memories SET source='late'")
+                    attempts.append(step)
+        self.library._migration_checkpoint = try_write
+        self.library.migrate_mind(self.scope, confirm=True)
+        self.assertEqual(attempts, ["manifest"])
+
+    def test_capture_and_sealed_receipt_are_one_gate_interval(self):
+        from conversations import Conversations
+        chat = self.library.state_path(self.scope, "chat")
+        with closing(sqlite3.connect(chat)) as db, db:
+            db.execute("INSERT INTO outbox VALUES ('new','t','answer',2,'between','queued',NULL,NULL)")
+        committed, release = threading.Event(), threading.Event()
+        capture = self.library.capture
+
+        def pause(*args, **kwargs):
+            record = capture(*args, **kwargs)
+            committed.set()
+            release.wait(10)
+            return record
+
+        self.library.capture = pause
+        other = self._reopen()
+        worker = Conversations(self.library, self.root)
+        try:
+            self.assertTrue(committed.wait(10))
+            with ThreadPoolExecutor(1) as pool:
+                migration = pool.submit(other.migrate_mind, self.scope, confirm=True)
+                try:
+                    with self.assertRaises(TimeoutError):
+                        migration.result(timeout=.2)
+                    self.assertEqual(other.journal(self.scope), [])
+                finally:
+                    release.set()
+                result = migration.result(timeout=10)
+            with closing(sqlite3.connect(chat)) as db:
+                self.assertEqual(db.execute("SELECT state FROM outbox WHERE id='new'").fetchone()[0], "sealed")
+            self.assertEqual(self._counts(Path(result["archive"]))[0], 3)
+        finally:
+            release.set()
+            worker.close()
+
+    def test_catalog_journal_disagreement_cannot_fall_back_or_complete(self):
+        with self.assertRaises(KeyboardInterrupt):
+            self._broken("switched").migrate_mind(self.scope, confirm=True)
+        with closing(self.library._catalog_db()) as db, db:
+            db.execute("UPDATE storage_journal SET state='manifest'")
+        lib = self._reopen()
+        with self.assertRaises(InputError):
+            lib.migrate_mind(self.scope, confirm=True)
+        with self.assertRaises(InputError):
+            lib.capture(self.scope, "unsafe write")
+        self.assertEqual(lib.backup_index(self.scope), [])
 
     def test_migration_waits_for_a_writer_in_flight(self):
         # The barrier is a real lock, not a filesystem convention: a writer
