@@ -137,7 +137,6 @@ class RegistryHost(TestCase):
         self.plan.auth.status.return_value = {"planUsage": True, "account": {"id": "test-account"}}
         library = Library.__new__(Library)
         library.root, library.catalog, library.attachments = self.root, self.root / "catalog.sqlite3", {}
-        library._layouts = {}
         with closing(sqlite3.connect(library.catalog)) as db, db:
             ensure_catalog(db)
             for scope in (SCOPE, OTHER):
@@ -145,6 +144,7 @@ class RegistryHost(TestCase):
                 with closing(sqlite3.connect(self.root / f"{scope}.sqlite3")) as store, store:
                     store.execute("CREATE TABLE legacy(value)")
                     store.execute("INSERT INTO legacy VALUES (?)", (scope,))
+        library._bind_storage()
         library.start_personal_ai("Test", source_id=SCOPE)
         library.memory_access = MemoryAccess(library.catalog)
 

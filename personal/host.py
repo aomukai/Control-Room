@@ -396,7 +396,8 @@ class Handler(BaseHTTPRequestHandler):
         """The managed runtime-file inventory (contract §8.3)."""
         live, resumable, blocked = self.runtime_scope()
         return {"items": cleanup.runtime_inventory(
-            self.server.library.root, live=live, resumable=resumable, blocked=blocked)}
+            self.server.library.root, live=live, resumable=resumable,
+            blocked=blocked or "Runtime deletion is suspended pending safety checks.")}
 
     def mercury_settings(self, action):
         """Bridge to Mercury's settings API through its loopback tool proxy.
@@ -627,21 +628,7 @@ class Handler(BaseHTTPRequestHandler):
                 return True
             if self.command != "DELETE":
                 raise KeyError(path)
-            data = self.body(("items",), ("confirm",))
-            if data.get("confirm") is not True:
-                raise InputError("Confirm the deletion before removing runtime files.")
-            items = data["items"]
-            if not isinstance(items, list) or not items or not all(
-                    isinstance(item, str) and item for item in items):
-                raise InputError("Name the runtime items to delete.")
-            live, resumable, _blocked = self.runtime_scope()
-            try:
-                removed = cleanup.delete_runtime_items(
-                    library.root, items, live=live, resumable=resumable)
-            except ValueError as error:
-                raise InputError(str(error)) from error
-            self.json(200, {"removed": removed, "runtime": self.runtime_payload()})
-            return True
+            raise InputError("Runtime deletion disabled pending storage safety phase 4.")
         presets = self.server.presets
         processing = PROCESSING_ROUTE.fullmatch(path)
         if processing:
@@ -1439,9 +1426,10 @@ def main():
     try:
         library = Library(args.data_root, args.mycelium_source, args.attach, args.mycelium_root)
         workspaces = Workspaces(
-            args.workspace, protected_roots=[library.root, args.mycelium_source],
+            args.workspace, protected_roots=library.protected_roots(),
             store=library.root / "workspaces.json",
         )
+        library.bind_workspaces(workspaces)
         server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     except (ImportError, OSError, sqlite3.Error, ValueError) as error:
         parser.exit(1, f"Startup failed. {error}\n")
@@ -1491,9 +1479,8 @@ def main():
         scheduler = DreamScheduler(library.root, work.run, work.busy)
         setattr(server, "dream_work", work)
         setattr(server, "dream_scheduler", scheduler)
-        from backup_scheduler import BackupScheduler
-        backup_scheduler = BackupScheduler(library, library.root)
-        setattr(server, "backup_scheduler", backup_scheduler)
+        # Automatic sweeps stay offline until phase 3 verifies retention and ownership.
+        server.backup_scheduler = None
         mind = library.personal_ai()
         label = mind["name"] if mind else "Your personal AI"
         if args.service:
@@ -1506,7 +1493,6 @@ def main():
             pass
         finally:
             try:
-                backup_scheduler.close()
                 scheduler.close()
                 server.agents.close()
             finally:

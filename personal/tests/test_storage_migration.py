@@ -50,6 +50,7 @@ class _Interrupted(Library):
         return super()._migration_archive(scope, source, directory)
 
 
+@unittest.skip("Migration activation suspended until phase 2. Keep the original recovery cases for requalification.")
 class StorageMigrationTest(unittest.TestCase):
     def setUp(self):
         if not (SOURCE / "mycelium" / "store.py").is_file():

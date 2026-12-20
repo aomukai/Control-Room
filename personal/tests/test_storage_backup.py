@@ -126,6 +126,7 @@ class StorageBackupTest(unittest.TestCase):
         self.assertEqual([item.name for item in self._destination(torn).iterdir()],
                          [Path(good["path"]).name])
 
+    @unittest.skip("Destructive operation suspended until phase 3 requalification.")
     def test_retention_keeps_newest_verified_and_never_the_last(self):
         self.library.set_backup_policy(retention=3)
         destination = self._destination()
@@ -196,6 +197,7 @@ class StorageBackupTest(unittest.TestCase):
         self.assertTrue((self.root / "backup_scheduler.json").is_file())
         self.assertEqual(len(self.library.backup_index(self.scope)), 1)
 
+    @unittest.skip("Destructive operation suspended until phase 3 requalification.")
     def test_restored_archive_opens_and_recalls(self):
         first = self.library.backup_mind(self.scope)
         self.library.capture(self.scope, "a fact added after the backup", operation_id="after-op")

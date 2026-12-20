@@ -116,6 +116,7 @@ class Workspaces:
         self.roots = {}
         self.lock = RLock()
         self.protected_roots = tuple(protected_roots)
+        self.mount_sources = set()
         self.store = Path(store) if store is not None else None
         for raw in [*paths, *self._load()]:
             try:
@@ -166,6 +167,26 @@ class Workspaces:
         finally:
             if file_path is not None:
                 Path(file_path).unlink(missing_ok=True)
+
+    def protect(self, paths, *, dry_run=False):
+        """Reserve live, archive and backup trees atomically with new grants."""
+        with self.lock:
+            protected = tuple(Path(path).resolve() for path in paths)
+            for path in self.mount_sources.union(path for path, _, _ in self.roots.values()):
+                if any(path.is_relative_to(base) or base.is_relative_to(path) for base in protected):
+                    raise InputError("Storage cannot overlap an existing workspace grant.")
+            if not dry_run:
+                self.protected_roots = tuple(dict.fromkeys((*self.protected_roots, *protected)))
+
+    def reserve_mounts(self, sources):
+        """Keep granted mount sources reserved until all host sessions end."""
+        with self.lock:
+            paths = {Path(raw).expanduser().resolve() for raw in sources}
+            for path in paths:
+                if any(path.is_relative_to(base) or Path(base).is_relative_to(path)
+                       for base in self.protected_roots):
+                    raise InputError("An agent mount cannot overlap protected storage.")
+            self.mount_sources.update(paths)
 
     def _grant(self, raw):
         path, dev, ino = resolve_root(raw, self.protected_roots)

@@ -9,7 +9,8 @@ from memories import InputError, checked_database
 
 
 class MemoryAccess:
-    def __init__(self, catalog):
+    def __init__(self, catalog, *, connect=None):
+        self._connect = connect or (lambda: sqlite3.connect(checked_database(catalog)))
         self.catalog = catalog
         self._lock = threading.RLock()
         self._temporary = {}
@@ -20,7 +21,7 @@ class MemoryAccess:
 
     @contextmanager
     def _db(self):
-        with closing(sqlite3.connect(checked_database(self.catalog))) as db, db:
+        with closing(self._connect()) as db, db:
             yield db
 
     def remembered(self, card_id, destination):

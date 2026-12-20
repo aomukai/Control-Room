@@ -2,11 +2,6 @@
 
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
-import sys
-if sys.platform == "win32":
-    import msvcrt
-else:
-    import fcntl
 import hashlib
 import json
 from pathlib import Path
@@ -17,7 +12,8 @@ from uuid import uuid4
 
 from chatgpt_plan import MODEL, last_compaction
 from memory_processing import JOB_STATE, SCHEMA as PROCESSING_SCHEMA, migrate as migrate_processing
-from memories import InputError, checked_database, clean_text, MAX_MESSAGE_BYTES
+from memories import InputError, clean_text, MAX_MESSAGE_BYTES
+from storage_authority import HostLease
 from native_runtime import CONVERSATION_PROFILE
 
 ID = r"[0-9a-f]{32}"
@@ -362,20 +358,7 @@ class Conversations:
         self.plan = plan
         self.memory_processing = None
         self.presets = None
-        self.lock = open(checked_database(self.root / "personal-host.lock"), "a+b")
-        try:
-            if sys.platform == "win32":
-                self.lock.seek(0, 2)
-                if self.lock.tell() == 0:
-                    self.lock.write(b"\0")
-                    self.lock.flush()
-                self.lock.seek(0)
-                msvcrt.locking(self.lock.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except (BlockingIOError, OSError):
-            self.lock.close()
-            raise ValueError("Control Room is already using this data directory.") from None
+        self.lock = HostLease(self.root)
         self.stopping = threading.Event()
         self.wake = threading.Event()
         self.recovery_lock = threading.Lock()

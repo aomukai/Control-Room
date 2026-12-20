@@ -133,7 +133,7 @@
     const actions = document.createElement("div");
     actions.className = "actions";
     if (!mind.active) actions.append(action("Make active", () => switchMind(mind)));
-    if (mind.layout !== "manifest") actions.append(action("Migrate…", () => migrate(mind)));
+    if (mind.layout !== "manifest") actions.append(line("Migration is temporarily disabled."));
     actions.append(action("Copy path", () => copyPath(mind.path)));
     item.append(actions);
     return item;
@@ -222,14 +222,15 @@
     const notes = [policy.external
       ? "Archives go to the folder you chose."
       : "Archives go to the Mycelium directory's backups folder."];
-    notes.push(`Latest ${policy.retention} verified archives are kept per mind.`);
+    if (backups.manualOnly) notes.push("Only manual backups are available. Scheduling, retention and restore are suspended.");
+    else notes.push(`Latest ${policy.retention} verified archives are kept per mind.`);
     notes.push(`Next sweep: ${schedule && schedule.nextDue ? stamp(schedule.nextDue) : "not scheduled"}.`);
     if (schedule && schedule.lastError) notes.push(`Last error: ${schedule.lastError}`);
     status("backup-policy", notes.join(" "), Boolean(schedule && schedule.lastError));
-    element("backup-minds").replaceChildren(...(backups.minds || []).map(backupRow));
+    element("backup-minds").replaceChildren(...(backups.minds || []).map((mind) => backupRow(mind, backups.manualOnly)));
   }
 
-  function backupRow(mind) {
+  function backupRow(mind, manualOnly) {
     const item = row();
     item.append(heading(mind.name || "(unnamed)", [
       mind.verified ? [`${mind.verified} verified`, ""] : ["No verified archive", "is-warning"],
@@ -248,7 +249,8 @@
         option.textContent = `${stamp(archive.created)} · ${amount(archive.bytes)}`;
         picker.append(option);
       }
-      actions.append(picker, action("Restore…", () => restoreArchive(mind, picker.value)));
+      actions.append(picker);
+      if (!manualOnly) actions.append(action("Restore…", () => restoreArchive(mind, picker.value)));
     }
     actions.append(action("Back up now", (button) => backupMind(mind, button)));
     item.append(actions);

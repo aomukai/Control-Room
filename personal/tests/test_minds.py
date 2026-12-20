@@ -64,36 +64,21 @@ class MindsTest(unittest.TestCase):
         self.assertEqual(self.library.personal_ai()["id"], work["id"])
         self.assertEqual(self.library.switch_mind(self.scope)["id"], self.scope)
 
-    def test_scan_and_restore_unregistered_store(self):
+    def test_lost_binding_cannot_be_reassigned(self):
         beta = self.library.add_mind("Beta")
         self._drop_identity(beta["id"])
-        anomalies = self.library.scan_anomalies()
-        found = next(item for item in anomalies if item["id"] == beta["id"])
-        self.assertEqual(found["kind"], "unregistered")
-        self.assertTrue(found["hasStore"])
-        restored = self.library.restore_mind(beta["id"], "Beta Restored")
-        self.assertEqual(restored["identity"]["name"], "Beta Restored")
+        with self.assertRaises(InputError):
+            self.library.restore_mind(beta["id"], "Beta Restored")
         self.assertEqual(self.library.personal_ai()["id"], self.scope)
-        self.assertNotIn(beta["id"], [item["id"] for item in self.library.scan_anomalies()])
 
-    def test_orphan_store_is_detected_and_deleted(self):
+    def test_orphan_store_is_detected_and_preserved(self):
         orphan = "a" * 32
         shutil.copyfile(self.root / f"{self.scope}.sqlite3", self.root / f"{orphan}.sqlite3")
         anomalies = self.library.scan_anomalies()
         self.assertIn((orphan, "orphan"), [(item["id"], item["kind"]) for item in anomalies])
-        self.library.delete_anomaly(orphan)
-        self.assertFalse((self.root / f"{orphan}.sqlite3").exists())
-
-    def test_delete_unregistered_store_cleans_files_and_row(self):
-        beta = self.library.add_mind("Beta")
-        self._drop_identity(beta["id"])
-        self.assertTrue((self.root / f"{beta['id']}.sqlite3").is_file())
-        self.library.delete_anomaly(beta["id"])
-        self.assertFalse((self.root / f"{beta['id']}.sqlite3").exists())
-        self.assertEqual([item for item in self.library.scan_anomalies() if item["id"] == beta["id"]], [])
-        with closing(sqlite3.connect(self.library.catalog)) as db:
-            self.assertIsNone(db.execute("SELECT 1 FROM mycelia WHERE id=?", (beta["id"],)).fetchone())
-
+        with self.assertRaises(InputError):
+            self.library.delete_anomaly(orphan)
+        self.assertTrue((self.root / f"{orphan}.sqlite3").exists())
 
     def test_manifest_layout_and_display_only_rename(self):
         # Acceptance 1: minds created before M is configured stay legacy; a mind
@@ -145,10 +130,7 @@ class MindsTest(unittest.TestCase):
         with self.assertRaises(InputError):
             library.add_mind(" alpha ")
 
-    def test_fresh_data_root_adopts_manifest_minds(self):
-        # Acceptance 2: a fresh data root pointed at a copy of M discovers both
-        # minds by manifest, keeps their ids, binds exactly one active mind and
-        # never mixes their stores.
+    def test_fresh_data_root_previews_without_adoption(self):
         library = Library(self.root, SOURCE, mycelium_root=self.mycelium)
         first = library.add_mind("First")
         second = library.add_mind("Second")
@@ -159,20 +141,16 @@ class MindsTest(unittest.TestCase):
         shutil.copytree(self.mycelium, copy)
         fresh = Library(Path(self._tmp.name) / "fresh", SOURCE, mycelium_root=copy)
 
-        adopted = fresh.minds()
-        self.assertEqual({item["id"] for item in adopted}, {first["id"], second["id"]})
-        self.assertEqual({item["identity"]["name"] for item in adopted}, {"First", "Second"})
-        for item in adopted:
-            self.assertEqual(item["layout"], "manifest")
-            self.assertEqual(Path(item["path"]).parent.parent, copy)
-        self.assertEqual(sorted(item["memoryCount"] for item in adopted), [0, 1])
-        self.assertEqual([item["id"] for item in adopted if item["active"]], [first["id"]])
-        self.assertEqual(fresh.personal_ai()["id"], first["id"])
-        with closing(sqlite3.connect(fresh.catalog)) as db:
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM personal_ai").fetchone()[0], 1)
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM identity_bindings").fetchone()[0], 2)
-        self.assertEqual(fresh.capture(first["id"], "second memory", operation_id="op-fresh")["text"],
-                         "second memory")
+        candidates = fresh.discover_minds()
+        self.assertEqual({item["id"] for item in candidates}, {first["id"], second["id"]})
+        self.assertEqual({item["identity"]["id"] for item in candidates},
+                         {first["identity"]["id"], second["identity"]["id"]})
+        self.assertEqual(fresh.minds(), [])
+        self.assertIsNone(fresh.personal_ai())
+        with self.assertRaises(KeyError):
+            fresh.capture(first["id"], "second memory", operation_id="op-fresh")
+        with self.assertRaises(InputError):
+            fresh.start_personal_ai("Replacement")
 
         # A store copied in without a manifest is an orphan with no name.
         orphan = "b" * 32
@@ -254,7 +232,7 @@ class MindsTest(unittest.TestCase):
 
         # A different filesystem is recorded as a different volume.
         shm = Path("/dev/shm")
-        if shm.is_dir() and shm.stat().st_dev != self.root.stat().st_dev:
+        if not os.environ.get("CONTROL_ROOM_TEST_SINGLE_VOLUME") and shm.is_dir() and shm.stat().st_dev != self.root.stat().st_dev:
             with tempfile.TemporaryDirectory(dir=shm) as shm_dir:
                 other = Path(shm_dir) / "mycelium"
                 other.mkdir(mode=0o700)

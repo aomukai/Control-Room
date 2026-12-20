@@ -468,7 +468,6 @@ class RenameMindTest(unittest.TestCase):
         self.identity = "b" * 32
         self.library = Library.__new__(Library)
         self.library.catalog = self.root / "control-room.sqlite3"
-        self.library._layouts = {}
         with closing(sqlite3.connect(self.library.catalog)) as db, db:
             ensure_catalog(db)
             db.execute("INSERT INTO mycelia (id,name,normalized_name) VALUES (?,?,?)", (self.scope, "Vestia", "vestia"))
@@ -478,6 +477,8 @@ class RenameMindTest(unittest.TestCase):
         # The mind's memory store, whose bytes the rename must not touch.
         self.store = self.root / f"{self.scope}.sqlite3"
         self.store.write_bytes(b"memories")
+        self.library.root = self.root
+        self.library._bind_storage()
 
     def test_rename_personal_ai_preserves_identity_and_mycelium(self):
         before = self.library.personal_ai()
@@ -508,6 +509,8 @@ class RenameMindTest(unittest.TestCase):
         with closing(sqlite3.connect(empty.catalog)) as db, db:
             db.execute("DELETE FROM personal_ai")
         with self.assertRaises(InputError):
+            empty.root = self.root
+            empty._bind_storage()
             empty.rename_personal_ai("Vesta")
 
 

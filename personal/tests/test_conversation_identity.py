@@ -219,7 +219,6 @@ class ConversationIdentity(TestCase):
         self.cards = CorePresets(root, None, None, self.providers)
         library = Library.__new__(Library)
         library.root, library.catalog, library.attachments = root, root / 'catalog.sqlite3', {}
-        library._layouts = {}
         with closing(sqlite3.connect(library.catalog)) as db, db:
             ensure_catalog(db)
             for scope in (SCOPE, OTHER):
@@ -227,6 +226,7 @@ class ConversationIdentity(TestCase):
                 with closing(sqlite3.connect(root / f'{scope}.sqlite3')) as store, store:
                     store.execute('CREATE TABLE legacy(value)')
                     store.execute('INSERT INTO legacy VALUES (?)', (scope,))
+        library._bind_storage()
         library.start_personal_ai('Test', source_id=SCOPE)
         library.memory_access = MemoryAccess(library.catalog)
         chats = Conversations(library, root)

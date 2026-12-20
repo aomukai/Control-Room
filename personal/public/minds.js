@@ -21,6 +21,7 @@
     orphan: "Memory store file on disk with no catalog entry",
     missing: "Registered mind, but its memory file is missing",
     invalid: "File could not be opened as a memory store",
+    volume: "Storage or identity unavailable. Reconnect the original storage or review the binding.",
   };
   const createdFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "long" });
 
@@ -157,10 +158,9 @@
       const meta = `${anomalyLabels[anomaly.kind] || anomaly.kind} · ${anomaly.id}`;
       const actions = document.createElement("div");
       actions.className = "mind-item-actions";
-      actions.append(
-        actionButton("Restore", () => openRestore(anomaly)),
-        actionButton("Delete", () => deleteAnomaly(anomaly)),
-      );
+      if (anomaly.kind === "unregistered" && anomaly.hasStore) {
+        actions.append(actionButton("Restore", () => openRestore(anomaly)));
+      }
       item.append(itemInfo(name, meta), actions);
       list.append(item);
     }

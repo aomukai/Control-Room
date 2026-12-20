@@ -24,6 +24,8 @@ import shutil
 import stat
 import sys
 
+from storage_authority import reserve_mounts
+
 # The legacy/global extra-mounts list is deployment configuration, not code. It
 # is read from a JSON file next to this module (or the path named by the
 # environment variable) and is the ultimate fallback for runtimes that name no
@@ -181,6 +183,7 @@ def sandbox_command(profile, workspace, command, target, *, settings=(),
     if workspace_id is None and workspace:
         workspace_id = workspace_id_for(workspace)
     mounts, environment = resolve_mounts(workspace_id, data_root=data_root)
+    reserve_mounts(data_root, mounts)
     # Profile identity follows the visible conversation across fresh runtime
     # threads. Resolve the link *inside* the sandbox, never bind a nested
     # agent-writable path from the host. Non-workspace jobs stay ephemeral.
@@ -232,6 +235,7 @@ class NativeLaunch(ExitStack):
         self.profile = Path(profile)
         self.cwd = str(workspace)
         mounts, self.environment = resolve_mounts(workspace_id or workspace_id_for(workspace), data_root=data_root)
+        reserve_mounts(data_root, mounts)
         # Toolchain aliases translate path arguments and environment values only.
         # Native execution never creates mount points or modifies system paths.
         self.paths = {target: str(Path(source).resolve(strict=True)) for source, target, _ in mounts}

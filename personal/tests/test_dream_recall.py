@@ -3,7 +3,6 @@ from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
-import threading
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
@@ -35,14 +34,13 @@ class Inspection(TestCase):
         root = Path(tmp.name)
         lib = self.lib = Library.__new__(Library)
         lib.root, lib.catalog, lib.attachments = root, root/'catalog.sqlite3', {}
-        lib._layouts = {}
-        lib._gates, lib._gates_lock = {}, threading.Lock()
         lib.store_type, lib.cell_bytes = Cells, 256
         with closing(sqlite3.connect(lib.catalog)) as db, db:
             ensure_catalog(db)
             for scope in (ACTIVE, OTHER):
                 db.execute('INSERT INTO mycelia (id,name,normalized_name) VALUES (?,?,?)', (scope, scope, scope))
                 self.populate(scope, TEXT if scope == ACTIVE else 'private'*800)
+        lib._bind_storage()
         lib.start_personal_ai('Test', source_id=ACTIVE)
         self.access = MemoryAccess(lib.catalog)
         self.access.choose('one', 'cloud', 'allow', True)
