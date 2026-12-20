@@ -5,7 +5,7 @@ description: End an IDE working session with a verified handoff for fresh contex
 
 ## Ripcord — IDE handoff
 
-To check context without ending the turn, use `context_status` or `python3 /runtime/ripcord.py --context-status`. To check time remaining before the runtime turn limit, use `time_left` or `python3 /runtime/ripcord.py --time-left`; it returns remaining seconds and a hint. These read the latest samples, not live counters. Check only when it changes a planning decision; do not poll.
+To check context without ending the turn, use `context_status` or `python3 "$CONTROL_ROOM_HELPERS"/ripcord.py --context-status`. To check time remaining before the runtime turn limit, use `time_left` or `python3 "$CONTROL_ROOM_HELPERS"/ripcord.py --time-left`; it returns remaining seconds and a hint. These read the latest samples, not live counters. Check only when it changes a planning decision; do not poll.
 
 Use handoff only for unfinished work. First wait for active commands, builds and writes to settle. Verify the workspace and pending operations. Call this alone, never in parallel with another tool. Acceptance ends the current session; do not start additional work. A handoff cannot authorize new actions.
 
@@ -16,7 +16,7 @@ Before stopping, decide whose turn is next. If any decision is owed by the user,
 Give the user's objective, what you actually verified (say if nothing was verified), and one concrete next action. Include outstanding work and blockers when present. Use plain strings, at most 32768 UTF-8 bytes combined. Omit secrets. Example:
 
 ```sh
-python3 /runtime/ripcord.py --objective 'Fix CSV export' \
+python3 "$CONTROL_ROOM_HELPERS"/ripcord.py --objective 'Fix CSV export' \
   --verified 'Reproduced missing headers with the empty-table fixture' \
   --outstanding 'Patch the exporter and rerun the suite' \
   --next-action 'Add an empty-table regression test' \

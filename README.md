@@ -21,7 +21,7 @@ setup.bat
 run.bat
 ```
 
-`setup.bat` creates a Python virtual environment and installs the Python and npm dependencies (it needs Python 3.10+ and Node.js on `PATH`). `run.bat` starts the server the same way `run.sh` does. Native agent runtimes use Linux Bubblewrap and are Linux-only; the chat, memory and IDE surfaces work on Windows.
+`setup.bat` creates a Python virtual environment and installs the Python and npm dependencies (it needs Python 3.10+ and Node.js on `PATH`). `run.bat` starts the server the same way `run.sh` does. Agent runtimes are Linux-only and use Bubblewrap by default; the chat, memory and IDE surfaces work on Windows.
 
 Choose **Start a mind**, give it a name, and choose its conversation core. You can enable background memory writing during setup or later in Settings. The IDE can use the conversation core when it supports coding, or you can choose a separate coding card. If you’re upgrading an installation that already has saved memory stores, choose which one to keep using, or explicitly start with empty memory. Setup runs once. Other historical stores stay on disk and outside the running mind. The Laboratory is a separate project.
 
@@ -45,6 +45,16 @@ To keep the website available from a bookmark, install the service under your Li
 The open command pairs your browser. To print a private pairing link instead, use `./service.py open --print`. After the redirect, bookmark the address in the location bar. The default is [your local website](http://127.0.0.1:8765/). The service starts with your user session and keeps the paired browser valid across server restarts. For a new browser profile or after clearing cookies, run `./service.py open` again. Chats, editor tabs and the workbench use the same website. The top sidebar button switches between the chat/workbench surface and the IDE.
 
 Repeat `--workspace` for additional folders. The Monaco editor supports UTF-8 files, tabs, filename search and revision-checked saves. A workspace grant permits editing that folder. Keep personal memory data and research infrastructure outside granted workspaces.
+
+## IDE execution on Linux
+
+**IDE sandbox** starts on. Bubblewrap confines the runtime to its profile, workspace and configured mounts. A failed sandbox launch stops the turn. Workbench, restricted conversations, workspace-less turns and background memory workers always require confinement.
+
+Turning **IDE sandbox** off requires confirmation, including after upgrading from an older installation with sandboxing disabled. The choice persists across restarts and applies to new writable IDE turns across all granted workspaces. Running turns keep their current access. Automatic continuations cannot gain native execution or automatic approval.
+
+**Native agents run with your user account’s access.** They can change files outside the workspace, access private memories and credentials, start processes and use the network. A separate conversation home keeps runtime state organized but provides no security boundary. Memory consent still governs Control Room’s recall tools. Native processes can read files directly. Codex must accept full access. Other CLIs may impose their own restrictions. **Auto-approve** controls runtime approval requests independently. Even with it off, a CLI may run commands without asking.
+
+Native launches use the real workspace and set `TMPDIR` to the conversation scratch directory. Literal `/tmp` is shared. Control Room translates declared runtime paths in launch arguments and toolchain environment settings. Custom scripts and configuration files must use host paths. Profile settings are private per-launch copies. Changes to these copies, including credential refreshes, are not written back to the originals. An occupied settings destination stops startup to protect existing files.
 
 ## Core cards and memory
 
@@ -99,7 +109,7 @@ To import a ChatGPT.com conversation, use **Import a ChatGPT conversation** in W
 
 ## Installation and recovery
 
-For the Linux source bundle, download the [latest release](https://github.com/aomukai/Control-Room/releases/latest), unpack the archive and run `./setup.sh`, then `./run.sh`. For Windows, download the `-windows.zip` bundle and run `setup.bat` once (installs the Python and npm dependencies), then `run.bat`. Setup needs Python 3.10+ with venv, Node.js and npm, and network access to install the Python and JavaScript dependencies. The bundle includes the website, web server, remote worker and Mycelium CPU reader/writer. Install your chosen model runtime separately. Native agents on Linux require Bubblewrap. Use the service command above to keep the site running after login.
+For the Linux source bundle, download the [latest release](https://github.com/aomukai/Control-Room/releases/latest), unpack the archive and run `./setup.sh`, then `./run.sh`. For Windows, download the `-windows.zip` bundle and run `setup.bat` once (installs the Python and npm dependencies), then `run.bat`. Setup needs Python 3.10+ with venv, Node.js and npm, and network access to install the Python and JavaScript dependencies. The bundle includes the website, web server, remote worker and Mycelium CPU reader/writer. Install your chosen model runtime separately. Confined agents on Linux require Bubblewrap. Use the service command above to keep the site running after login.
 
 To build a bundle from a development checkout, run:
 
@@ -109,7 +119,7 @@ python3 tools/package.py --mycelium-source /path/to/Mycelium control-room.tar.gz
 
 The [Mycelium AI Memory Research](https://github.com/aomukai/Mycelium-AI-Memory-Research) repository documents the original research implementation. It is not a dependency of Control Room. Control Room ships with its own, newer Mycelium implementation. Do not install the research repository when setting up Control Room.
 
-Release bundles already include the Mycelium CPU Store under `dependencies/mycelium/`. To run or build from a development checkout that lacks that folder, you need a compatible development Mycelium CPU Store checkout separate from the old research repository; pass it with `--mycelium-source` or `CONTROL_ROOM_MYCELIUM_SOURCE`. The launcher also checks a sibling `Mycelium/`, `~/Ninereeds/Mycelium` or, on Windows, `%USERPROFILE%\Ninereeds\Mycelium`. Do not clone Mycelium AI Memory Research for this. Use Python 3.10+ (Linux or Windows), NumPy and local Monaco assets; Linux native agents additionally require Bubblewrap. `CONTROL_ROOM_PYTHON` selects an interpreter.
+Release bundles already include the Mycelium CPU Store under `dependencies/mycelium/`. To run or build from a development checkout that lacks that folder, you need a compatible development Mycelium CPU Store checkout separate from the old research repository; pass it with `--mycelium-source` or `CONTROL_ROOM_MYCELIUM_SOURCE`. The launcher also checks a sibling `Mycelium/`, `~/Ninereeds/Mycelium` or, on Windows, `%USERPROFILE%\Ninereeds\Mycelium`. Do not clone Mycelium AI Memory Research for this. Use Python 3.10+ (Linux or Windows), NumPy and local Monaco assets; confined Linux agents additionally require Bubblewrap. `CONTROL_ROOM_PYTHON` selects an interpreter.
 
 From a fresh checkout, install the editor assets and the pinned Oh My Pi Workbench SDK. The SDK runs under Bun 1.4.4 or later. The standalone Linux `omp` executable also supplies Bun.
 

@@ -6,7 +6,7 @@ MARKER = "[MYCELIUM_CHECKPOINT]"
 MAX_CHECKPOINT_BYTES = 36 * 1024
 REQUEST = ("Control Room requests a handover now. Do not start more ordinary work. "
            "Settle outstanding operations; then call the ripcord skill as your only action. "
-           "Use the ripcord tool or python3 /runtime/ripcord.py with structured working state, not a summary. "
+           "Use the ripcord tool or python3 \"$CONTROL_ROOM_HELPERS\"/ripcord.py with structured working state, not a summary. "
            "Any last words? If you need user decisions, even if already asked, include the actual questions "
            "in ask_user (--ask-user) to pause. Otherwise use continuation=resume (--continuation resume). "
            "A prose response does not trigger rollover. Never include secrets.")
@@ -50,5 +50,5 @@ def instruction(level, used, size):
     }[level]
     prefix = f"Context {used}/{size}. Safety buffer starts at {3*size//4}. {choice} "
     return prefix + (REQUEST if level == 3 else
-                     "Estimate remaining work. Optional snapshots: context_status, time_left or python3 /runtime/ripcord.py --context-status/--time-left. "
+                     "Estimate remaining work. Optional snapshots: context_status, time_left or python3 \"$CONTROL_ROOM_HELPERS\"/ripcord.py --context-status/--time-left. "
                      "At a natural cutoff use the ripcord skill, not a prose checkpoint.")

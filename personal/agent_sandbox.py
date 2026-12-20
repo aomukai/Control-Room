@@ -15,11 +15,13 @@ the config is read from a host path *outside* the workspace -- a file inside the
 workspace would let a sandboxed agent grant itself mounts on a later turn.
 """
 
+from contextlib import ExitStack
 import json
 import os
 from hashlib import sha256
 from pathlib import Path
 import shutil
+import stat
 import sys
 
 # The legacy/global extra-mounts list is deployment configuration, not code. It
@@ -172,15 +174,12 @@ def resolve_mounts(workspace_id=None, *, data_root=None, path=None):
 
 
 def sandbox_command(profile, workspace, command, target, *, settings=(),
-                    workspace_id=None, data_root=None, confined=None, readonly=False):
+                    workspace_id=None, data_root=None, readonly=False):
     bwrap = shutil.which("bwrap")
     if sys.platform != "linux" or not bwrap:
-        raise RuntimeError("Local agent runtimes require Linux Bubblewrap.")
+        raise RuntimeError("Confined agent runtimes require Linux Bubblewrap.")
     if workspace_id is None and workspace:
         workspace_id = workspace_id_for(workspace)
-    if confined is None:
-        from yolo import sandbox_enabled
-        confined = sandbox_enabled(data_root)
     mounts, environment = resolve_mounts(workspace_id, data_root=data_root)
     # Profile identity follows the visible conversation across fresh runtime
     # threads. Resolve the link *inside* the sandbox, never bind a nested
@@ -192,28 +191,13 @@ def sandbox_command(profile, workspace, command, target, *, settings=(),
         if scratch.is_symlink():
             raise RuntimeError("Unsafe IDE scratch directory.")
         temp = ["--symlink", "/profile/ide-tmp", "/tmp"]
-    if confined:
-        args = [bwrap, "--unshare-all", "--share-net", "--die-with-parent",
-                "--new-session", "--cap-drop", "ALL", "--proc", "/proc", "--dev", "/dev", *temp]
-        for directory in ("/usr/bin", "/usr/lib", "/usr/lib64", "/usr/share", "/etc/ssl",
-                          "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"):
-            args.extend(("--ro-bind-try", directory, directory))
-        for name in ("bin", "lib", "lib64"):
-            args.extend(("--symlink", f"usr/{name}", f"/{name}"))
-    else:
-        # Unconfined (trusted) mode: the host's process/network namespaces are
-        # shared (so a server the agent starts is the *real* host server) and
-        # the operator's whole home is mounted read-write, so every repo, key
-        # and data file is reachable at its real path. The read-only system
-        # trees are the same set the confined profile binds.
-        args = [bwrap, "--unshare-user", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
-                "--proc", "/proc", "--dev", "/dev", *temp]
-        for directory in ("/usr/bin", "/usr/lib", "/usr/lib64", "/usr/share",
-                          "/etc/ssl", "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"):
-            args.extend(("--ro-bind-try", directory, directory))
-        for name in ("bin", "lib", "lib64"):
-            args.extend(("--symlink", f"usr/{name}", f"/{name}"))
-        args.extend(("--bind", "/home", "/home"))
+    args = [bwrap, "--unshare-all", "--share-net", "--die-with-parent",
+            "--new-session", "--cap-drop", "ALL", "--proc", "/proc", "--dev", "/dev", *temp]
+    for directory in ("/usr/bin", "/usr/lib", "/usr/lib64", "/usr/share", "/etc/ssl",
+                      "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"):
+        args.extend(("--ro-bind-try", directory, directory))
+    for name in ("bin", "lib", "lib64"):
+        args.extend(("--symlink", f"usr/{name}", f"/{name}"))
     args.extend(("--bind", str(profile), "/profile"))
     if workspace:
         # A read-only grant binds the workspace read-only: the boundary, not
@@ -226,8 +210,109 @@ def sandbox_command(profile, workspace, command, target, *, settings=(),
     # Declared extra mounts for this workspace. Read-only unless the config
     # explicitly asks for a writable mount.
     for source, destination, mode in mounts:
-        args.extend(("--bind" if mode == "rw" else "--ro-bind", source, destination))
+        args.extend(("--bind" if mode == "rw" and not readonly else "--ro-bind", source, destination))
     for key, value in environment.items():
         args.extend(("--setenv", key, value))
     args.extend(("--ro-bind", str(Path(command).resolve(strict=True)), target, "--chdir", "/workspace", "--", target))
     return args
+
+
+def native_allowed(settings, profile, workspace, previous):
+    """Called after host workspace and checkpoint validation. Recovery defaults to confined."""
+    return (sys.platform == "linux" and profile == "ide" and bool(workspace)
+            and os.access(workspace, os.W_OK | os.X_OK) and settings["sandbox"] is False
+            and (previous is None or previous.native))
+
+
+class NativeLaunch(ExitStack):
+    """Translate declared runtime resources and own temporary profile files for one process."""
+
+    def __init__(self, profile, workspace, settings, *, workspace_id=None, data_root=None):
+        super().__init__()
+        self.profile = Path(profile)
+        self.cwd = str(workspace)
+        mounts, self.environment = resolve_mounts(workspace_id or workspace_id_for(workspace), data_root=data_root)
+        # Toolchain aliases translate path arguments and environment values only.
+        # Native execution never creates mount points or modifies system paths.
+        self.paths = {target: str(Path(source).resolve(strict=True)) for source, target, _ in mounts}
+        self.paths.update({"/workspace": self.cwd, "/profile": str(profile)})
+        self.settings = []
+        for source, target in settings:
+            if target.startswith("/profile/"):
+                self.settings.append((Path(source), Path(target).relative_to("/profile")))
+            else:
+                self.paths[target] = str(Path(source).resolve(strict=True))
+
+    def argument(self, value):
+        option, equal, operand = value.partition("=")
+        if equal and option.startswith("-"):
+            return option + equal + self.path(operand)
+        return self.path(value)
+
+    def path(self, value):
+        if not value.startswith("/"):
+            return value
+        path = Path(value)
+        for prefix in (path, *path.parents):
+            if str(prefix) in self.paths:
+                suffix = path.relative_to(prefix)
+                if ".." in suffix.parts:
+                    raise ValueError("Invalid runtime resource path.")
+                return str(Path(self.paths[str(prefix)]) / suffix)
+        if path.parts[1:2] in (("runtime",), ("agent",), ("codex",)):
+            raise ValueError("Missing native runtime resource.")
+        return value
+
+    def prepare(self, env):
+        if not self.cwd or Path(self.cwd).resolve(strict=True) != Path(self.cwd):
+            raise ValueError("Native execution requires a canonical workspace.")
+        if self.profile.resolve(strict=True) != self.profile:
+            raise ValueError("Unsafe agent profile.")
+        scratch = self.profile / "ide-tmp"
+        scratch.mkdir(mode=0o700, exist_ok=True)
+        if scratch.is_symlink():
+            raise ValueError("Unsafe IDE scratch directory.")
+        for key in ("CODEX_HOME", "OMP_ACP_RUNTIME_COMMAND", "HERMES_RUNTIME_DIR"):
+            if key in env:
+                env[key] = self.path(env[key])
+        env.update({key: self.path(value) for key, value in self.environment.items()})
+        env.update(HOME=str(self.profile), TMPDIR=str(scratch), TMP=str(scratch), TEMP=str(scratch))
+        for source, relative in self.settings:
+            self._stage(source, relative)
+
+    def _stage(self, source, relative):
+        # Keep directory descriptors open through cleanup. A renamed directory
+        # or substituted symlink must never redirect a credential write/unlink.
+        if not relative.parts or ".." in relative.parts:
+            raise ValueError("Invalid native profile destination.")
+        flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+        parent = os.open(self.profile, flags)
+        self.callback(os.close, parent)
+        for part in relative.parts[:-1]:
+            try:
+                os.mkdir(part, 0o700, dir_fd=parent)
+            except FileExistsError:
+                pass
+            parent = os.open(part, flags, dir_fd=parent)
+            self.callback(os.close, parent)
+        name = relative.name
+        try:
+            old = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            # Bubblewrap can leave empty mount points. Never overwrite runtime state.
+            if old.st_size or old.st_nlink != 1 or not stat.S_ISREG(old.st_mode):
+                raise ValueError(f"Native profile destination is occupied: {relative}")
+            os.unlink(name, dir_fd=parent)
+        fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+        self.callback(_remove_staged, parent, name)
+        with os.fdopen(fd, "wb") as dest, source.open("rb") as src:
+            shutil.copyfileobj(src, dest)
+
+
+def _remove_staged(parent, name):
+    try:
+        os.unlink(name, dir_fd=parent)
+    except FileNotFoundError:
+        pass

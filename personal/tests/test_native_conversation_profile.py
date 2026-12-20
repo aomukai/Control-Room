@@ -501,6 +501,15 @@ class GrantRevalidationTest(RuntimeConversations):
                                   CONTINUATION_QUESTION, [], resume_from=session.id, rollover=True,
                                   own_continuation=True, **options)
 
+    def test_read_checkpoint_cannot_acquire_a_new_write_grant(self):
+        chat = self.conversation("1" * 32)
+        self.store.set_grant(self.scope, chat, "ws", self.workspace_path, "read")
+        saved = self.saved(chat, "b" * 32)
+        saved.grant = {"mode": "read"}
+        self.store.set_grant(self.scope, chat, "ws", self.workspace_path, "write")
+        with self.assertRaisesRegex(ValueError, "authorize workspace writes"):
+            self.resume(saved)
+
     def test_a_revoked_grant_is_not_resurrected_by_a_rollover_resume(self):
         chat = self.conversation("1" * 32)
         self.store.set_grant(self.scope, chat, "ws", self.workspace_path, "write")

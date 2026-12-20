@@ -1013,7 +1013,8 @@ function setNativeStatus(state) {
   }
   if (state.status === "running") {
     const started = nativeTurnStarted(state);
-    node.textContent = state.phase || "Working…";
+    const mode = state.executionMode === "native" ? "Native host · " : state.executionMode === "confined" ? "Sandbox · " : "";
+    node.textContent = mode + (state.phase || "Working…");
     if (started) {
       const elapsed = document.createElement("span");
       elapsed.className = "native-elapsed";
@@ -1538,6 +1539,7 @@ async function pollNative(view) {
     for (const event of result.events) applyNativeEvent(view, state, event);
     state.cursor = result.cursor;
     state.status = result.status;
+    state.executionMode = result.executionMode;
     if (terminalStatuses.has(state.status)) {
       if (!state.completedMs && state.startedAt) {
         state.completedMs = Math.max(0, Date.now() - state.startedAt);
@@ -1918,7 +1920,36 @@ element("native-yolo").addEventListener("click", () => {
   window.setYolo(element("native-yolo").getAttribute("aria-pressed") !== "true").catch(() => {});
 });
 
-request("/api/agent-settings").then((settings) => renderYolo(settings.yolo)).catch(() => {});
+const sandboxButton = element("native-sandbox");
+function renderAgentSettings(settings) {
+  renderYolo(settings.yolo);
+  sandboxButton.setAttribute("aria-pressed", String(settings.sandbox));
+  sandboxButton.textContent = settings.sandbox ? "IDE sandbox: on" : "IDE sandbox: off";
+  sandboxButton.disabled = false;
+}
+
+sandboxButton.addEventListener("click", async () => {
+  const sandbox = sandboxButton.getAttribute("aria-pressed") !== "true";
+  if (!sandbox && !window.confirm(
+    "Allow native host execution for all new writable IDE sessions? This persists across restarts.\n\n" +
+    "Agents can read or change anything your account can access, including other projects, credentials, " +
+    "private memories and Control Room settings. They can start processes and use the network. " +
+    "Auto-approval is separate. Commands may run without prompting even when it is off.\n\n" +
+    "Restricted conversations, Workbench and memory workers stay sandboxed. Running turns keep their current access."
+  )) return;
+  sandboxButton.disabled = true;
+  try {
+    renderAgentSettings(await request("/api/agent-settings", { body: { sandbox, nativeAcknowledged: !sandbox } }));
+  } catch (error) {
+    sandboxButton.textContent = "IDE sandbox: unknown";
+    show("native-error", error.message);
+    request("/api/agent-settings").then(renderAgentSettings).catch(() => {});
+  }
+});
+
+request("/api/agent-settings").then(renderAgentSettings).catch(() => {
+  sandboxButton.textContent = "IDE sandbox: unknown";
+});
 
 const activityExpandKey = "control-room.activity-expand";
 function applyActivityExpand(on) {

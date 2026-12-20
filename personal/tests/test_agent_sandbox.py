@@ -35,23 +35,22 @@ class ExtraMountsConfigTest(unittest.TestCase):
         from unittest.mock import patch
         repo = self.root / 'repo'
         repo.mkdir()
-        def run(profile, mode, script, workspace: str | None = str(repo)):
+        def run(profile, script, workspace: str | None = str(repo)):
             path = self.root / profile
             path.mkdir(exist_ok=True)
             with patch('agent_sandbox.resolve_mounts', return_value=([], {})):
-                cmd = sandbox_command(path, workspace, '/bin/sh', '/agent', confined=mode)
+                cmd = sandbox_command(path, workspace, '/bin/sh', '/agent')
             subprocess.run(cmd + ['-ec', script], check=True, timeout=10)
-        for mode in (True, False):
-            chat = str(mode)
-            run(chat, mode, 'printf verified > /tmp/check.log')
-            run(chat, mode, 'test "$(cat /tmp/check.log)" = verified')
-            run(chat+'-other', mode, 'test ! -e /tmp/check.log')
-            run(chat, mode, 'test ! -e /tmp/check.log', None)
+        chat = "confined"
+        run(chat, 'printf verified > /tmp/check.log')
+        run(chat, 'test "$(cat /tmp/check.log)" = verified')
+        run(chat+'-other', 'test ! -e /tmp/check.log')
+        run(chat, 'test ! -e /tmp/check.log', None)
         self.assertFalse(list(repo.iterdir()))
         (self.root / 'unsafe').mkdir()
         (self.root / 'unsafe/ide-tmp').symlink_to(repo)
         with self.assertRaisesRegex(RuntimeError, 'Unsafe'):
-            run('unsafe', True, 'exit 1')
+            run('unsafe', 'exit 1')
 
     def test_missing_file_grants_nothing(self):
         self.assertEqual(load_extra_mounts(self.root / "absent.json"), ([], {}))
@@ -251,6 +250,19 @@ class ReadOnlyWorkspaceTest(unittest.TestCase):
 
     def test_readonly_binds_the_workspace_read_only(self):
         self.assertEqual(self.bind(readonly=True), ("--ro-bind", str(self.workspace)))
+
+    def test_readonly_grant_cannot_write_through_an_extra_mount(self):
+        import subprocess
+        from unittest.mock import patch
+        from yolo import write_settings
+        write_settings(self.root, sandbox=False, nativeAcknowledged=True)
+        mounts = [(str(self.workspace), "/alias", "rw")]
+        with patch("agent_sandbox.resolve_mounts", return_value=(mounts, {})):
+            cmd = sandbox_command(self.root / "profile", str(self.workspace), "/bin/sh", "/agent",
+                                  data_root=self.root, readonly=True)
+        subprocess.run(cmd + ["-ec", "test ! -w /workspace && test ! -w /alias && test ! -e /home"],
+                       check=True, timeout=10)
+        self.assertFalse(list(self.workspace.iterdir()))
 
     def test_the_default_stays_a_read_write_bind(self):
         self.assertEqual(self.bind(), ("--bind", str(self.workspace)))

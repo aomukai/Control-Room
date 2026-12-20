@@ -22,13 +22,13 @@ class YoloSettingsTest(unittest.TestCase):
     def test_sandbox_toggle(self):
         with tempfile.TemporaryDirectory() as root:
             self.assertTrue(sandbox_enabled(root))
-            write_settings(root, yolo=False, sandbox=False)
+            write_settings(root, yolo=False, sandbox=False, nativeAcknowledged=True)
             self.assertFalse(sandbox_enabled(root))
             self.assertEqual(read_settings(root), {"yolo": False, "sandbox": False})
 
     def test_toggling_yolo_preserves_existing_sandbox_setting(self):
         with tempfile.TemporaryDirectory() as root:
-            write_settings(root, yolo=False, sandbox=False)
+            write_settings(root, yolo=False, sandbox=False, nativeAcknowledged=True)
             self.assertEqual(write_settings(root, yolo=True), {"yolo": True, "sandbox": False})
             self.assertEqual(write_settings(root, yolo=False), {"yolo": False, "sandbox": False})
 

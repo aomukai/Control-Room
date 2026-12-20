@@ -17,7 +17,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import rollover
-from agent_sandbox import sandbox_command
+from agent_sandbox import NativeLaunch, sandbox_command
 from yolo import yolo_enabled
 from assistant_provider import _split_inline_images, MAX_INLINE_IMAGE_BASE64
 from memories import InputError, checked_path, clean_text, MAX_MESSAGE_BYTES
@@ -881,6 +881,19 @@ class ACPRuntime(Runtime):
         # Every other profile keeps the writable workspace it always had.
         readonly = (session.profile == CONVERSATION_PROFILE
                     and (session.grant or {}).get("mode") != "write")
+        env["CONTROL_ROOM_HELPERS"] = "/runtime"
+        if getattr(session, "native", False):
+            native = NativeLaunch(profile, session.path, settings, workspace_id=session.workspace,
+                                  data_root=self._data_root)
+            env["CONTROL_ROOM_HELPERS"] = str(Path(__file__).resolve().parent)
+            argv = [str(Path(command).resolve(strict=True))]
+            argv.extend(native.argument(arg) for arg in (*argv_prefix, *self.config["args"]))
+            # Keep OMP's session lookup, usage meter and delegated transcripts in
+            # the same directory across changes to its protocol working directory.
+            if self._uses_omp_memory_skill() and not any(
+                    arg.partition("=")[0] == "--session-dir" for arg in self.config["args"]):
+                argv.append(f"--session-dir={profile / '.omp/agent/sessions/--workspace--'}")
+            return ACPConnection([*argv, *self._approval_args(session)], env, native=native)
         args = sandbox_command(profile, session.path, command, "/agent", settings=settings,
                                workspace_id=session.workspace or None, data_root=self._data_root,
                                readonly=readonly)
@@ -946,7 +959,9 @@ class ACPRuntime(Runtime):
         conversation never inherits the operator's shortcut: its grant, not a
         configured mode, is what authorises it, so its requests route to the
         host for approval even when YOLO is on."""
-        return session.profile != CONVERSATION_PROFILE and yolo_enabled(self._data_root)
+        enabled = getattr(session, "auto_approve", None)
+        return session.profile != CONVERSATION_PROFILE and (
+            yolo_enabled(self._data_root) if enabled is None else enabled)
 
     def _approval_args(self, session):
         # YOLO (auto-approve) for Oh My Pi: tell the CLI to never prompt, the way
@@ -958,8 +973,7 @@ class ACPRuntime(Runtime):
         # conversation never inherits the operator's shortcut: its grant, not a
         # configured mode, is what authorises it, so its requests keep routing to
         # the host for approval.
-        if (self.config.get("family") == "oh-my-pi" and session.profile != CONVERSATION_PROFILE
-                and yolo_enabled(self._data_root)):
+        if (self.config.get("family") == "oh-my-pi" and self._may_auto_approve(session)):
             return ["--approval-mode=yolo"]
         return []
 
@@ -1092,15 +1106,17 @@ class ACPRuntime(Runtime):
                 if capabilities.get("http") is True:
                     mcp.append({"type": "http", "name": "mind_memory", "url": endpoint, "headers": []})
                 else:
+                    helper = "/runtime/recall_stdio.py"
                     mcp.append({
                         "name": "mind_memory", "command": "/usr/bin/python3",
-                        "args": ["/runtime/recall_stdio.py"],
+                        "args": [server.native.path(helper) if session.native else helper],
                         "env": [{"name": "CONTROL_ROOM_RECALL_URL", "value": endpoint}],
                     })
             zvec = _zvec_grep_mcp()
             if zvec is not None:
                 mcp.append(zvec)
-            setup = {"cwd": "/workspace", "mcpServers": mcp, **self._session_options(session)}
+            setup = {"cwd": session.path if session.native else "/workspace",
+                     "mcpServers": mcp, **self._session_options(session)}
             if session.thread_id:
                 if not (init.get("agentCapabilities") or {}).get("loadSession"):
                     raise ValueError("This ACP agent cannot reload a previous conversation. Start a new chat.")

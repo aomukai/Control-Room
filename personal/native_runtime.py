@@ -6,6 +6,7 @@ import queue
 import re
 import select
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -19,10 +20,10 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 
-from agent_sandbox import sandbox_command
-from yolo import yolo_enabled
+from agent_sandbox import NativeLaunch, native_allowed, sandbox_command
+from yolo import read_settings, yolo_enabled
 from assistant_provider import _split_inline_images, loopback_base_url, memory_excerpts
-from memories import MAX_MESSAGE_BYTES, clean_text
+from memories import MAX_MESSAGE_BYTES, checked_path, clean_text
 from chatgpt_auth import APP_NAME
 from core_presets import identity_anchor
 import notifications
@@ -253,17 +254,29 @@ def _capture_text(text, *, token=None):
 class _AppServer:
     """One Codex connection with a bounded inbox and a single protocol owner."""
 
-    def __init__(self, argv, env):
+    def __init__(self, argv, env, *, native=None):
         self.inbox = queue.Queue(maxsize=16)
         self.stopped = threading.Event()
         self.next_id = 0
-        self.process = subprocess.Popen(
-            argv, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-        )
-        os.set_blocking(self.process.stdin.fileno(), False)
-        self.reader = threading.Thread(target=self._read, daemon=True)
-        self.reader.start()
+        self.native = native
+        try:
+            if native:
+                native.prepare(env)
+            self.process = subprocess.Popen(
+                argv, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, cwd=native.cwd if native else None,
+                start_new_session=bool(native),
+            )
+            os.set_blocking(self.process.stdin.fileno(), False)
+            self.reader = threading.Thread(target=self._read, daemon=True)
+            self.reader.start()
+        except BaseException:
+            if hasattr(self, "process"):
+                self.terminate()
+                self.close()
+            elif native:
+                native.close()
+            raise
 
     def _read(self):
         with self.process.stdout:
@@ -327,8 +340,17 @@ class _AppServer:
 
     def terminate(self):
         self.stopped.set()
-        if self.process.poll() is None:
+        if self.native:
+            self._signal_group(signal.SIGTERM)
+        elif self.process.poll() is None:
             self.process.terminate()
+
+    def _signal_group(self, sig):
+        try:
+            os.killpg(self.process.pid, sig)
+            return True
+        except ProcessLookupError:
+            return False
 
     def close(self):
         try:
@@ -343,6 +365,14 @@ class _AppServer:
                 self.process.wait()
         finally:
             self.stopped.set()
+            if self.native:
+                try:
+                    # A runtime may exit before its children close the stdio pipes.
+                    if self._signal_group(signal.SIGTERM):
+                        time.sleep(0.1)
+                        self._signal_group(signal.SIGKILL)
+                finally:
+                    self.native.close()
 
 
 @dataclass
@@ -453,6 +483,8 @@ class _Session:
     # Host-resolved profile, the execution grant that (with it) is the only path
     # from this turn to a workspace, and the caller's explicit per-turn recall
     # selection for a conversation (never the IDE agent).
+    native: bool = False
+    auto_approve: bool | None = None
     profile: str = "ide"
     grant: dict | None = None
     recall_ids: tuple = ()
@@ -645,9 +677,9 @@ class Runtime:
                      else f"{kind} needs your approval.", title=NOTIFY_APPROVAL)
 
     def _launch(self, session, command):
-        profile = self._data_root / "native-profiles" / session.conversation
+        profile = checked_path(self._data_root / "native-profiles" / session.conversation)
         profile.mkdir(parents=True, mode=0o700, exist_ok=True)
-        (profile / ".codex").mkdir(mode=0o700, exist_ok=True)
+        checked_path(profile / ".codex").mkdir(mode=0o700, exist_ok=True)
         installed = Path(command).resolve(strict=True)
         settings = []
         for name in ("codex-code-mode-host", "codex-exec-server"):
@@ -671,11 +703,26 @@ class Runtime:
                 settings += [(Path(__file__).with_name("ripcord_skill.md"), "/profile/.codex/skills/ripcord/SKILL.md"),
                              (Path(__file__).with_name("ripcord.py"), "/runtime/ripcord.py")]
             shell_env += f", CONTROL_ROOM_RECALL_URL={json.dumps(session.recall_server.url)}"
-        args = sandbox_command(profile, session.path, command, "/codex", settings=settings,
-                               workspace_id=session.workspace or None, data_root=self._data_root) + [
+        native = None
+        cwd = SANDBOX_CWD
+        if session.native:
+            native = NativeLaunch(profile, session.path, settings, workspace_id=session.workspace,
+                                  data_root=self._data_root)
+            cwd = native.cwd
+            args = [str(installed)]
+            shell_env += f", HOME={json.dumps(str(profile), ensure_ascii=False)}"
+            shell_env += f", TMPDIR={json.dumps(str(profile / 'ide-tmp'), ensure_ascii=False)}"
+        else:
+            readonly = session.profile == CONVERSATION_PROFILE and (session.grant or {}).get("mode") != "write"
+            args = sandbox_command(profile, session.path, command, "/codex", settings=settings,
+                                   workspace_id=session.workspace or None, data_root=self._data_root,
+                                   readonly=readonly)
+        helpers = str(Path(__file__).resolve().parent) if native else "/runtime"
+        shell_env += f", CONTROL_ROOM_HELPERS={json.dumps(helpers, ensure_ascii=False)}"
+        args += [
             "app-server", "--listen", "stdio://",
             "--disable", "hooks", "--disable", "plugins", "--disable", "remote_plugin",
-            "-c", 'projects."/workspace".trust_level="untrusted"',
+            "-c", f'projects.{json.dumps(cwd, ensure_ascii=False)}.trust_level="untrusted"',
             "-c", 'shell_environment_policy.inherit="none"',
             "-c", f"shell_environment_policy.set={{ {shell_env} }}",
             "-c", 'shell_environment_policy.exclude=["OPENAI_API_KEY","ACCESS_TOKEN"]',
@@ -708,7 +755,7 @@ class Runtime:
                 "-c", 'model_providers.openai_chatgpt_plan.requires_openai_auth=false',
                 "-c", 'model_providers.openai_chatgpt_plan.supports_websockets=false',
             ]
-            return _AppServer(args + ["-c", f"model={json.dumps(model)}"], env)
+            return _AppServer(args + ["-c", f"model={json.dumps(model)}"], env, native=native)
         endpoint, model, effort = self._provider_settings()
         if endpoint:
             args += [
@@ -722,7 +769,7 @@ class Runtime:
             args += ["-c", f"model={json.dumps(model)}"]
         if effort:
             args += ["-c", f"model_reasoning_effort={json.dumps(effort)}"]
-        return _AppServer(args, env)
+        return _AppServer(args, env, native=native)
 
     @staticmethod
     def _provider_settings():
@@ -1138,6 +1185,9 @@ class Runtime:
                     # restart rebuilds the paused turn from its durable decision.
                     previous = self._recovered_predecessor(mycelium_id, conversation_id, decision_id)
             if previous is not None:
+                if (resume_from is not None and grant and grant.get("mode") == "write"
+                        and (previous.grant or {}).get("mode") != "write"):
+                    raise ValueError("The checkpoint did not authorize workspace writes. Start a new turn.")
                 # The checkpoint must still belong to this exact turn binding: the
                 # same conversation, thread and execution scope. A conversation
                 # without an execution scope is a legitimate continuation, so the
@@ -1188,6 +1238,10 @@ class Runtime:
                                continuation_owner=continuation_owner,
                                profile=profile, grant=grant if execution_path else None,
                                recall_ids=tuple(dict.fromkeys(recall_ids or ())))
+            settings = read_settings(self._data_root)
+            session.native = native_allowed(settings, profile, execution_path, previous)
+            session.auto_approve = (profile == "ide" and settings["yolo"]
+                                    and (previous is None or previous.auto_approve is True))
             # What a host-owned continuation of this turn's checkpoint needs to
             # start through the registry again (permissions are re-checked there).
             session.resume = {
@@ -1567,6 +1621,7 @@ class Runtime:
                 "events": items,
                 "cursor": session.cursor,
                 "status": session.status,
+                "executionMode": "native" if session.native else "confined",
                 "truncated": bool(items and items[0]["cursor"] != after + 1),
             }
 
@@ -1996,14 +2051,16 @@ class Runtime:
             # (or a read one) it is read-only, and the operator's YOLO shortcut
             # never applies to it. The IDE agent keeps its own behaviour.
             conversation = session.profile == CONVERSATION_PROFILE
-            yolo = yolo_enabled(self._data_root) and not conversation
+            yolo = self._auto_approve(session)
             writable = not conversation or (session.grant or {}).get("mode") == "write"
             common = {
-                "cwd": SANDBOX_CWD,
+                "cwd": session.path if session.native else SANDBOX_CWD,
                 "approvalPolicy": "never" if yolo else "on-request",
                 "approvalsReviewer": "user",
             }
             thread_params = {**common, "sandbox": "workspace-write" if writable else "read-only"}
+            if session.native:
+                thread_params["sandbox"] = "danger-full-access"
             if session.model is not None:
                 thread_params["model"] = session.model
             if session.identity_text:
@@ -2019,18 +2076,23 @@ class Runtime:
                     raise RuntimeError("The runtime returned the wrong thread.")
             else:
                 setup = server.call("thread/start", thread_params, dispatch)
-                thread = setup["thread"]
-                session.thread_id = thread["id"]
-                with self._conversation_db() as db:
-                    db.execute(
-                        "UPDATE conversations SET thread_id = ? WHERE id = ?",
-                        (session.thread_id, session.conversation),
-                    )
+            if session.native and (not isinstance(setup.get("sandbox"), dict)
+                                   or setup["sandbox"].get("type") != "dangerFullAccess"
+                                   or setup.get("approvalPolicy") != common["approvalPolicy"]
+                                   or setup.get("cwd") != session.path):
+                raise RuntimeError("Codex did not accept the requested native execution policy.")
             if session.provider == "chatgpt-plan" and (
                 setup.get("model") not in (None, session.model)
                 or setup.get("modelProvider") not in (None, "openai_chatgpt_plan")
             ):
                 raise RuntimeError("Codex selected a different model or provider than the saved plan.")
+            if not session.thread_id:
+                session.thread_id = setup["thread"]["id"]
+                with self._conversation_db() as db:
+                    db.execute(
+                        "UPDATE conversations SET thread_id = ? WHERE id = ?",
+                        (session.thread_id, session.conversation),
+                    )
             for key, value in (("model", setup.get("model")), ("modelProvider", setup.get("modelProvider"))):
                 if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9._:/-]{1,128}", value):
                     session.observed[key] = value
@@ -2072,7 +2134,7 @@ class Runtime:
                 {
                     **common,
                     "threadId": session.thread_id,
-                    "sandboxPolicy": (
+                    "sandboxPolicy": {"type": "dangerFullAccess"} if session.native else (
                         {"type": "workspaceWrite", "writableRoots": [SANDBOX_CWD], "networkAccess": False,
                          "excludeSlashTmp": True, "excludeTmpdirEnvVar": True}
                         if writable else {"type": "readOnly", "networkAccess": False}
@@ -2095,7 +2157,11 @@ class Runtime:
                     if session.closing:
                         session.final_status = "cancelled"
                     else:
-                        session.capture_error = TURN_ERROR if session.started_turn else SETUP_ERROR
+                        if session.native and not session.started_turn:
+                            session.capture_error = ("Could not start native Codex. Check the profile, CLI version "
+                                                     "and support for the requested full-access policy.")
+                        else:
+                            session.capture_error = TURN_ERROR if session.started_turn else SETUP_ERROR
                         session.emit("error", message=session.capture_error)
                         session.final_status = "failed"
         finally:
@@ -2433,8 +2499,13 @@ class Runtime:
             elif linked:
                 self._notification(session, method, params)
 
+    def _auto_approve(self, session):
+        enabled = session.auto_approve
+        return session.profile != CONVERSATION_PROFILE and (
+            yolo_enabled(self._data_root) if enabled is None else enabled)
+
     def _request_approval(self, session, server, rpc_id, method, params):
-        if yolo_enabled(self._data_root) and session.profile != CONVERSATION_PROFILE:
+        if self._auto_approve(session):
             # YOLO: approve every runtime request without surfacing a card. A
             # conversation never inherits the operator's shortcut: its grant,
             # not a configured mode, is what authorises it.
