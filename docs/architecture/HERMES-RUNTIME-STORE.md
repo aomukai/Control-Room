@@ -18,8 +18,11 @@ Live data root `/home/aomukai/.local/share/control-room/personal`:
 | …`/<chat>/.hermes/installs/<key>/` | 0.92–1.84 GB per profile, 20 profiles ⇒ 19.3 GB |
 | …`/<chat>/.hermes/{SOUL.md,memories,skills,sessions,pairing,...}` | kilobytes |
 
-Totals are sums of file sizes per profile (`report`); `installs/` shares files by hard
-link with `tools/`, so `du` on `acp-profiles/` is below the 31.4 + 8.0 + 19.3 GB sum.
+Totals are sums of file sizes per profile (`report`); the uv download cache
+(`cache/uv/archive-v0/`) is hard-linked into the venvs under `installs/`, so `du` on
+`acp-profiles/` is below the 31.4 + 8.0 + 19.3 GB sum. Every `tools/` inode, by contrast,
+has no link outside its own tree — a 2026-12-20 scan found zero survivors — so reclaiming
+`tools/` frees its whole allocation (`reclaimable_bytes`).
 
 `.hermes/tools` appears in profiles of two of six runtimes
 (`omp-card-e941a402cc9de7fe69299d2e`: 24 homes, `omp-model-91c49051d7acfa270dd7f44f`: 2).
@@ -60,6 +63,15 @@ conversation sandbox:
   stay until an operator reclaims them, so rollover is never a redeploy.
 * The generation is accepted only after `scripts/tool_store_pins.py <checkout> <generation>`
   exits 0 — PM's own "this store holds this checkout's pins" oracle.
+* Publication is an **independent copy**, never a hard link: `_copy_tree` reflinks each
+  file (Linux `FICLONE`) where the filesystem supports it and byte-copies otherwise, so a
+  generation never shares an inode with a writable profile file. `promote --apply` refuses
+  to publish a staging tree that aliases the source store's inodes.
+* `hermes_store verify` scans every other path under the data root and lists any file that
+  still aliases a generation inode (a stale hard-linked `.hermes/tools`, an `installs/`
+  venv, a `cache/` blob, an `ide-tmp/` file). Any listed path means a writable profile can
+  rewrite the bytes every sandbox executes; the promotion is not isolated until it is
+  empty.
 * `ACPRuntime._launch` adds the resolved generation to the `settings` list passed to
   `sandbox_command`, which emits `--ro-bind`, and exports
   `HERMES_RUNTIME_DIR=/runtime/hermes-tools`. PM's `store_root()` honours that override, so
@@ -83,9 +95,26 @@ Stage 1 removes **only** the per-profile `.hermes/tools` trees, 31.4 GB of the 4
 `reclaim`; a new conversation still provisions them. Do not read 47 GB as the stage-1
 saving.
 
+`reclaim` and `report` also print `reclaimable_bytes`: the **allocated** space that
+deleting each `tools` tree actually frees, from `st_blocks` rather than `st_size`. An inode
+whose link count exceeds the number of links inside its `tools` tree has a survivor
+elsewhere — a `tools` file hard-linked into an `installs/` venv or `cache/` blob, another
+profile, or a generation published by the old hard-link promotion — so it contributes zero.
+(The live cache↔installs sharing above lives outside `tools/`, so it does not affect this
+figure.) On a data root still carrying a hard-linked generation, `reclaimable_bytes` is near
+zero and removing a `tools` tree frees nothing; republish the generation as copies
+(`promote --apply`), confirm with `verify`, and re-read `report` before expecting any
+saving. `bytes` (apparent size) is kept beside it: it is the monotone sum of link counts and
+will overstate the gain.
+
+Measured on the live data root (2026-12-20, before any promotion): 20 profiles carry a
+`tools` tree, 31.422 GB apparent / **31.996 GB allocated, all of it reclaimable** — no
+`tools` inode had a link outside its own tree, so `installs/` and `cache/` did not alias
+`tools/`. The stage-1 saving is therefore 32.0 GB, not the 31.4 GB apparent total.
+
 | class | stage | saving |
 | --- | --- | --- |
-| `.hermes/tools` (20 trees) | **stage 1**, `reclaim --apply` | 31.4 GB |
+| `.hermes/tools` (20 trees) | **stage 1**, `reclaim --apply` | 31.996 GB allocated (31.422 GB apparent) |
 | `.hermes/cache` (25 trees) | deferred; pure download cache, no functional loss | 8.0 GB |
 | `.hermes/installs/<key>` (20 venvs) | stage 2, needs `HERMES_INSTALL_STATE_DIR` + a launcher-chosen interpreter | 19.3 GB |
 
@@ -107,10 +136,12 @@ PYTHONPATH=personal python3 -m hermes_store report  --data-root "$D" --hermes-ro
 
 # Stage A2 — promote plan (read-only): which profile store, the generation key, bytes.
 PYTHONPATH=personal python3 -m hermes_store promote --data-root "$D" --hermes-root "$H"
-# Stage A3 — publish `current` -> generations/<key> (hard links, validated first).
-#            [operator approval]
+# Stage A3 — publish `current` -> generations/<key> (independent copies, alias-checked
+#            and validated first).  [operator approval]
 PYTHONPATH=personal python3 -m hermes_store promote --data-root "$D" --hermes-root "$H" --apply
-# Verify: shared=true, current names the checkout's key.
+# Stage A4 — verify (read-only): no writable path aliases the generation's inodes.
+PYTHONPATH=personal python3 -m hermes_store verify  --data-root "$D"   # aliases: [], exit 0
+# Also: shared=true, current names the checkout's key, reclaimable_bytes is real.
 PYTHONPATH=personal python3 -m hermes_store report  --data-root "$D" --hermes-root "$H"
 
 # Stage B — verify a NEW session does not provision tools, and a RESUMED one still runs.
@@ -147,8 +178,10 @@ Both subcommands only ever touch `<data-root>/hermes-runtime/` and
   tools on its next launch (network needed, ~1.6 GB each). Memory, sessions, `state.db`,
   history, skills and `ide-tmp/` are untouched either way, so no conversation loses
   state.
-* The generation is hard links into the source profile's files, so removing
-  `hermes-runtime/` frees exactly the extra links, never a profile file.
+* The generation is an independent copy (reflink or byte copy) of the source profile's
+  files, so removing `hermes-runtime/` frees the generation's own blocks and never a
+  profile file. A generation published by the old hard-link promotion is the exception —
+  `verify` lists those aliases so they can be republished.
 
 Preserved by construction: memory stores (`*.sqlite3`), Mycelium data, conversation and
 turn history, `.hermes/{sessions,state.db,memories,skills,logs,pairing,cron,SOUL.md}`,

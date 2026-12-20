@@ -23,6 +23,7 @@ import json
 import os
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -39,6 +40,9 @@ CURRENT_LINK = "current"
 GENERATIONS_DIR = "generations"
 HOST_LOCK = "personal-host.lock"
 HOST_LIVE_ERROR = "a Control Room host is running"
+
+# Linux <linux/fs.h>: _IOW(0x94, 9, int) — share extents with the source inode.
+FICLONE = 0x40049409
 
 
 def store_parent(data_root):
@@ -185,6 +189,169 @@ def _tree_bytes(path):
     return total
 
 
+def _allocated(st):
+    """Allocated bytes for one file, falling back to size where blocks are absent."""
+    blocks = getattr(st, "st_blocks", 0)
+    return blocks * 512 if blocks else st.st_size
+
+
+def _tree_usage(path):
+    """``(apparent, allocated, reclaimable)`` disk use of a tree.
+
+    ``apparent`` sums file sizes, ``allocated`` the blocks actually held on disk,
+    and ``reclaimable`` the allocated bytes that deleting the tree frees. An
+    inode with a surviving hard link outside the tree — an ``installs/`` venv
+    sharing files with ``tools/``, or a generation hard-linked into a profile —
+    keeps its blocks alive, so it contributes zero. Reclaim must never promise
+    space that a surviving link still occupies.
+    """
+    path = Path(path)
+    try:
+        root_stat = path.lstat()
+    except OSError:
+        return (0, 0, 0)
+    if stat.S_ISREG(root_stat.st_mode):
+        blocks = _allocated(root_stat)
+        return (root_stat.st_size, blocks, blocks if root_stat.st_nlink <= 1 else 0)
+    if not stat.S_ISDIR(root_stat.st_mode):
+        return (0, 0, 0)
+    seen = {}
+    stack = [path]
+    while stack:
+        current = stack.pop()
+        try:
+            entries = os.scandir(current)
+        except OSError:
+            continue
+        with entries:
+            for entry in entries:
+                try:
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(entry.path)
+                        continue
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    entry_stat = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                key = (entry_stat.st_dev, entry_stat.st_ino)
+                row = seen.get(key)
+                if row is None:
+                    seen[key] = [1, entry_stat.st_nlink, _allocated(entry_stat), entry_stat.st_size]
+                else:
+                    row[0] += 1
+    apparent = allocated = reclaimable = 0
+    for links_inside, nlink, blocks, size in seen.values():
+        apparent += size
+        allocated += blocks
+        if nlink - links_inside <= 0:
+            reclaimable += blocks
+    return (apparent, allocated, reclaimable)
+
+
+def _inodes(path):
+    """``(st_dev, st_ino)`` of every regular file under ``path``."""
+    found = set()
+    stack = [Path(path)]
+    while stack:
+        current = stack.pop()
+        try:
+            entries = os.scandir(current)
+        except OSError:
+            continue
+        with entries:
+            for entry in entries:
+                try:
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(entry.path)
+                        continue
+                    entry_stat = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISREG(entry_stat.st_mode):
+                    found.add((entry_stat.st_dev, entry_stat.st_ino))
+    return found
+
+
+def _aliasing_paths(tree, inodes, skip=None):
+    """Regular files under ``tree`` whose inode is in ``inodes``.
+
+    ``skip`` is one path (and its subtree) to leave unvisited, so a scan of a
+    data root does not report the generation against itself.
+    """
+    if not inodes:
+        return []
+    tree = Path(tree)
+    skip = Path(skip) if skip is not None else None
+    found = []
+    stack = [tree]
+    while stack:
+        current = stack.pop()
+        try:
+            entries = os.scandir(current)
+        except OSError:
+            continue
+        with entries:
+            for entry in entries:
+                try:
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        if skip is not None and Path(entry.path) == skip:
+                            continue
+                        stack.append(entry.path)
+                        continue
+                    entry_stat = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if (stat.S_ISREG(entry_stat.st_mode)
+                        and (entry_stat.st_dev, entry_stat.st_ino) in inodes):
+                    found.append(str(entry.path))
+    return found
+
+
+def aliases(data_root, generation=None):
+    """Writable paths aliasing a published generation's inodes.
+
+    A generation must be an independent copy or a copy-on-write reflink. Any
+    other file sharing its inodes — a stale hard-linked ``.hermes/tools``, an
+    ``installs/`` venv, a download blob in ``cache/``, an ``ide-tmp`` file — lets
+    a writable path change the bytes every sandbox executes. The store's own tree
+    is the only exclusion; everything else under ``data_root`` is scanned.
+    """
+    data_root = Path(data_root)
+    if generation is None:
+        generation = current_generation(data_root)
+    if generation is None:
+        return []
+    published = _inodes(generation)
+    if not published:
+        return []
+    return sorted(_aliasing_paths(data_root, published, skip=store_parent(data_root)))
+
+
+def verify(data_root, generation=None):
+    """Check that the published generation is isolated from every writable path."""
+    data_root = Path(data_root)
+    current = Path(generation) if generation is not None else current_generation(data_root)
+    result = {"ok": False, "generation": None, "aliases": [], "error": None}
+    if current is None:
+        result["error"] = "no published generation"
+        return result
+    result["generation"] = str(current)
+    found = aliases(data_root, current)
+    result["aliases"] = found
+    if found:
+        result["error"] = f"{len(found)} writable path(s) alias the generation"
+    else:
+        result["ok"] = True
+    return result
+
+
 def _present(path):
     """True when something (including a dangling symlink) occupies ``path``."""
     return path.exists() or path.is_symlink()
@@ -210,15 +377,20 @@ def profile_stores(data_root):
             tools = home / "tools"
             cache = home / "cache"
             installs = home / "installs"
+            tools_path = tools if _present(tools) else None
+            apparent, _, reclaimable = (
+                _tree_usage(tools_path) if tools_path is not None else (0, 0, 0))
             out.append({
                 "runtime": runtime.name,
                 "conversation": profile.name,
                 "profile": profile,
                 "home": home,
-                "tools": tools if _present(tools) else None,
+                "tools": tools_path,
                 "cache": cache if _present(cache) else None,
                 "installs": installs if _present(installs) else None,
-                "bytes": _tree_bytes(tools) + _tree_bytes(cache),
+                "bytes": apparent + _tree_bytes(cache),
+                "tools_bytes": apparent,
+                "reclaimable": reclaimable,
             })
     return out
 
@@ -249,8 +421,42 @@ def _select_source(data_root, hermes_root):
     return None
 
 
-def _link_tree(source, target):
-    """Populate ``target`` from ``source``, hardlink-first. Returns bytes added."""
+def _clone(source, target):
+    """Copy-on-write clone ``source`` to ``target``. True when the fs clones.
+
+    Linux ``FICLONE`` shares extents until one side is written, giving an
+    isolated generation at copy speed. A filesystem without reflink support, or a
+    source on another device, returns False so the caller byte-copies instead —
+    never a hard link.
+    """
+    try:
+        source_fd = os.open(source, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        try:
+            target_fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except OSError:
+            return False
+        try:
+            fcntl.ioctl(target_fd, FICLONE, source_fd)
+            return True
+        except (OSError, ValueError):
+            return False
+        finally:
+            os.close(target_fd)
+    finally:
+        os.close(source_fd)
+
+
+def _copy_tree(source, target):
+    """Populate ``target`` from ``source`` as independent copies. Returns bytes added.
+
+    Files are reflinked where the filesystem supports it and byte-copied
+    otherwise; symlinks are reproduced as symlinks. Nothing here hard-links: a
+    generation must never share an inode with a writable profile file, or
+    writing through the profile would rewrite the bytes every sandbox executes.
+    """
     source = Path(source)
     total = 0
     for root, dirs, files in os.walk(source, followlinks=False):
@@ -265,7 +471,7 @@ def _link_tree(source, target):
             src = root / name
             dest = dest_root / name
             if src.is_symlink():
-                if dest.exists() or dest.is_symlink():
+                if _present(dest):
                     continue
                 try:
                     os.symlink(os.readlink(src), dest)
@@ -273,24 +479,31 @@ def _link_tree(source, target):
                     continue
                 continue
             try:
-                stat = src.stat()
+                src_stat = src.stat()
             except OSError:
                 continue
             try:
                 if (dest.exists() and not dest.is_symlink()
-                        and dest.stat().st_size == stat.st_size
-                        and int(dest.stat().st_mtime) == int(stat.st_mtime)):
+                        and dest.stat().st_size == src_stat.st_size
+                        and int(dest.stat().st_mtime) == int(src_stat.st_mtime)):
                     continue
             except OSError:
                 pass
-            try:
-                os.link(src, dest)
-            except OSError:
+            if _clone(src, dest):
+                try:
+                    shutil.copystat(src, dest)
+                except OSError:
+                    pass
+            else:
+                try:
+                    dest.unlink(missing_ok=True)
+                except OSError:
+                    pass
                 try:
                     shutil.copy2(src, dest)
                 except OSError:
                     continue
-            total += stat.st_size
+            total += src_stat.st_size
     return total
 
 
@@ -352,7 +565,11 @@ def promote(data_root, hermes_root, *, source=None, apply=False):
         result["error"] = str(exc)
         return result
     try:
-        written = _link_tree(store, staging)
+        written = _copy_tree(store, staging)
+        if _aliasing_paths(staging, _inodes(store)):
+            result["error"] = "promoted generation would alias the source store's inodes"
+            shutil.rmtree(staging, ignore_errors=True)
+            return result
         if not validate(staging, root):
             result["error"] = "promoted generation failed validation"
             shutil.rmtree(staging, ignore_errors=True)
@@ -396,16 +613,6 @@ def _host_live(data_root):
         os.close(fd)
 
 
-def _tools_entries(data_root):
-    """``(profile, tools)`` for every profile whose ``.hermes`` names ``tools``."""
-    out = []
-    for entry in profile_stores(data_root):
-        tools = entry["tools"]
-        if tools is not None:
-            out.append((entry["profile"], tools))
-    return out
-
-
 def _tools_guard(profile, tools):
     """Re-check, on resolved paths, that ``tools`` is the profile's ``.hermes/tools``."""
     if tools.name != "tools":
@@ -425,6 +632,10 @@ def reclaim(data_root, hermes_root, *, apply=False):
     generation is validated for ``hermes_root``: without a usable shared store
     a profile would only have to provision its own tools again. Only the entry
     named exactly ``tools`` under a profile's ``.hermes`` is ever considered.
+
+    ``bytes`` is apparent size; ``reclaimable_bytes`` is the allocated space that
+    deleting the trees actually frees, counting zero for every inode a surviving
+    hard link (an ``installs/`` venv, a hard-linked generation) still holds.
     """
     data_root = Path(data_root)
     refused = {"applied": False, "ok": False, "removable": [], "bytes": 0, "error": None}
@@ -441,15 +652,19 @@ def reclaim(data_root, hermes_root, *, apply=False):
         refused["error"] = "no shared store is validated for this checkout"
         return refused
 
-    removable = [{"profile": str(profile), "tools": str(tools), "bytes": _tree_bytes(tools)}
-                 for profile, tools in _tools_entries(data_root)]
+    removable = [{"profile": str(entry["profile"]), "tools": str(entry["tools"]),
+                  "bytes": entry["tools_bytes"], "reclaimable": entry["reclaimable"]}
+                 for entry in profile_stores(data_root) if entry["tools"] is not None]
     result = {"applied": False, "ok": True, "removable": removable,
-              "bytes": sum(entry["bytes"] for entry in removable), "error": None}
+              "bytes": sum(entry["bytes"] for entry in removable),
+              "reclaimable_bytes": sum(entry["reclaimable"] for entry in removable),
+              "error": None}
     if not apply:
         return result
 
     removed = []
     total = 0
+    freed = 0
     for entry in removable:
         tools = Path(entry["tools"])
         if tools.is_symlink() or tools.is_file():
@@ -459,6 +674,7 @@ def reclaim(data_root, hermes_root, *, apply=False):
                 continue
             removed.append(str(tools))
             total += entry["bytes"]
+            freed += entry["reclaimable"]
             continue
         if not tools.is_dir():
             continue
@@ -470,7 +686,8 @@ def reclaim(data_root, hermes_root, *, apply=False):
             continue
         removed.append(str(tools))
         total += entry["bytes"]
-    result.update(applied=True, removed=removed, bytes=total)
+        freed += entry["reclaimable"]
+    result.update(applied=True, removed=removed, bytes=total, reclaimable_bytes=freed)
     return result
 
 
@@ -503,6 +720,7 @@ def report(data_root, hermes_root=None):
         "generations": generations,
         "profiles": profiles,
         "profile_bytes": sum(entry["bytes"] for entry in profiles),
+        "reclaimable_bytes": sum(entry["reclaimable"] for entry in profiles),
         "generations_bytes": generations_bytes,
         "shared": shared,
     }
@@ -529,7 +747,7 @@ def _default_hermes_root():
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="hermes_store", description=__doc__)
-    parser.add_argument("command", choices=("report", "promote", "reclaim"))
+    parser.add_argument("command", choices=("report", "verify", "promote", "reclaim"))
     parser.add_argument("--data-root", type=Path, default=_default_data_root())
     parser.add_argument("--hermes-root", type=Path, default=None)
     parser.add_argument("--source", type=Path, default=None)
@@ -542,6 +760,11 @@ def main(argv=None):
         result = report(args.data_root, args.hermes_root)
         _print_result(result, args.json)
         return 0
+
+    if args.command == "verify":
+        result = verify(args.data_root)
+        _print_result(result, args.json)
+        return 0 if result["ok"] else 1
 
     hermes_root = args.hermes_root if args.hermes_root is not None else _default_hermes_root()
     if hermes_root is None:

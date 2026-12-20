@@ -11,10 +11,10 @@ import unittest
 import hermes_store
 from hermes_store import (
     CURRENT_LINK, PROFILE_PARENT, RUNTIME_DIR_ENV, SANDBOX_TARGET, HERMES_HOME_DIR,
-    bindings, current_generation, generation_dir, generation_key, hermes_checkout,
-    profile_stores, promote, reclaim, report, store_parent, validate,
+    aliases, bindings, current_generation, generation_dir, generation_key, hermes_checkout,
+    profile_stores, promote, reclaim, report, store_parent, validate, verify,
 )
-from tests.support import symlinks_available
+from tests.support import hardlinks_available, symlinks_available
 
 REAL_HERMES = Path("/home/aomukai/mercury")
 REAL_CHECKER = REAL_HERMES / hermes_store.PIN_CHECKER
@@ -169,6 +169,55 @@ class HermesStoreTest(unittest.TestCase):
         self.assertTrue(validate(generation, root))
         self.assertEqual((generation / "bin" / "tool").read_bytes(), b"store-payload")
 
+    def test_promote_publishes_an_independent_copy(self):
+        root = self.checkout(0)
+        store = self._store()
+        applied = promote(self.data_root, root, source=store, apply=True)
+        self.assertTrue(applied["ok"], applied["error"])
+        source = store / "bin" / "tool"
+        published = Path(applied["generation"]) / "bin" / "tool"
+        self.assertNotEqual(published.stat().st_ino, source.stat().st_ino)
+
+        # A writable profile file must not reach the bytes a sandbox executes:
+        # rewriting the source leaves the published generation intact.
+        source.write_bytes(b"mutated-after-publish")
+        self.assertEqual(published.read_bytes(), b"store-payload")
+        self.assertEqual(_snapshot(store)["bin/tool"][3], b"mutated-after-publish")
+
+    def test_verify_is_clean_for_a_published_copy(self):
+        root = self.checkout(0)
+        store = self._store()
+        self.profile("omp", "chat")
+        applied = promote(self.data_root, root, source=store, apply=True)
+        self.assertTrue(applied["ok"], applied["error"])
+
+        self.assertEqual(aliases(self.data_root), [])
+        result = verify(self.data_root)
+        self.assertTrue(result["ok"], result["error"])
+        self.assertEqual(result["generation"], str(Path(applied["generation"]).resolve()))
+        self.assertEqual(result["aliases"], [])
+
+    @unittest.skipUnless(hardlinks_available(), "creating hard links is not permitted")
+    def test_verify_flags_a_hard_linked_writable_path(self):
+        _root, generation = self.publish(0)
+        payload = self.write(generation / "bin" / "tool", b"payload")
+        profile = self.profile("omp", "chat")
+        cache = profile / HERMES_HOME_DIR / "cache" / "uv" / "blob"
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        os.link(payload, cache)
+
+        found = aliases(self.data_root)
+        self.assertIn(str(cache), found)
+        result = verify(self.data_root)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["generation"], str(generation.resolve()))
+        self.assertIn(str(cache), result["aliases"])
+
+        cache.unlink()
+        clean = verify(self.data_root)
+        self.assertTrue(clean["ok"], clean["error"])
+        self.assertEqual(clean["aliases"], [])
+
     def test_promote_failure_leaves_nothing(self):
         root = self.checkout(1)
         store = self._store()
@@ -203,6 +252,8 @@ class HermesStoreTest(unittest.TestCase):
         self.assertEqual([entry["tools"] for entry in result["removable"]],
                          [str(home / "tools")])
         self.assertEqual(result["bytes"], 100)
+        self.assertEqual(result["removable"][0]["reclaimable"], result["reclaimable_bytes"])
+        self.assertGreater(result["reclaimable_bytes"], 0)
         for kept in ("cache", "installs", "sessions", "state.db", "memories", "skills", "SOUL.md"):
             self.assertTrue((home / kept).exists(), kept)
         self.assertTrue((self.data_root / "ide-tmp" / "scratch").exists())
@@ -236,6 +287,7 @@ class HermesStoreTest(unittest.TestCase):
                          {str(first / HERMES_HOME_DIR / "tools"),
                           str(second / HERMES_HOME_DIR / "tools")})
         self.assertEqual(result["bytes"], 200)
+        self.assertGreater(result["reclaimable_bytes"], 0)
         self.assertFalse((first / HERMES_HOME_DIR / "tools").exists())
         self.assertFalse((second / HERMES_HOME_DIR / "tools").exists())
         self.assertTrue((first / HERMES_HOME_DIR / "cache").exists())
@@ -245,6 +297,26 @@ class HermesStoreTest(unittest.TestCase):
         self.assertTrue(again["ok"], again["error"])
         self.assertEqual(again["removable"], [])
         self.assertEqual(again["bytes"], 0)
+
+    @unittest.skipUnless(hardlinks_available(), "creating hard links is not permitted")
+    def test_reclaim_frees_only_blocks_without_a_surviving_link(self):
+        root, _ = self.publish(0)
+        home = self.profile("omp", "chat") / HERMES_HOME_DIR
+        tool = self.write(home / "tools" / "bin" / "tool", b"x" * 4096)
+        shared = home / "installs" / "key" / "tool"
+        shared.parent.mkdir(parents=True, exist_ok=True)
+        os.link(tool, shared)  # the installs venv shares the tools inode
+
+        held = reclaim(self.data_root, root, apply=False)
+        entry = held["removable"][0]
+        self.assertEqual(entry["bytes"], 4096)
+        self.assertEqual(entry["reclaimable"], 0)
+        self.assertEqual(held["reclaimable_bytes"], 0)
+
+        shared.unlink()
+        freed = reclaim(self.data_root, root, apply=False)
+        self.assertEqual(freed["removable"][0]["reclaimable"], 4096)
+        self.assertEqual(freed["reclaimable_bytes"], 4096)
 
     def test_reclaim_refuses_while_host_lock_is_held(self):
         root, _ = self.publish(0)
@@ -311,6 +383,9 @@ class HermesStoreTest(unittest.TestCase):
         snapshot = report(self.data_root, self.checkout(0))
         self.assertEqual(snapshot["profile_bytes"], sum(entry["bytes"] for entry in snapshot["profiles"]))
         self.assertEqual(snapshot["profile_bytes"], 40 + 10 + 0 + 25)
+        self.assertEqual(snapshot["reclaimable_bytes"],
+                         sum(entry["reclaimable"] for entry in snapshot["profiles"]))
+        self.assertGreater(snapshot["reclaimable_bytes"], 0)
         self.assertTrue(snapshot["shared"])
         self.assertEqual(len(snapshot["generations"]), 1)
         self.assertGreater(snapshot["generations_bytes"], 0)
