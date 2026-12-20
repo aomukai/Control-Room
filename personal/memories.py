@@ -117,6 +117,11 @@ def ensure_catalog(db):
         scope TEXT NOT NULL UNIQUE REFERENCES mycelia(id),
         source_scope TEXT REFERENCES mycelia(id)
     )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS storage_settings (
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+        mycelium_root TEXT, backup_root TEXT, backup_interval_hours INTEGER,
+        backup_retention INTEGER, volume_dev INTEGER, volume_ino INTEGER, updated TEXT
+    )""")
 
 
 def checked_database(path):
@@ -155,22 +160,14 @@ class CaptureTransaction:
 class Library:
     def __init__(self, root, source, attachments=(), mycelium_root=None):
         self.root = checked_path(root)
-        self.mycelium_root = self.root if mycelium_root is None else checked_path(mycelium_root)
+        requested_root = None if mycelium_root is None else checked_path(mycelium_root)
         source = checked_path(source)
+        self.source = source
         if self.root == source or source in self.root.parents or self.root in source.parents:
             raise ValueError("The data directory must be separate from the memory source code.")
         markers = (p / ".git" for p in (self.root, *self.root.parents))
         if any(marker.is_file() or (marker / "HEAD").is_file() for marker in markers):
             raise ValueError("The data directory must be outside repositories.")
-        if self.mycelium_root != self.root:
-            if (self.mycelium_root == source or source in self.mycelium_root.parents
-                    or self.mycelium_root in source.parents):
-                raise ValueError("The Mycelium directory must be separate from the memory source code.")
-            if self.mycelium_root in self.root.parents or self.root in self.mycelium_root.parents:
-                raise ValueError("The Mycelium directory must not contain the data directory or sit inside it.")
-            if any((p / ".git").is_file() or ((p / ".git") / "HEAD").is_file()
-                   for p in (self.mycelium_root, *self.mycelium_root.parents)):
-                raise ValueError("The Mycelium directory must be outside repositories.")
         if not (source / "mycelium" / "store.py").is_file():
             raise ValueError("The configured memory source directory is missing the native store code.")
 
@@ -203,10 +200,6 @@ class Library:
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         if not _WINDOWS and self.root.stat().st_mode & 0o077:
             raise ValueError("The data directory must be private to its owner (chmod 700).")
-        if self.mycelium_root != self.root:
-            self.mycelium_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-            if not _WINDOWS and self.mycelium_root.stat().st_mode & 0o077:
-                raise ValueError("The Mycelium directory must be private to its owner (chmod 700).")
         self.catalog = checked_database(self.root / "control-room.sqlite3")
         if self.catalog.exists():
             with closing(sqlite3.connect(self.catalog.as_uri() + "?mode=ro", uri=True)) as db:
@@ -216,6 +209,24 @@ class Library:
             raise ValueError("Choose an empty directory for Control Room data.")
         with closing(sqlite3.connect(self.catalog)) as db, db:
             ensure_catalog(db)
+        # Precedence (contract §5.2): the catalog's recorded root wins, then the
+        # `--mycelium-root` flag, then the legacy default of M == D.
+        stored = self._stored_mycelium_root()
+        self.volume_error = None
+        effective = stored[0] if stored else requested_root
+        if stored is not None:
+            try:
+                effective = checked_path(effective)
+            except ValueError:
+                # A recorded root that is no longer a plain directory (a symlink,
+                # say) is reported, never silently dereferenced (conflict C6).
+                self.volume_error = ("The recorded Mycelium directory is not a plain directory. "
+                                     "Reconnect the original volume before writing memory.")
+                effective = self.root
+        self.mycelium_root = self.root if effective is None else effective
+        self._validate_mycelium_root(self.mycelium_root)
+        self._mount_mycelium_root(stored)
+        with closing(sqlite3.connect(self.catalog)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             for marker in self.root.glob(".setup-*"):
                 instance_id = marker.name.removeprefix(".setup-")
@@ -310,6 +321,196 @@ class Library:
     def _remember_layout(self, scope, layout, slug):
         self._layouts[scope] = (layout, slug) if layout == "manifest" and slug else ("legacy", None)
 
+    # --- Mycelium root configuration and volume guard (contract §3.1, §5.4) --
+
+    def _stored_mycelium_root(self):
+        """The root recorded in the catalog, with its durable volume identity."""
+        with closing(sqlite3.connect(checked_database(self.catalog))) as db:
+            if not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_settings'"
+            ).fetchone():
+                return None
+            row = db.execute(
+                "SELECT mycelium_root, volume_dev, volume_ino FROM storage_settings WHERE singleton=1"
+            ).fetchone()
+        if row is None or not row[0]:
+            return None
+        return Path(row[0]), row[1], row[2]
+
+    def _validate_mycelium_root(self, path):
+        """The static invariants of `M`; M == D keeps the legacy single check."""
+        if path == self.root:
+            return
+        if path == self.source or self.source in path.parents or path in self.source.parents:
+            raise ValueError("The Mycelium directory must be separate from the memory source code.")
+        if path in self.root.parents or self.root in path.parents:
+            raise ValueError("The Mycelium directory must not contain the data directory or sit inside it.")
+        if any((p / ".git").is_file() or ((p / ".git") / "HEAD").is_file() for p in (path, *path.parents)):
+            raise ValueError("The Mycelium directory must be outside repositories.")
+
+    @staticmethod
+    def _directory_info(path):
+        try:
+            info = path.stat()
+        except OSError:
+            return None
+        return info if stat.S_ISDIR(info.st_mode) else None
+
+    @staticmethod
+    def _check_private(info):
+        if not _WINDOWS and info.st_mode & 0o077:
+            raise ValueError("The Mycelium directory must be private to its owner (chmod 700).")
+
+    def _record_volume(self, path, info):
+        """Persist the effective root and its `(st_dev, st_ino)` identity durably."""
+        now = datetime.now(timezone.utc).isoformat()
+        with closing(sqlite3.connect(checked_database(self.catalog))) as db, db:
+            db.execute("""INSERT INTO storage_settings (singleton, mycelium_root, volume_dev, volume_ino, updated)
+                VALUES (1,?,?,?,?) ON CONFLICT(singleton) DO UPDATE SET mycelium_root=excluded.mycelium_root,
+                volume_dev=excluded.volume_dev, volume_ino=excluded.volume_ino, updated=excluded.updated""",
+                (str(path), info.st_dev, info.st_ino, now))
+
+    def _mount_mycelium_root(self, stored):
+        """Create or verify `M` and persist its volume identity.
+
+        A root this installation already recorded is never recreated: a missing
+        or substituted directory sets `volume_error` so every write refuses
+        (contract §5.4, decision D9)."""
+        if self.volume_error or self.mycelium_root == self.root:
+            return
+        if stored is not None and stored[0] == self.mycelium_root:
+            recorded_dev, recorded_ino = stored[1], stored[2]
+            info = self._directory_info(self.mycelium_root)
+            if info is None:
+                self.volume_error = ("The Mycelium directory is not available. Reconnect the volume "
+                                     "that holds the minds before writing memory.")
+                return
+            if recorded_dev is not None and (info.st_dev, info.st_ino) != (recorded_dev, recorded_ino):
+                self.volume_error = ("The Mycelium directory is not the volume this installation "
+                                     "recorded. Reconnect the original volume before writing memory.")
+                return
+            self._check_private(info)
+            if recorded_dev is None:
+                self._record_volume(self.mycelium_root, info)
+            return
+        info = self._directory_info(self.mycelium_root)
+        if info is None:
+            self.mycelium_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            info = self.mycelium_root.stat()
+        self._check_private(info)
+        self._record_volume(self.mycelium_root, info)
+
+    def require_volume(self, scope=None):
+        """Refuse a write that touches `M` when it is missing or substituted.
+
+        With a scope, only a mind stored under `M` is guarded: a legacy mind's
+        store sits at `D` and stays writable (contract §5.4)."""
+        row = self._layout_row(scope) if scope is not None else None
+        if scope is not None and (row is None or row[0] != "manifest"):
+            return
+        if self.volume_error:
+            raise InputError(self.volume_error)
+        if row is not None and self._directory_info(self.mycelium_root / row[1]) is None:
+            raise InputError("The mind's Mycelium directory is missing. Reconnect the volume that holds it.")
+
+    def storage_settings(self):
+        row = None
+        with closing(sqlite3.connect(checked_database(self.catalog))) as db:
+            if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_settings'"
+            ).fetchone():
+                row = db.execute("""SELECT mycelium_root, backup_root, backup_interval_hours,
+                    backup_retention, volume_dev, volume_ino, updated
+                    FROM storage_settings WHERE singleton=1""").fetchone()
+        settings = dict.fromkeys(
+            ("myceliumRoot", "backupRoot", "backupIntervalHours", "backupRetention",
+             "volumeDev", "volumeIno", "updated"))
+        if row:
+            settings.update(dict(zip(settings, row)))
+        return settings
+
+    def storage_minds(self):
+        """Every registered mind with its layout, path and availability, for Settings."""
+        with closing(sqlite3.connect(checked_database(self.catalog))) as db:
+            rows = db.execute("""SELECT mycelia.id, mycelia.name, mycelia.layout, mycelia.slug,
+                    mycelia.manifest_fingerprint, identities.name
+                FROM mycelia LEFT JOIN identity_bindings ON identity_bindings.scope=mycelia.id
+                LEFT JOIN identities ON identities.id=identity_bindings.identity
+                ORDER BY mycelia.normalized_name, mycelia.id""").fetchall()
+        unavailable = {item["id"] for item in self.scan_anomalies() if item["kind"] == "volume"}
+        result = []
+        for scope, store_name, layout, slug, _fingerprint, identity_name in rows:
+            self._remember_layout(scope, layout, slug)
+            path = self.store_path(scope)
+            exists = path.is_file()
+            result.append({
+                "id": scope, "name": identity_name or store_name, "layout": self.layout(scope),
+                "slug": slug, "path": str(path), "available": exists and scope not in unavailable,
+                "bytes": path.stat().st_size if exists else 0,
+                "manifest": self.manifest_path(scope) is not None,
+            })
+        return result
+
+    def storage_status(self):
+        """The Settings storage summary; backup and journal state arrive in stages 3-4."""
+        return {
+            "roots": {
+                "data": str(self.root),
+                "mycelium": str(self.mycelium_root),
+                "legacy": self.mycelium_root == self.root,
+            },
+            "settings": self.storage_settings(),
+            "volume": {"ok": self.volume_error is None, "error": self.volume_error},
+            "minds": self.storage_minds(),
+            "backups": None,
+            "journal": None,
+        }
+
+    def set_mycelium_root(self, path, *, dry_run=False):
+        """Validate and set `M` (contract §3.1, §5.3): dry-run first, never migrating."""
+        if not isinstance(path, str) or not path.strip():
+            raise InputError("Enter the folder that will hold the Mycelium minds.")
+        try:
+            target = checked_path(Path(path).expanduser())
+        except ValueError as error:
+            raise InputError("Choose a real folder, not a symlink, for the Mycelium directory.") from error
+        if not Path(path).expanduser().is_absolute():
+            raise InputError("Use an absolute path for the Mycelium directory.")
+        self._validate_mycelium_root(target)
+        stranded = [row["name"] for row in self.storage_minds() if row["layout"] == "manifest"]
+        probe = target if target.is_dir() else target.parent
+        try:
+            usage = os.statvfs(probe)
+            free_bytes = usage.f_bavail * usage.f_frsize
+        except OSError:
+            free_bytes = None
+        plan = {
+            "dryRun": bool(dry_run), "myceliumRoot": str(target), "previous": str(self.mycelium_root),
+            "legacy": target == self.root, "exists": target.is_dir(), "freeBytes": free_bytes,
+            "mindsToMigrate": stranded,
+        }
+        if target == self.mycelium_root:
+            return {**plan, "changed": False}
+        if dry_run:
+            return {**plan, "changed": False}
+        if stranded:
+            raise InputError("Migrate the minds in the current Mycelium directory before changing it.")
+        if target != self.root:
+            info = self._directory_info(target)
+            if info is None:
+                target.mkdir(mode=0o700, parents=True, exist_ok=True)
+                info = target.stat()
+            self._check_private(info)
+            self._record_volume(target, info)
+        else:
+            with closing(sqlite3.connect(checked_database(self.catalog))) as db, db:
+                db.execute("""UPDATE storage_settings SET mycelium_root=NULL, volume_dev=NULL,
+                    volume_ino=NULL, updated=? WHERE singleton=1""",
+                    (datetime.now(timezone.utc).isoformat(),))
+        self.mycelium_root = target
+        self.volume_error = None
+        return {**plan, "changed": True}
+
     def layout(self, scope):
         row = self._layout_row(scope)
         return row[0] if row else "legacy"
@@ -353,6 +554,10 @@ class Library:
             return self.mycelium_root / row[1] / "manifest.json"
         return None
 
+    def _manifest_present(self, scope):
+        path = self.manifest_path(scope)
+        return path is not None and path.is_file()
+
     @staticmethod
     def read_manifest(path):
         try:
@@ -367,6 +572,7 @@ class Library:
         Written after the store is durable and verified, and before the registry
         switch; it carries no credentials and no transcript text. Returns the
         fingerprint the caller must record in the catalog."""
+        self.require_volume(scope)
         directory = self.mycelium_root / slug
         path = checked_database(directory / "store.sqlite3")
         if not path.is_file() or not self._valid_store(path):
@@ -407,7 +613,7 @@ class Library:
         identity and store id come from the manifest, so a copied directory stays
         the same mind. A store without a manifest is left alone and reported by
         `scan_anomalies` instead."""
-        if not self.mycelium_root.is_dir():
+        if self.volume_error or not self.mycelium_root.is_dir():
             return []
         found = []
         for directory in sorted(self.mycelium_root.iterdir()):
@@ -461,6 +667,7 @@ class Library:
         """Reserve a store location for a new mind under the current root policy."""
         if self.mycelium_root == self.root:
             return "legacy", None, checked_database(self.root / f"{scope}.sqlite3")
+        self.require_volume()
         slug = mind_slug(name)
         number = 2
         while (db.execute("SELECT 1 FROM mycelia WHERE slug=?", (slug,)).fetchone()
@@ -788,17 +995,28 @@ class Library:
             return False
 
     def scan_anomalies(self):
-        """Report unregistered, missing, invalid or orphaned memory stores."""
+        """Report unregistered, missing, invalid, orphaned or unavailable stores."""
         with closing(sqlite3.connect(checked_database(self.catalog))) as db:
-            rows = db.execute("""SELECT mycelia.id, mycelia.name,
+            rows = db.execute("""SELECT mycelia.id, mycelia.name, mycelia.layout, mycelia.slug,
+                    mycelia.manifest_fingerprint,
                     CASE WHEN identity_bindings.scope IS NULL THEN 0 ELSE 1 END
                 FROM mycelia LEFT JOIN identity_bindings ON identity_bindings.scope=mycelia.id
                 ORDER BY mycelia.normalized_name, mycelia.id""").fetchall()
         known = {row[0] for row in rows}
         anomalies = []
-        for scope, name, bound in rows:
+        for scope, name, layout, slug, fingerprint, bound in rows:
+            self._remember_layout(scope, layout, slug)
             path = self.store_path(scope)
             exists = path.is_file()
+            if self.layout(scope) == "manifest" and (
+                    self.volume_error or (fingerprint and not self._manifest_present(scope))):
+                anomalies.append({
+                    "id": scope, "name": name, "kind": "volume", "hasStore": exists,
+                    "bytes": path.stat().st_size if exists else 0,
+                    "error": self.volume_error
+                             or "The mind's manifest is missing; the volume may not be the recorded one.",
+                })
+                continue
             if not bound:
                 anomalies.append({"id": scope, "name": name, "kind": "unregistered",
                                   "hasStore": exists, "bytes": path.stat().st_size if exists else 0})
@@ -808,6 +1026,8 @@ class Library:
                                   "hasStore": exists, "bytes": path.stat().st_size if exists else 0})
         seen = set()
         for directory in (self.root, self.mycelium_root):
+            if not directory.is_dir():
+                continue
             for path in sorted(directory.iterdir()):
                 match = re.fullmatch(r"([a-f0-9]{32})\.sqlite3", path.name)
                 if match and match[1] not in known and path.is_file() and path not in seen:
@@ -822,6 +1042,7 @@ class Library:
             raise InputError("Choose a memory store to restore.")
         name = clean_name(name)
         normalized_name = name_key(name)
+        self.require_volume(scope)
         path = self.store_path(scope)
         marker = self.root / f".setup-{scope}"
         marked = registered = False
@@ -881,6 +1102,7 @@ class Library:
         active = self.personal_ai()
         if active and active["id"] == scope:
             raise InputError("The active mind cannot be deleted here.")
+        self.require_volume(scope)
         stored_layout = self._layout_row(scope)
         with closing(sqlite3.connect(checked_database(self.catalog))) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -955,6 +1177,7 @@ class Library:
                 yield store
             return
         self.require_personal(instance_id)
+        self.require_volume(instance_id)
         path = self.store_path(instance_id)
         if not path.is_file():
             raise ValueError("The selected mind's memory store is missing.")

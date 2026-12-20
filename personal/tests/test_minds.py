@@ -204,6 +204,121 @@ class MindsTest(unittest.TestCase):
         self.assertEqual(reopened.discover_minds(), [])
         self.assertEqual(reopened.scan_anomalies(), [])
 
+        # Acceptance 3 (stage 2): the deferral path records no Mycelium root.
+        self.assertIsNone(self.library.volume_error)
+        self.assertIsNone(self.library.storage_settings()["myceliumRoot"])
+        status = self.library.storage_status()
+        self.assertTrue(status["roots"]["legacy"])
+        self.assertEqual(status["roots"]["mycelium"], status["roots"]["data"])
+        self.assertTrue(status["volume"]["ok"])
+        self.assertEqual({item["layout"] for item in status["minds"]}, {"legacy"})
+
+    def test_missing_or_substituted_mycelium_root_refuses_writes(self):
+        # Acceptance 6: a swapped-in directory at the recorded M is detected by
+        # volume identity and refuses every write without minting a new mind.
+        root = Path(self._tmp.name) / "volume-data"
+        library = Library(root, SOURCE, mycelium_root=self.mycelium)
+        mind = library.start_personal_ai("Only Mind")
+        self.assertIsNone(library.volume_error)
+        settings = library.storage_settings()
+        self.assertEqual(settings["myceliumRoot"], str(self.mycelium))
+        self.assertEqual((settings["volumeDev"], settings["volumeIno"]),
+                         (self.mycelium.stat().st_dev, self.mycelium.stat().st_ino))
+        self.assertEqual(library.layout(mind["id"]), "manifest")
+
+        # Emptied in place: the recorded manifest is gone, so the mind is
+        # reported unavailable even though the directory's identity may match.
+        shutil.rmtree(self.mycelium)
+        self.mycelium.mkdir(mode=0o700)
+        emptied = Library(root, SOURCE)
+        self.assertEqual(emptied.discover_minds(), [])
+        self.assertIn("volume", {item["kind"] for item in emptied.scan_anomalies()})
+        row = next(item for item in emptied.storage_minds() if item["id"] == mind["id"])
+        self.assertFalse(row["available"])
+        with self.assertRaises(ValueError):
+            emptied.capture(mind["id"], "blocked", operation_id="blocked-op")
+        self.assertEqual(list(self.mycelium.iterdir()), [])
+
+        # A recorded identity that no longer matches is a different volume: the
+        # guard refuses every write and never mints a replacement mind.
+        with closing(sqlite3.connect(emptied.catalog)) as db, db:
+            db.execute("UPDATE storage_settings SET volume_ino=? WHERE singleton=1", (0,))
+        reopened = Library(root, SOURCE)
+        self.assertIsNotNone(reopened.volume_error)
+        self.assertFalse(reopened.storage_status()["volume"]["ok"])
+        with self.assertRaises(InputError):
+            reopened.capture(mind["id"], "blocked", operation_id="blocked-op-2")
+        with self.assertRaises(InputError):
+            reopened.add_mind("Should Not Appear")
+        self.assertEqual(list(self.mycelium.iterdir()), [])
+
+        # A different filesystem is recorded as a different volume.
+        shm = Path("/dev/shm")
+        if shm.is_dir() and shm.stat().st_dev != self.root.stat().st_dev:
+            with tempfile.TemporaryDirectory(dir=shm) as shm_dir:
+                other = Path(shm_dir) / "mycelium"
+                other.mkdir(mode=0o700)
+                probe = Library(Path(self._tmp.name) / "device-data", SOURCE, mycelium_root=other)
+                self.assertEqual(probe.storage_settings()["volumeDev"], other.stat().st_dev)
+                self.assertNotEqual(probe.storage_settings()["volumeDev"], self.root.stat().st_dev)
+
+    def test_mycelium_root_paths_spaces_unicode_and_refusals(self):
+        # Acceptance 8: spaces and Unicode are usable; a symlinked or nested
+        # root is refused rather than silently dereferenced.
+        spacey = Path(self._tmp.name) / "my celium ünïcode"
+        library = Library(self.root, SOURCE, mycelium_root=spacey)
+        mind = library.add_mind("Space Mind")
+        row = next(item for item in library.minds() if item["id"] == mind["id"])
+        self.assertEqual(row["layout"], "manifest")
+        self.assertEqual(row["slug"], "space-mind")
+        self.assertTrue((spacey / "space-mind" / "store.sqlite3").is_file())
+        self.assertEqual(library.storage_status()["roots"]["mycelium"], str(spacey))
+
+        real = Path(self._tmp.name) / "real-mycelium"
+        real.mkdir(mode=0o700)
+        link = Path(self._tmp.name) / "linked-mycelium"
+        link.symlink_to(real)
+        with self.assertRaises(ValueError):
+            Library(Path(self._tmp.name) / "link-data", SOURCE, mycelium_root=link)
+
+        fresh = Path(self._tmp.name) / "nested-data"
+        with self.assertRaises(ValueError):
+            Library(fresh, SOURCE, mycelium_root=fresh / "nested")
+
+        with self.assertRaises(InputError):
+            library.set_mycelium_root("relative/mycelium")
+        with self.assertRaises(InputError):
+            library.set_mycelium_root(str(link))
+
+    def test_set_mycelium_root_dry_run_then_commit(self):
+        # Acceptance 6/8: the dry run writes nothing; the commit is durable and
+        # is refused while minds would be stranded under the old root.
+        target = Path(self._tmp.name) / "configured"
+        plan = self.library.set_mycelium_root(str(target), dry_run=True)
+        self.assertTrue(plan["dryRun"])
+        self.assertFalse(plan["changed"])
+        self.assertFalse(target.exists())
+        self.assertIsNone(self.library.storage_settings()["myceliumRoot"])
+
+        result = self.library.set_mycelium_root(str(target))
+        self.assertTrue(result["changed"])
+        self.assertEqual(self.library.mycelium_root, target)
+        settings = self.library.storage_settings()
+        self.assertEqual(settings["myceliumRoot"], str(target))
+        self.assertEqual(settings["volumeIno"], target.stat().st_ino)
+
+        reopened = Library(self.root, SOURCE)
+        self.assertEqual(reopened.mycelium_root, target)
+        mind = reopened.add_mind("After Configure")
+        self.assertEqual(reopened.layout(mind["id"]), "manifest")
+        elsewhere = Path(self._tmp.name) / "elsewhere"
+        stranded = reopened.set_mycelium_root(str(elsewhere), dry_run=True)
+        self.assertEqual(stranded["mindsToMigrate"], ["After Configure"])
+        with self.assertRaises(InputError):
+            reopened.set_mycelium_root(str(elsewhere))
+        self.assertEqual(reopened.mycelium_root, target)
+        self.assertFalse(elsewhere.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

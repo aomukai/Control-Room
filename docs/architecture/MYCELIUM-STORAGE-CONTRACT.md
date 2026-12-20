@@ -288,7 +288,8 @@ ALTER TABLE mycelia ADD COLUMN manifest_fingerprint TEXT;             -- for ano
 CREATE TABLE IF NOT EXISTS storage_settings (            -- singleton row
     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
     mycelium_root TEXT, backup_root TEXT, backup_interval_hours INTEGER,
-    backup_retention INTEGER, updated TEXT
+    backup_retention INTEGER, updated TEXT,
+    volume_dev INTEGER, volume_ino INTEGER       -- durable (st_dev, st_ino) identity of M (§5.4, C6)
 );
 CREATE TABLE IF NOT EXISTS backup_index (
     mind TEXT NOT NULL, path TEXT NOT NULL, kind TEXT NOT NULL,      -- 'scheduled' | 'manual' | 'pre-restore' | 'migration-archive'

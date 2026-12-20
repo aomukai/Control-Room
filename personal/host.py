@@ -78,6 +78,7 @@ DASHBOARD_WRITES = (
     ("DELETE", re.compile(r"/api/openai-providers(?:/.*)?")),
     ("POST", re.compile(r"/api/provider-templates")),
     ("DELETE", re.compile(r"/api/provider-templates/[a-f0-9]{32}")),
+    ("POST", re.compile(r"/api/storage/root")),
 )
 DASHBOARD_WRITE_ERROR = "This is a personal dashboard. Manage cores and providers in Control Room."
 MAX_BODY = 8 * 1024 * 1024
@@ -536,6 +537,17 @@ class Handler(BaseHTTPRequestHandler):
                 raise KeyError(path)
             data = self.body(("id",))
             self.json(200, library.delete_anomaly(data["id"]))
+            return True
+        if path == "/api/storage":
+            if self.command != "GET":
+                raise KeyError(path)
+            self.json(200, library.storage_status())
+            return True
+        if path == "/api/storage/root":
+            if self.command != "POST":
+                raise KeyError(path)
+            data = self.body(("path",), ("dryRun",))
+            self.json(200, library.set_mycelium_root(data["path"], dry_run=bool(data.get("dryRun"))))
             return True
         presets = self.server.presets
         processing = PROCESSING_ROUTE.fullmatch(path)
@@ -1282,6 +1294,10 @@ def main():
         bundled_source if bundled_source.is_dir() else PUBLIC.parents[2] / "Mycelium"
     )
     parser.add_argument("--mycelium-source", type=Path, default=default_source)
+    parser.add_argument("--mycelium-root", type=Path, default=None,
+                        help="Directory that holds the Mycelium minds (default: the data root)")
+    parser.add_argument("--attach", action="append", default=[], metavar="NAME=/ABS/PATH",
+                        help="Register an offline memory store snapshot read-only")
     parser.add_argument("--workspace", type=Path, action="append", default=[])
     parser.add_argument("--agent-runtimes", type=Path, metavar="FILE",
                         help="JSON file of ACP agent commands and isolated settings")
@@ -1328,7 +1344,7 @@ def main():
     from workspaces import Workspaces
 
     try:
-        library = Library(args.data_root, args.mycelium_source)
+        library = Library(args.data_root, args.mycelium_source, args.attach, args.mycelium_root)
         workspaces = Workspaces(
             args.workspace, protected_roots=[library.root, args.mycelium_source],
             store=library.root / "workspaces.json",
