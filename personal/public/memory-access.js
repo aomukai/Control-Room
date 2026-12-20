@@ -101,7 +101,7 @@
 
   function syncDestination() {
     queueMicrotask(() => {
-      const route = mode === "workbench" ? null
+      const route = window.memorySurfaceActive?.() ? null
         : mode === "chat-workbench" && workbenchAgent === "direct" ? window.directMemoryDestination?.()
           : window.nativeMemoryDestination?.();
       window.activateMemoryDestination(route);

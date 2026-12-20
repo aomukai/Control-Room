@@ -24,6 +24,7 @@
     <script src="/presets.js" defer></script>
     <script src="/simple-chat.js" defer></script>
     <script src="/memory-settings.js" defer></script>
+    <script src="/storage.js" defer></script>
     <script src="/dreaming.js" defer></script>
     <script src="/openai-providers.js" defer></script>
     <script src="/appearance.js" defer></script>
@@ -40,7 +41,7 @@
             </span>
             <span class="btn-text">Workbench</span>
           </button>
-          <button type="button" class="sidebar-btn" id="btn-explorer-compendium" data-mode="workbench" aria-controls="workbench" aria-pressed="false" aria-keyshortcuts="Alt+3" title="Memory" aria-label="Memory">
+          <button type="button" class="sidebar-btn" id="btn-explorer-compendium" aria-controls="storage-panel-memories" aria-pressed="false" aria-keyshortcuts="Alt+3" title="Memories" aria-label="Memories">
             <span class="btn-icon">
               <img src="/original/assets/icons/heroicons_outline/rectangle-stack.svg" alt="">
             </span>
@@ -197,47 +198,6 @@
                 </div>
               </div>
             </section>
-            <div id="workbench" class="view-panel memory-view" hidden>
-              <div id="memory-widgets" class="memory-widgets">
-                <section class="panel" id="remember-panel" aria-labelledby="remember-heading">
-                  <h2 id="remember-heading">Give it a memory</h2>
-                  <form id="remember-form">
-                    <label for="memory-text">Memory text</label>
-                    <textarea id="memory-text" name="text" rows="4" required></textarea>
-                    <div class="actions">
-                      <button class="primary" id="remember-button" type="submit">Save memory</button>
-                      <p class="status" id="remember-status" role="status"></p>
-                    </div>
-                    <p class="error" id="remember-error" role="alert"></p>
-                  </form>
-                </section>
-                <section class="panel" id="recall-panel" aria-labelledby="recall-heading">
-                  <h2 id="recall-heading">Recall</h2>
-                  <form id="recall-form" role="search" aria-labelledby="recall-heading">
-                    <label for="recall-query">Search memories</label>
-                    <div class="search-row">
-                      <input id="recall-query" name="q" type="search" autocomplete="off">
-                      <button type="submit">Search</button>
-                      <button id="clear-search" type="button">Clear</button>
-                    </div>
-                  </form>
-                  <p class="status" id="recall-status" role="status"></p>
-                  <p class="error" id="recall-error" role="alert"></p>
-                  <ul class="memory-list" id="recall-memories"></ul>
-                </section>
-                <details class="panel ask-panel" id="ask-panel">
-                  <summary id="ask-heading">Ask from memory</summary>
-                  <form id="ask-form">
-                    <label for="question">Question for this mind</label>
-                    <textarea id="question" name="question" rows="4" required></textarea>
-                    <div class="actions">
-                      <button class="primary" id="ask-button" type="submit">Open in Agent chat</button>
-                    </div>
-                    <p class="error" id="ask-error" role="alert"></p>
-                  </form>
-                </details>
-              </div>
-            </div>
             <section id="files-view" class="view-panel" hidden aria-labelledby="files-heading">
               <h2 id="files-heading" class="sr-only">IDE</h2>
               <div id="editor-view" class="view-panel active">
@@ -580,6 +540,106 @@
                   </label>
                 </details>
               </div>
+              <section class="scope-panel" id="storage-settings" aria-labelledby="storage-heading">
+                <h2 id="storage-heading">Mycelium &amp; Storage</h2>
+                <div class="storage-tabs" role="tablist" aria-labelledby="storage-heading">
+                  <button type="button" class="storage-tab" id="storage-tab-minds" role="tab" data-storage-tab="minds" aria-controls="storage-panel-minds" aria-selected="true">Mycelia</button>
+                  <button type="button" class="storage-tab" id="storage-tab-backups" role="tab" data-storage-tab="backups" aria-controls="storage-panel-backups" aria-selected="false" tabindex="-1">Backups</button>
+                  <button type="button" class="storage-tab" id="storage-tab-runtime" role="tab" data-storage-tab="runtime" aria-controls="storage-panel-runtime" aria-selected="false" tabindex="-1">Runtime files</button>
+                  <button type="button" class="storage-tab" id="storage-tab-memories" role="tab" data-storage-tab="memories" aria-controls="storage-panel-memories" aria-selected="false" tabindex="-1">Memories</button>
+                </div>
+                <div class="storage-panel" id="storage-panel-minds" role="tabpanel" aria-labelledby="storage-tab-minds">
+                  <p class="status" id="storage-roots" role="status"></p>
+                  <p class="status" id="storage-summary" role="status"></p>
+                  <p class="error" id="storage-error" role="alert"></p>
+                  <ul id="storage-minds" class="runtime-list"></ul>
+                  <details>
+                    <summary>Move the Mycelium folder</summary>
+                    <form id="storage-root-form" class="sidebar-form">
+                      <label for="storage-root-path">Mycelium folder</label>
+                      <input id="storage-root-path" spellcheck="false" autocomplete="off" placeholder="/home/me/Mycelium">
+                      <div class="actions">
+                        <button type="button" id="storage-root-check">Check</button>
+                        <button type="submit" id="storage-root-save">Save</button>
+                      </div>
+                    </form>
+                    <p class="status" id="storage-root-status" role="status"></p>
+                  </details>
+                  <div class="actions">
+                    <button type="button" id="storage-manage-minds">Manage minds</button>
+                    <button type="button" id="storage-reload">Reload</button>
+                  </div>
+                </div>
+                <div class="storage-panel" id="storage-panel-backups" role="tabpanel" aria-labelledby="storage-tab-backups" hidden>
+                  <p class="status" id="backup-policy" role="status"></p>
+                  <form id="backup-policy-form" class="sidebar-form">
+                    <label for="backup-root">Backup folder</label>
+                    <input id="backup-root" spellcheck="false" autocomplete="off" placeholder="Leave empty for the Mycelium backups folder">
+                    <label for="backup-interval">Interval (hours)</label>
+                    <input id="backup-interval" type="number" min="1" step="1">
+                    <label for="backup-retention">Archives kept per mind</label>
+                    <input id="backup-retention" type="number" min="1" step="1">
+                    <div class="actions">
+                      <button type="submit" id="backup-save">Save policy</button>
+                      <button type="button" id="backup-now">Back up now</button>
+                    </div>
+                  </form>
+                  <p class="status" id="backup-status" role="status"></p>
+                  <p class="error" id="backup-error" role="alert"></p>
+                  <ul id="backup-minds" class="runtime-list"></ul>
+                </div>
+                <div class="storage-panel" id="storage-panel-runtime" role="tabpanel" aria-labelledby="storage-tab-runtime" hidden>
+                  <p class="status" id="runtime-summary" role="status"></p>
+                  <p class="error" id="runtime-error" role="alert"></p>
+                  <ul id="runtime-items" class="runtime-list"></ul>
+                  <div class="actions">
+                    <button type="button" id="runtime-delete">Delete inactive</button>
+                    <button type="button" id="runtime-reload">Reload</button>
+                  </div>
+                </div>
+                <div class="storage-panel" id="storage-panel-memories" role="tabpanel" aria-labelledby="storage-tab-memories" hidden>
+                  <p class="status" id="storage-memories-status" role="status"></p>
+                  <div id="memory-widgets" class="memory-widgets">
+                    <section class="panel" id="remember-panel" aria-labelledby="remember-heading">
+                      <h2 id="remember-heading">Give it a memory</h2>
+                      <form id="remember-form">
+                        <label for="memory-text">Memory text</label>
+                        <textarea id="memory-text" name="text" rows="4" required></textarea>
+                        <div class="actions">
+                          <button class="primary" id="remember-button" type="submit">Save memory</button>
+                          <p class="status" id="remember-status" role="status"></p>
+                        </div>
+                        <p class="error" id="remember-error" role="alert"></p>
+                      </form>
+                    </section>
+                    <section class="panel" id="recall-panel" aria-labelledby="recall-heading">
+                      <h2 id="recall-heading">Recall</h2>
+                      <form id="recall-form" role="search" aria-labelledby="recall-heading">
+                        <label for="recall-query">Search memories</label>
+                        <div class="search-row">
+                          <input id="recall-query" name="q" type="search" autocomplete="off">
+                          <button type="submit">Search</button>
+                          <button id="clear-search" type="button">Clear</button>
+                        </div>
+                      </form>
+                      <p class="status" id="recall-status" role="status"></p>
+                      <p class="error" id="recall-error" role="alert"></p>
+                      <ul class="memory-list" id="recall-memories"></ul>
+                    </section>
+                    <details class="panel ask-panel" id="ask-panel">
+                      <summary id="ask-heading">Ask from memory</summary>
+                      <form id="ask-form">
+                        <label for="question">Question for this mind</label>
+                        <textarea id="question" name="question" rows="4" required></textarea>
+                        <div class="actions">
+                          <button class="primary" id="ask-button" type="submit">Open in Agent chat</button>
+                        </div>
+                        <p class="error" id="ask-error" role="alert"></p>
+                      </form>
+                    </details>
+                  </div>
+                </div>
+              </section>
             </section>
             <section id="native-view" hidden aria-labelledby="native-heading">
               <div id="chat-panel">

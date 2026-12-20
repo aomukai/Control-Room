@@ -605,12 +605,22 @@ bindPaneResize("console-resize", "bottom-console", "--console-height", -1, {
   max: () => Math.floor(window.innerHeight * 0.85),
 });
 
+// The Memories surface moved into Settings, so the remember/recall widgets are
+// reachable only while that panel is the visible one.
+function memorySurfaceActive() {
+  return mode === "settings-view" && window.storagePanelActive?.("memories") === true;
+}
+window.memorySurfaceActive = memorySurfaceActive;
+
 function setMode(nextMode) {
   mode = nextMode;
   renderMode();
-  if (mode === "workbench" && activeView) recall(activeView, activeView.appliedQuery);
   document.dispatchEvent(new CustomEvent("mode-change"));
 }
+
+document.addEventListener("storage-panel-change", ({ detail }) => {
+  if (detail.name === "memories" && activeView) recall(activeView, activeView.appliedQuery);
+});
 
 function showIdeConsole(name) {
   for (const button of document.querySelectorAll("[data-console]")) {
@@ -775,6 +785,12 @@ for (const button of modeButtons) {
   button.addEventListener("click", () => setMode(button.dataset.mode));
 }
 
+// The sidebar Memory button opens Settings on its Memories panel.
+element("btn-explorer-compendium").addEventListener("click", () => {
+  setMode("settings-view");
+  window.selectStoragePanel?.("memories");
+});
+
 // The top sidebar button toggles between the IDE and the chat/workbench surface.
 function toggleIdeChat() {
   setMode(mode === "files-view" ? "chat-workbench" : "files-view");
@@ -788,7 +804,11 @@ document.addEventListener("keydown", (event) => {
       element("btn-toggle-mode").click();
       return;
     }
-    const button = modeButtons.find((item) => item.dataset.mode === (event.key === "2" ? "files-view" : "workbench"));
+    if (event.key === "3") {
+      element("btn-explorer-compendium").click();
+      return;
+    }
+    const button = modeButtons.find((item) => item.dataset.mode === "files-view");
     if (button) {
       setMode(button.dataset.mode);
       button.focus();
