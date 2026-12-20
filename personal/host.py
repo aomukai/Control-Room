@@ -20,6 +20,7 @@ import uuid
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from assistant_provider import _split_inline_images
+import cleanup
 from memories import InputError, Library, ReadOnlyError, checked_path, clean_text, MAX_MESSAGE_BYTES
 from pairing import CHALLENGE, COOKIE_LIFETIME, OPERATOR_ERROR, Pairing
 
@@ -80,6 +81,7 @@ DASHBOARD_WRITES = (
     ("DELETE", re.compile(r"/api/provider-templates/[a-f0-9]{32}")),
     ("POST", re.compile(r"/api/storage/root")),
     ("POST", re.compile(r"/api/storage/(?:backups|restore|migrate)")),
+    ("DELETE", re.compile(r"/api/storage/runtime")),
 )
 DASHBOARD_WRITE_ERROR = "This is a personal dashboard. Manage cores and providers in Control Room."
 MAX_BODY = 8 * 1024 * 1024
@@ -372,6 +374,30 @@ class Handler(BaseHTTPRequestHandler):
         scheduler = getattr(self.server, "backup_scheduler", None)
         return {**payload, "schedule": scheduler.status() if scheduler else None}
 
+    def runtime_scope(self):
+        """(live, resumable, blocked): the state behind the runtime-file panel.
+
+        Live sessions come from the agent registry; the durable half (a running
+        turn, a saved checkpoint, a pending decision) is read from every
+        registered mind's chat store. ``blocked`` is set when one of those
+        stores exists but cannot be read, which retains every item rather than
+        offering to delete one that may still be in use (contract §8.3)."""
+        from conversations import runtime_state
+        library = self.server.library
+        live = set()
+        active = library.personal_ai()
+        if active is not None:
+            live.update(session["conversationId"]
+                        for session in self.server.agents.active_sessions(active["id"]))
+        running, owed, blocked = runtime_state(library)
+        return live | running, owed, blocked
+
+    def runtime_payload(self):
+        """The managed runtime-file inventory (contract §8.3)."""
+        live, resumable, blocked = self.runtime_scope()
+        return {"items": cleanup.runtime_inventory(
+            self.server.library.root, live=live, resumable=resumable, blocked=blocked)}
+
     def mercury_settings(self, action):
         """Bridge to Mercury's settings API through its loopback tool proxy.
 
@@ -594,6 +620,27 @@ class Handler(BaseHTTPRequestHandler):
                 self.json(200, library.migrate_mind(data["mind"], confirm=True))
             else:
                 raise InputError("Confirm the migration before it moves the mind's memory store.")
+            return True
+        if path == "/api/storage/runtime":
+            if self.command == "GET":
+                self.json(200, self.runtime_payload())
+                return True
+            if self.command != "DELETE":
+                raise KeyError(path)
+            data = self.body(("items",), ("confirm",))
+            if data.get("confirm") is not True:
+                raise InputError("Confirm the deletion before removing runtime files.")
+            items = data["items"]
+            if not isinstance(items, list) or not items or not all(
+                    isinstance(item, str) and item for item in items):
+                raise InputError("Name the runtime items to delete.")
+            live, resumable, _blocked = self.runtime_scope()
+            try:
+                removed = cleanup.delete_runtime_items(
+                    library.root, items, live=live, resumable=resumable)
+            except ValueError as error:
+                raise InputError(str(error)) from error
+            self.json(200, {"removed": removed, "runtime": self.runtime_payload()})
             return True
         presets = self.server.presets
         processing = PROCESSING_ROUTE.fullmatch(path)

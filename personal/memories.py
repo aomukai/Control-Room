@@ -531,6 +531,11 @@ class Library:
             settings.update(dict(zip(settings, row)))
         return settings
 
+    def registered_ids(self):
+        """Every registered mind's id, whether or not its store is usable."""
+        with closing(sqlite3.connect(checked_database(self.catalog))) as db:
+            return [row[0] for row in db.execute("SELECT id FROM mycelia ORDER BY id")]
+
     def storage_minds(self):
         """Every registered mind with its layout, path and availability, for Settings."""
         with closing(sqlite3.connect(checked_database(self.catalog))) as db:

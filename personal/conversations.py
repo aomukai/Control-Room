@@ -217,6 +217,50 @@ def decision_id(conversation, turn):
     return hashlib.sha256(f"decision:{conversation}:{turn}".encode()).hexdigest()[:32]
 
 
+def chat_state(path):
+    """The durable conversation state behind the runtime-file panel (§8.3).
+
+    Returns ``(running, owed, readable)``: conversation ids whose chat store
+    still records a running turn, ids owing a continuation or a pending
+    decision, and whether the store could be read at all. An absent store is
+    readable and empty — there is no conversation that could owe anything. A
+    store that exists but cannot be read is not readable, which the caller
+    must treat as "retain everything", never as "nothing owed"."""
+    running, owed = set(), set()
+    path = Path(path)
+    if not path.is_file():
+        return running, owed, True
+    try:
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=4)) as db:
+            running = {row[0] for row in db.execute(
+                "SELECT DISTINCT chat FROM turns WHERE state='running'")}
+            owed = {row[0] for row in db.execute(
+                "SELECT DISTINCT chat FROM turns WHERE continuation='pending'")}
+            owed |= {row[0] for row in db.execute(
+                "SELECT DISTINCT conversation FROM pending_decisions WHERE state IN ('pending','starting')")}
+    except sqlite3.Error:
+        return set(), set(), False
+    return running, owed, True
+
+
+def runtime_state(library):
+    """Every durable conversation id behind the runtime-file panel (§8.3).
+
+    ``(running, owed, blocked)``: a running turn the store still records, a
+    conversation owing a continuation or a pending decision, and the reason no
+    complete answer exists. Live sessions come from the registry instead; this
+    is the half that survives a restart."""
+    running, owed, blocked = set(), set(), None
+    for scope in library.registered_ids():
+        found_running, found_owed, readable = chat_state(library.root / f"chat-{scope}.sqlite3")
+        if not readable:
+            blocked = "a mind's conversation store could not be read"
+            continue
+        running |= found_running
+        owed |= found_owed
+    return running, owed, blocked
+
+
 def migrate_conversations(db):
     """Additive, idempotent migration: tolerate a turns table created before
     mid-turn steering was recorded, or before host-owned continuation links."""
