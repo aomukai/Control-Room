@@ -799,6 +799,19 @@ class ACPRuntime(Runtime):
         profile.mkdir(parents=True, mode=0o700, exist_ok=True)
         settings = [*self.config["settings"], *self.config["mounts"]]
         env = {"HOME": "/profile", "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", **self.config["env"]}
+        # Bind the host's shared, validated Hermes runtime store when this core is
+        # a Hermes checkout. sandbox_command() emits a --ro-bind for every settings
+        # entry, so each per-conversation sandbox can execute the pinned runtime
+        # deps without a cross-sandbox writable surface; per-conversation state
+        # stays in /profile/.hermes.
+        from hermes_store import bindings as hermes_bindings, hermes_checkout
+        checkout = hermes_checkout(self.config)
+        if checkout is not None:
+            shared = hermes_bindings(self._data_root, checkout)
+            if shared is not None:
+                store_mounts, store_env = shared
+                settings.extend((Path(source), target) for source, target in store_mounts)
+                env.update(store_env)
         from identity_bridge import card_route
         if self.config.get("subscription"):
             from plan_proxy import PlanProxy
