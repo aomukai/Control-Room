@@ -79,6 +79,7 @@ DASHBOARD_WRITES = (
     ("POST", re.compile(r"/api/provider-templates")),
     ("DELETE", re.compile(r"/api/provider-templates/[a-f0-9]{32}")),
     ("POST", re.compile(r"/api/storage/root")),
+    ("POST", re.compile(r"/api/storage/(?:backups|restore)")),
 )
 DASHBOARD_WRITE_ERROR = "This is a personal dashboard. Manage cores and providers in Control Room."
 MAX_BODY = 8 * 1024 * 1024
@@ -366,6 +367,11 @@ class Handler(BaseHTTPRequestHandler):
         return any(method == self.command and pattern.fullmatch(path)
                    for method, pattern in DASHBOARD_WRITES)
 
+    def storage_payload(self, payload):
+        """Attach the live backup schedule to a storage response (contract §5.3)."""
+        scheduler = getattr(self.server, "backup_scheduler", None)
+        return {**payload, "schedule": scheduler.status() if scheduler else None}
+
     def mercury_settings(self, action):
         """Bridge to Mercury's settings API through its loopback tool proxy.
 
@@ -541,13 +547,42 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/storage":
             if self.command != "GET":
                 raise KeyError(path)
-            self.json(200, library.storage_status())
+            self.json(200, self.storage_payload(library.storage_status()))
             return True
         if path == "/api/storage/root":
             if self.command != "POST":
                 raise KeyError(path)
             data = self.body(("path",), ("dryRun",))
             self.json(200, library.set_mycelium_root(data["path"], dry_run=bool(data.get("dryRun"))))
+            return True
+        if path == "/api/storage/backups":
+            if self.command == "GET":
+                self.json(200, self.storage_payload(library.backup_status()))
+                return True
+            if self.command != "POST":
+                raise KeyError(path)
+            data = self.body(optional=("root", "intervalHours", "retention", "action", "mind"))
+            action = data.get("action")
+            if action is None:
+                self.json(200, library.set_backup_policy(
+                    root=data.get("root"), interval_hours=data.get("intervalHours"),
+                    retention=data.get("retention")))
+            elif action == "backup":
+                scope = data.get("mind")
+                if scope is None:
+                    self.json(200, {"backups": library.backup_all(kind="manual")})
+                else:
+                    self.json(200, library.backup_mind(scope, kind="manual"))
+            else:
+                raise InputError("Unknown backup action.")
+            return True
+        if path == "/api/storage/restore":
+            if self.command != "POST":
+                raise KeyError(path)
+            data = self.body(("mind", "archive", "confirm"))
+            if data["confirm"] is not True:
+                raise InputError("Confirm the restore before it replaces the mind's memory store.")
+            self.json(200, library.restore_backup(data["mind"], data["archive"]))
             return True
         presets = self.server.presets
         processing = PROCESSING_ROUTE.fullmatch(path)
@@ -1398,6 +1433,9 @@ def main():
         scheduler = DreamScheduler(library.root, work.run, work.busy)
         setattr(server, "dream_work", work)
         setattr(server, "dream_scheduler", scheduler)
+        from backup_scheduler import BackupScheduler
+        backup_scheduler = BackupScheduler(library, library.root)
+        setattr(server, "backup_scheduler", backup_scheduler)
         mind = library.personal_ai()
         label = mind["name"] if mind else "Your personal AI"
         if args.service:
@@ -1410,6 +1448,7 @@ def main():
             pass
         finally:
             try:
+                backup_scheduler.close()
                 scheduler.close()
                 server.agents.close()
             finally:

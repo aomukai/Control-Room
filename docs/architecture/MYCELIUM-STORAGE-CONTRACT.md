@@ -289,7 +289,8 @@ CREATE TABLE IF NOT EXISTS storage_settings (            -- singleton row
     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
     mycelium_root TEXT, backup_root TEXT, backup_interval_hours INTEGER,
     backup_retention INTEGER, updated TEXT,
-    volume_dev INTEGER, volume_ino INTEGER       -- durable (st_dev, st_ino) identity of M (§5.4, C6)
+    volume_dev INTEGER, volume_ino INTEGER,      -- durable (st_dev, st_ino) identity of M (§5.4, C6)
+    backup_dev INTEGER, backup_ino INTEGER       -- identity of an explicitly chosen B; NULL for M/backups (§7)
 );
 CREATE TABLE IF NOT EXISTS backup_index (
     mind TEXT NOT NULL, path TEXT NOT NULL, kind TEXT NOT NULL,      -- 'scheduled' | 'manual' | 'pre-restore' | 'migration-archive'
@@ -303,7 +304,12 @@ CREATE TABLE IF NOT EXISTS storage_journal (             -- migration/restore tr
 ```
 
 `mycelium_root` lives in the catalog, not only in the CLI, so the UI can change it and so Mercury can
-read the effective value (§10.3). The CLI flag remains the bootstrap/default.
+read the effective value (§10.3). The CLI flag remains the bootstrap/default. A catalog written by an
+earlier build gains the later `storage_settings` columns (`volume_dev`/`volume_ino`,
+`backup_dev`/`backup_ino`) with `ALTER TABLE … ADD COLUMN` when it is opened; no row is rewritten.
+`backup_root` is only ever stored for a destination the operator explicitly chose: the default
+`M/backups` is resolved on read, so a policy that never chose a destination reports `external: false`
+rather than a stored path with a null identity (§7).
 
 ### 5.3 API additions (Control Room host)
 
