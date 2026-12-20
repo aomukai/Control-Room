@@ -79,7 +79,7 @@ DASHBOARD_WRITES = (
     ("POST", re.compile(r"/api/provider-templates")),
     ("DELETE", re.compile(r"/api/provider-templates/[a-f0-9]{32}")),
     ("POST", re.compile(r"/api/storage/root")),
-    ("POST", re.compile(r"/api/storage/(?:backups|restore)")),
+    ("POST", re.compile(r"/api/storage/(?:backups|restore|migrate)")),
 )
 DASHBOARD_WRITE_ERROR = "This is a personal dashboard. Manage cores and providers in Control Room."
 MAX_BODY = 8 * 1024 * 1024
@@ -583,6 +583,17 @@ class Handler(BaseHTTPRequestHandler):
             if data["confirm"] is not True:
                 raise InputError("Confirm the restore before it replaces the mind's memory store.")
             self.json(200, library.restore_backup(data["mind"], data["archive"]))
+            return True
+        if path == "/api/storage/migrate":
+            if self.command != "POST":
+                raise KeyError(path)
+            data = self.body(("mind",), ("dryRun", "confirm"))
+            if data.get("dryRun"):
+                self.json(200, library.migration_plan(data["mind"]))
+            elif data.get("confirm") is True:
+                self.json(200, library.migrate_mind(data["mind"], confirm=True))
+            else:
+                raise InputError("Confirm the migration before it moves the mind's memory store.")
             return True
         presets = self.server.presets
         processing = PROCESSING_ROUTE.fullmatch(path)

@@ -7,11 +7,13 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import stat
 import sys
 import tarfile
 import tempfile
+import threading
 import unicodedata
 from uuid import uuid4
 
@@ -35,6 +37,15 @@ STORE_FORMAT = "control-room.mycelium.store"
 BACKUP_INTERVAL_HOURS = 24 * 7
 BACKUP_RETENTION = 3
 BACKUP_KINDS = ("scheduled", "manual", "pre-restore", "migration-archive")
+# The writers of a mind's store, exhaustively (contract §6.2). A migration
+# quiesces them through the per-mind gate; this list is what the dry-run plan
+# reports to the operator.
+MIGRATION_WRITERS = (
+    "host capture (Library.capture)",
+    "background transcript processing (memory_processing)",
+    "Dream Mode (dream_work)",
+    "Mercury turns (/simple-chat, /native/start)",
+)
 
 
 def _app_version():
@@ -152,6 +163,10 @@ def ensure_catalog(db):
         created TEXT NOT NULL, bytes INTEGER NOT NULL, verified TEXT, sha256 TEXT,
         PRIMARY KEY (mind, path)
     )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS storage_journal (
+        id TEXT PRIMARY KEY, mind TEXT, operation TEXT, state TEXT NOT NULL,
+        detail TEXT, created TEXT NOT NULL, updated TEXT NOT NULL
+    )""")
 
 
 def checked_database(path):
@@ -185,6 +200,46 @@ class CaptureTransaction:
     def __exit__(self, *exc_info):
         # The outer transaction rolls back on any failed native write.
         return False
+
+
+class _MindGate:
+    """A per-mind reader/writer gate for the migration barrier (contract §6.2).
+
+    Readers and writers hold the read side concurrently; a migration holds the
+    write side, so it waits for the writers already in flight and blocks new
+    ones, without serialising the readers against each other."""
+
+    def __init__(self):
+        self._condition = threading.Condition()
+        self._readers = 0
+        self._writer = False
+
+    @contextmanager
+    def reading(self):
+        with self._condition:
+            while self._writer:
+                self._condition.wait()
+            self._readers += 1
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._readers -= 1
+                if self._readers == 0:
+                    self._condition.notify_all()
+
+    @contextmanager
+    def writing(self):
+        with self._condition:
+            while self._writer or self._readers:
+                self._condition.wait()
+            self._writer = True
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._writer = False
+                self._condition.notify_all()
 
 
 class Library:
@@ -226,6 +281,8 @@ class Library:
         self.cell_max_bytes = getattr(memory, "CELL_MAX_BYTES", memory.MAX_BYTES)
         self.attachments = {}
         self._layouts = {}
+        self._gates = {}
+        self._gates_lock = threading.Lock()
 
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         if not _WINDOWS and self.root.stat().st_mode & 0o077:
@@ -443,6 +500,21 @@ class Library:
         if row is not None and self._directory_info(self.mycelium_root / row[1]) is None:
             raise InputError("The mind's Mycelium directory is missing. Reconnect the volume that holds it.")
 
+    def _gate(self, scope):
+        with self._gates_lock:
+            return self._gates.setdefault(scope, _MindGate())
+
+    @contextmanager
+    def quiesce(self, scope):
+        """Hold the write side of a mind's gate while a migration mutates it (§6.2).
+
+        Every `open` (and so every capture, Dream write and runtime turn) holds
+        the read side, so this waits for the writers already in flight and
+        blocks new ones without serialising the readers."""
+        self.require_volume(scope)
+        with self._gate(scope).writing():
+            yield
+
     def storage_settings(self):
         row = None
         with closing(sqlite3.connect(checked_database(self.catalog))) as db:
@@ -473,16 +545,19 @@ class Library:
             self._remember_layout(scope, layout, slug)
             path = self.store_path(scope)
             exists = path.is_file()
+            legacy = self.root / f"{scope}.sqlite3"
             result.append({
                 "id": scope, "name": identity_name or store_name, "layout": self.layout(scope),
                 "slug": slug, "path": str(path), "available": exists and scope not in unavailable,
                 "bytes": path.stat().st_size if exists else 0,
                 "manifest": self.manifest_path(scope) is not None,
+                # A migrated mind whose legacy file was not yet archived (§6.8).
+                "leftover": str(legacy) if self.layout(scope) == "manifest" and legacy.is_file() else None,
             })
         return result
 
     def storage_status(self):
-        """The Settings storage summary; journal state arrives in stage 4."""
+        """The Settings storage summary (contract §5.3)."""
         return {
             "roots": {
                 "data": str(self.root),
@@ -493,7 +568,7 @@ class Library:
             "volume": {"ok": self.volume_error is None, "error": self.volume_error},
             "minds": self.storage_minds(),
             "backups": self.backup_status(),
-            "journal": None,
+            "journal": self.journal(),
         }
 
     def set_mycelium_root(self, path, *, dry_run=False):
@@ -826,6 +901,234 @@ class Library:
                 db.execute("UPDATE mycelia SET manifest_fingerprint=? WHERE id=?", (fingerprint, scope))
         return {"mind": scope, "path": str(target), "archive": str(source), "counts": counts}
 
+    # --- migration (contract §6) ---------------------------------------------
+
+    def _journal_row(self, scope, operation):
+        with closing(sqlite3.connect(checked_database(self.catalog))) as db:
+            row = db.execute("""SELECT id, mind, operation, state, detail, created, updated
+                FROM storage_journal WHERE mind=? AND operation=?""", (scope, operation)).fetchone()
+        if row is None:
+            return None
+        item = dict(zip(("id", "mind", "operation", "state", "detail", "created", "updated"), row))
+        try:
+            item["detail"] = json.loads(item["detail"]) if item["detail"] else None
+        except ValueError:
+            item["detail"] = None
+        return item
+
+    def _journal_write(self, scope, operation, state, detail=None):
+        """Record one durable step of a journalled operation (contract §6)."""
+        now = datetime.now(timezone.utc).isoformat()
+        payload = json.dumps(detail, sort_keys=True) if detail is not None else None
+        with closing(sqlite3.connect(checked_database(self.catalog))) as db, db:
+            db.execute("""INSERT INTO storage_journal (id, mind, operation, state, detail, created, updated)
+                VALUES (?,?,?,?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET state=excluded.state, detail=excluded.detail,
+                updated=excluded.updated""",
+                (f"{operation}:{scope}", scope, operation, state, payload, now, now))
+
+    def journal(self, scope=None, operation=None):
+        """The journal rows for Settings; newest first (contract §5.2, §5.3)."""
+        query = "SELECT id, mind, operation, state, detail, created, updated FROM storage_journal"
+        clauses, parameters = [], []
+        if scope is not None:
+            clauses.append("mind=?")
+            parameters.append(scope)
+        if operation is not None:
+            clauses.append("operation=?")
+            parameters.append(operation)
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        query += " ORDER BY updated DESC"
+        with closing(sqlite3.connect(checked_database(self.catalog))) as db:
+            rows = db.execute(query, parameters).fetchall()
+        keys = ("id", "mind", "operation", "state", "detail", "created", "updated")
+        result = []
+        for row in rows:
+            item = dict(zip(keys, row))
+            try:
+                item["detail"] = json.loads(item["detail"]) if item["detail"] else None
+            except ValueError:
+                item["detail"] = None
+            result.append(item)
+        return result
+
+    def migration_plan(self, scope):
+        """The operator-visible dry-run plan; writes no state (contract §6.1)."""
+        if not isinstance(scope, str) or not ID.fullmatch(scope):
+            raise InputError("Choose a mind to migrate.")
+        journal = self._journal_row(scope, "migrate")
+        resuming = journal is not None and journal["state"] in ("copy", "invalid", "manifest", "switched")
+        if self.layout(scope) == "manifest" and not resuming:
+            raise InputError("That mind already uses the Mycelium directory layout.")
+        if self.mycelium_root == self.root:
+            raise InputError("Configure a separate Mycelium directory before migrating a mind.")
+        self.require_volume()
+        detail = (journal or {}).get("detail") or {}
+        source = Path(detail["source"]) if resuming and detail.get("source") else self.store_path(scope)
+        if not source.is_file():
+            raise InputError("The mind's memory store is missing.")
+        identity = self._identity_row(scope) or {"id": "", "name": ""}
+        name = identity.get("name") or scope
+        slug = detail.get("slug") if resuming else None
+        if not slug:
+            with closing(sqlite3.connect(checked_database(self.catalog))) as db:
+                slug = self._allocate_slug(db, name)
+        directory = self.mycelium_root / slug
+        target = directory / "store.sqlite3"
+        owner = self.read_manifest(directory / "manifest.json")
+        conflict = (owner is not None and owner.get("id") != scope) or (
+            not resuming and (target.exists() or (directory / "manifest.json").exists()))
+        try:
+            usage = os.statvfs(self.mycelium_root)
+            free_bytes = usage.f_bavail * usage.f_frsize
+        except OSError:
+            free_bytes = None
+        size = source.stat().st_size
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        return {
+            "dryRun": True, "mind": scope, "name": name, "layout": self.layout(scope),
+            "source": str(source), "target": str(target), "slug": slug,
+            "bytes": size, "freeBytes": free_bytes,
+            "sufficient": free_bytes is None or free_bytes >= 2 * size,
+            "conflict": conflict, "resuming": resuming,
+            "archive": str(directory / "archive" / f"legacy-{stamp}.sqlite3"),
+            "writers": list(MIGRATION_WRITERS),
+            "journal": journal,
+        }
+
+    def migrate_mind(self, scope, *, confirm=False):
+        """Move one mind's store into `M/<slug>/` (contract §6).
+
+        Durable and resumable: each step is journalled before the next, so a
+        re-run after a power loss continues from the recorded state instead of
+        starting over or falling back to the legacy file."""
+        if confirm is not True:
+            raise InputError("Confirm the migration before it moves the mind's memory store.")
+        plan = self.migration_plan(scope)
+        if plan["conflict"]:
+            raise InputError("The target Mycelium directory already belongs to another mind.")
+        if not plan["sufficient"]:
+            raise InputError("Not enough free space in the Mycelium directory for the migration.")
+        journal = plan["journal"] or {}
+        state = journal.get("state")
+        if state == "done":
+            raise InputError("That mind is already stored in the Mycelium directory.")
+        slug = plan["slug"]
+        directory = self.mycelium_root / slug
+        target = directory / "store.sqlite3"
+        source = Path(plan["source"])
+        detail = {"slug": slug, "source": str(source), "target": str(target)}
+        fingerprint = (journal.get("detail") or {}).get("fingerprint")
+        with self.quiesce(scope):
+            if state not in ("manifest", "switched"):
+                directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+                self._check_private(directory.stat())
+                self._journal_write(scope, "migrate", "copy", detail)
+                self._migration_copy(source, target)
+                try:
+                    self._migration_validate(source, target)
+                except InputError:
+                    self._journal_write(scope, "migrate", "invalid", detail)
+                    raise
+                identity = self._identity_row(scope) or {"id": "", "name": ""}
+                fingerprint = self._migration_manifest(scope, slug, identity, source)
+                self._journal_write(scope, "migrate", "manifest", {**detail, "fingerprint": fingerprint})
+            if state != "switched":
+                self._migration_switch(scope, slug, fingerprint)
+                self._journal_write(scope, "migrate", "switched", {**detail, "fingerprint": fingerprint})
+            self._migration_verify(scope)
+            archive = self._migration_archive(scope, source, directory)
+            self._journal_write(scope, "migrate", "done", {**detail, "archive": archive})
+        return {**plan, "dryRun": False, "layout": "manifest", "archive": archive,
+                "journal": self._journal_row(scope, "migrate")}
+
+    def _migration_copy(self, source, target):
+        """A consistent snapshot through the SQLite backup API, never a file copy (§6.3)."""
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # A resumed migration overwrites its own partial target; the store is
+        # rebuilt from the source through the backup API, never patched in place.
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            Path(f"{target}{suffix}").unlink(missing_ok=True)
+        with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as origin:
+            with closing(sqlite3.connect(target)) as destination:
+                origin.backup(destination)
+        self._fsync_directory(target.parent)
+
+    def _migration_validate(self, source, target):
+        """Integrity, schema, counts and a side-effect-free recall (§6.4)."""
+        if not self._valid_store(target):
+            raise InputError("The copied store is not a compatible memory store.")
+        with closing(sqlite3.connect(target.as_uri() + "?mode=ro", uri=True)) as db:
+            if db.execute("PRAGMA application_id").fetchone()[0] == CATALOG_ID:
+                raise InputError("The copied file is a Control Room catalog, not a memory store.")
+        if self._store_counts(target) != self._store_counts(source):
+            raise InputError("The copied store does not match the source.")
+        with closing(self.store_type(target)) as store:
+            self.retrieval.setup(store)
+            first = store.db.execute("SELECT id FROM memories LIMIT 1").fetchone()
+            if first is not None:
+                store.recall(first["id"])
+
+    def _migration_manifest(self, scope, slug, identity, source):
+        """Write the self-describing manifest after the copy is validated (§6.5)."""
+        return self.write_manifest(scope, slug, identity, origin={
+            "kind": "migrated", "source": str(source),
+            "migratedAt": datetime.now(timezone.utc).isoformat()})
+
+    def _migration_switch(self, scope, slug, fingerprint):
+        """One catalog transaction: the registry now resolves the mind under `M` (§6.6)."""
+        with closing(sqlite3.connect(checked_database(self.catalog))) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE mycelia SET layout='manifest', slug=?, manifest_fingerprint=? WHERE id=?",
+                       (slug, fingerprint, scope))
+        self._remember_layout(scope, "manifest", slug)
+
+    def _migration_verify(self, scope):
+        """Reopen through the normal resolution path and confirm the new layout (§6.7)."""
+        if self.layout(scope) != "manifest":
+            raise InputError("The registry did not switch the mind to the Mycelium layout.")
+        path = self.store_path(scope)
+        if not path.is_file():
+            raise InputError("The migrated memory store is missing.")
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            if db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise InputError("The migrated memory store failed its integrity check.")
+        mind = next((item for item in self.minds() if item["id"] == scope), None)
+        if mind is None or mind["layout"] != "manifest":
+            raise InputError("The migrated mind is not reported with the Mycelium layout.")
+        return mind
+
+    def _migration_archive(self, scope, source, directory):
+        """Move the legacy store into the mind's archive; never delete (§6.8)."""
+        archive_dir = directory / "archive"
+        archive_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        destination = archive_dir / f"legacy-{stamp}.sqlite3"
+        number = 2
+        while destination.exists():
+            destination = archive_dir / f"legacy-{stamp}-{number}.sqlite3"
+            number += 1
+        if source.is_file():
+            shutil.move(str(source), str(destination))
+            for suffix in ("-journal", "-wal", "-shm"):
+                Path(f"{source}{suffix}").unlink(missing_ok=True)
+        self._record_archive(scope, destination)
+        return str(destination)
+
+    def _record_archive(self, scope, path):
+        """Record a moved legacy store in `backup_index` as `migration-archive`."""
+        exists = path.is_file()
+        row = {"mind": scope, "path": str(path), "kind": "migration-archive",
+               "created": datetime.now(timezone.utc).isoformat(),
+               "bytes": path.stat().st_size if exists else 0,
+               "verified": None, "sha256": file_digest(path) if exists else None}
+        with closing(sqlite3.connect(checked_database(self.catalog))) as db, db:
+            db.execute("INSERT OR REPLACE INTO backup_index VALUES (?,?,?,?,?,?,?)",
+                       (row["mind"], row["path"], row["kind"], row["created"], row["bytes"],
+                        row["verified"], row["sha256"]))
+        return row
+
     def layout(self, scope):
         row = self._layout_row(scope)
         return row[0] if row else "legacy"
@@ -951,7 +1254,9 @@ class Library:
             db.execute("BEGIN IMMEDIATE")
             for scope, slug, manifest in found:
                 if db.execute("SELECT 1 FROM mycelia WHERE id=?", (scope,)).fetchone():
-                    self._remember_layout(scope, "manifest", slug)
+                    # A registered mind's layout is the registry's to state: an
+                    # interrupted migration leaves a manifest whose row is still
+                    # `legacy`, and that target must stay `unverified` (§6).
                     continue
                 snapshot = manifest.get("identity")
                 snapshot = snapshot if isinstance(snapshot, dict) else {}
@@ -983,13 +1288,18 @@ class Library:
         if self.mycelium_root == self.root:
             return "legacy", None, checked_database(self.root / f"{scope}.sqlite3")
         self.require_volume()
-        slug = mind_slug(name)
-        number = 2
+        slug = self._allocate_slug(db, name)
+        return "manifest", slug, checked_database(self.mycelium_root / slug / "store.sqlite3")
+
+    def _allocate_slug(self, db, name):
+        """A stable, collision-suffixed directory name for a mind (§3.2)."""
+        base = mind_slug(name)
+        slug, number = base, 2
         while (db.execute("SELECT 1 FROM mycelia WHERE slug=?", (slug,)).fetchone()
                or (self.mycelium_root / slug).exists()):
-            slug = f"{mind_slug(name)}-{number}"
+            slug = f"{base}-{number}"
             number += 1
-        return "manifest", slug, checked_database(self.mycelium_root / slug / "store.sqlite3")
+        return slug
 
     @staticmethod
     def _fsync_directory(directory):
@@ -1496,8 +1806,9 @@ class Library:
         path = self.store_path(instance_id)
         if not path.is_file():
             raise ValueError("The selected mind's memory store is missing.")
-        with closing(self.store_type(path)) as store:
-            yield store
+        with self._gate(instance_id).reading():
+            with closing(self.store_type(path)) as store:
+                yield store
 
     def chunks(self, text):
         chunk = []
