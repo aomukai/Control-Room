@@ -3,6 +3,7 @@ from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
+import threading
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
@@ -35,6 +36,7 @@ class Inspection(TestCase):
         lib = self.lib = Library.__new__(Library)
         lib.root, lib.catalog, lib.attachments = root, root/'catalog.sqlite3', {}
         lib._layouts = {}
+        lib._gates, lib._gates_lock = {}, threading.Lock()
         lib.store_type, lib.cell_bytes = Cells, 256
         with closing(sqlite3.connect(lib.catalog)) as db, db:
             ensure_catalog(db)
