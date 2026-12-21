@@ -609,8 +609,7 @@ class Handler(BaseHTTPRequestHandler):
             data = self.body(("mind", "archive", "confirm"))
             if data["confirm"] is not True:
                 raise InputError("Confirm the restore before it replaces the mind's memory store.")
-            self.json(200, library.restore_backup(data["mind"], data["archive"]))
-            return True
+            raise InputError("Production restore is disabled pending recovery qualification.")
         if path == "/api/storage/migrate":
             if self.command != "POST":
                 raise KeyError(path)

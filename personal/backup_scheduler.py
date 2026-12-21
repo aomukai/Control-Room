@@ -1,12 +1,4 @@
-"""Single-owner backup scheduling for the Mycelium stores.
-
-One durable next-due cursor lives beside the data root, like
-``dream_scheduler.json``. The policy itself (destination, interval, retention)
-is the catalog's ``storage_settings`` row; this file only records when the next
-sweep is owed. A missed run is caught up on the next check and never overlaps a
-sweep in flight. Nothing here wakes a model.
-"""
-
+"""One explicit scheduler per leased installation. Production hosts leave it off."""
 from datetime import datetime, timedelta, timezone
 import json
 import logging
@@ -14,11 +6,10 @@ import os
 from pathlib import Path
 import tempfile
 import threading
-import time
 
+from memories import checked_database
 
-CHECK_SECONDS = 30
-STATUS_KEYS = ("state", "detail", "lastRun", "nextDue", "lastError")
+RETRY_SECONDS = 900
 
 
 def _now():
@@ -26,40 +17,43 @@ def _now():
 
 
 class BackupScheduler:
-    def __init__(self, library, root, *, autostart=True):
+    def __init__(self, library, root, *, autostart=False):
         self._library = library
-        self._path = Path(root) / "backup_scheduler.json"
-        self._lock = threading.Lock()
-        self._wake = threading.Event()
-        self._closed = self._pending = self._running = False
-        self._interval = None
-        self._status = dict.fromkeys(STATUS_KEYS)
-        self._status["state"] = "idle"
+        self._owner = library._owner
+        if Path(root) != library.root or not self._owner.scheduler.acquire(blocking=False):
+            raise ValueError("A scheduler requires exclusive ownership of this installation.")
         try:
-            saved = json.loads(self._path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            saved = None
-        if isinstance(saved, dict):
-            for key in STATUS_KEYS:
-                if key in saved:
-                    self._status[key] = saved[key]
-            if self._status["state"] == "running":
-                self._status.update(state="interrupted", detail="Interrupted before completion")
-        with self._lock:
-            self._tick(_now())
-        self._worker = None
-        if autostart:
-            self._worker = threading.Thread(target=self._loop, name="backup-scheduler", daemon=True)
-            self._worker.start()
+            self._lock = threading.Lock()
+            self._wake = threading.Event()
+            self._owner.schedule_wake = self._wake
+            self._closed = self._pending = self._running = False
+            self._worker = None
+            self._path = checked_database(library.root / "backup_scheduler.json")
+            self._status = dict(state="idle", detail="", lastRun=None, lastError=None,
+                                nextDue=None, lastAttempt=None, retryAt=None, interval=None)
+            if self._path.exists():
+                saved = json.loads(self._path.read_text("utf8"))
+                self._status.update({k: saved[k] for k in self._status if k in saved})
+                if self._status["state"] == "running":
+                    self._status.update(state="interrupted", detail="Interrupted before completion")
+            self._due(_now())
+            self._save()
+            if autostart:
+                self._worker = threading.Thread(target=self._loop, name="backup-scheduler", daemon=True)
+                self._worker.start()
+        except BaseException:
+            self._owner.scheduler.release()
+            raise
 
     def _save(self):
+        self._owner.check()
+        checked_database(self._path)
         with tempfile.NamedTemporaryFile("w", dir=self._path.parent, delete=False) as out:
-            try:
-                json.dump(self._status, out)
-                out.close()
-                os.replace(out.name, self._path)
-            finally:
-                Path(out.name).unlink(missing_ok=True)
+            json.dump(self._status, out)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(out.name, self._path)
+        self._library._fsync_directory(self._path.parent)
 
     def status(self):
         with self._lock:
@@ -67,96 +61,102 @@ class BackupScheduler:
 
     def close(self):
         with self._lock:
+            if self._closed:
+                return
             self._closed = True
             self._wake.set()
-        if self._worker is not None and threading.current_thread() is not self._worker:
-            self._worker.join(timeout=1)
+        if self._worker is not None:
+            self._worker.join()
+        with self._lock:
+            if not self._running:
+                self._release()
+
+    def _release(self):
+        if self._owner.schedule_wake is self._wake:
+            self._owner.schedule_wake = None
+            self._owner.scheduler.release()
 
     def request_run(self):
         with self._lock:
-            if self._closed or self._running:
+            if self._closed or self._running or self._pending:
                 return False
             self._pending = True
             self._wake.set()
             return True
 
-    def run_once(self):
-        """Run one sweep now, synchronously, for an explicit operator request."""
-        self._run_once(automatic=False)
-
-    def _due(self, now):
-        """Recompute the cursor for the current interval and report due-ness."""
-        hours = self._library.backup_policy()["intervalHours"]
-        if hours != self._interval:
-            self._interval = hours
-            last = self._parse(self._status.get("lastRun")) or now
-            self._status["nextDue"] = (last + timedelta(hours=hours)).isoformat() if hours else None
-        if not hours:
-            return False
-        due = self._parse(self._status.get("nextDue"))
-        if due is None:
-            self._status["nextDue"] = (now + timedelta(hours=hours)).isoformat()
-            return False
-        return now >= due
-
-    def _tick(self, now):
-        """Seed or refresh the cursor without running anything (constructor use)."""
-        hours = self._library.backup_policy()["intervalHours"]
-        self._interval = hours
-        if not hours:
-            self._status["nextDue"] = None
-        elif self._parse(self._status.get("nextDue")) is None:
-            last = self._parse(self._status.get("lastRun")) or now
-            self._status["nextDue"] = (last + timedelta(hours=hours)).isoformat()
-
     @staticmethod
     def _parse(value):
-        if not isinstance(value, str):
-            return None
-        try:
-            return datetime.fromisoformat(value)
-        except ValueError:
-            return None
+        if value:
+            result = datetime.fromisoformat(value)
+            if result.tzinfo is None:
+                raise ValueError("Invalid backup schedule timestamp.")
+            return result
+
+    def _due(self, now):
+        hours = self._library.backup_policy()["intervalHours"]
+        status = self._status
+        if hours != status["interval"] or (hours and not status["nextDue"]):
+            origin = self._parse(status["lastRun"]) or now
+            due = origin + timedelta(hours=hours) if hours else None
+            status.update(nextDue=due.isoformat() if due else None, interval=hours, retryAt=None)
+            self._save()
+        return bool(hours and now >= self._next())
+
+    def _next(self):
+        due = self._parse(self._status["nextDue"])
+        retry = self._parse(self._status["retryAt"])
+        return max(due, retry) if due and retry else due
 
     def _loop(self):
         while True:
             self._wake.clear()
-            with self._lock:
-                if self._closed:
-                    return
-                due = self._pending or self._due(_now())
-            if due:
-                try:
-                    self._run_once(automatic=True)
-                except Exception:
-                    logging.exception("Backup scheduler sweep failed")
-            self._wake.wait(CHECK_SECONDS)
+            try:
+                with self._lock:
+                    if self._closed:
+                        return
+                    now = _now()
+                    due = self._pending or self._due(now)
+                    target = self._next()
+                if due:
+                    self.run_once()
+                    continue
+                delay = max(1, (target - now).total_seconds()) if target else None
+            except Exception:
+                logging.exception("Backup scheduling failed")
+                delay = RETRY_SECONDS
+            self._wake.wait(delay)
 
-    def _run_once(self, *, automatic):
+    def run_once(self):
         with self._lock:
             if self._closed or self._running:
-                return
-            self._running = True
+                return False
             self._pending = False
-            self._status.update(state="running", detail="", lastError=None)
-            try:
-                self._save()
-            except OSError:
-                self._running = False
-                raise
+            self._due(_now())
+            self._status.update(state="running", lastAttempt=_now().isoformat(), lastError=None)
+            self._save()
+            self._running = True
         try:
             results = self._library.backup_all(kind="scheduled")
-            failures = [item["error"] for item in results if item.get("error")]
-            archived = len(results) - len(failures)
-            state = "error" if failures and not archived else "complete"
-            detail = f"{archived} of {len(results)} minds archived."
-            error = "; ".join(failures) or None
+            failed = [r.get("error") or "No verified snapshot" for r in results
+                      if r.get("error") or not r.get("verified")]
+            detail = f"{len(results) - len(failed)} of {len(results)} minds archived."
+            error = "; ".join(failed) or (None if results else "No registered minds.")
         except Exception as exc:
-            state, detail, error = "error", str(exc), str(exc)
+            error = detail = str(exc) or type(exc).__name__
         with self._lock:
-            now = _now()
-            self._running = False
-            self._status.update(state=state, detail=detail, lastError=error, lastRun=now.isoformat())
-            hours = self._library.backup_policy()["intervalHours"]
-            self._status["nextDue"] = (now + timedelta(hours=hours)).isoformat() if hours else None
-            self._save()
+            try:
+                now = _now()
+                if error:
+                    retry = now + timedelta(seconds=RETRY_SECONDS)
+                    self._status.update(state="error", lastError=error, detail=detail, retryAt=retry.isoformat())
+                else:
+                    hours = self._status["interval"]
+                    due = now + timedelta(hours=hours)
+                    self._status.update(state="complete", detail=detail, lastRun=now.isoformat(),
+                                        nextDue=due.isoformat() if hours else None, retryAt=None)
+                self._save()
+                return not error
+            finally:
+                self._running = False
+                if self._closed:
+                    self._release()

@@ -217,11 +217,14 @@
   function renderBackups(backups, schedule) {
     const policy = backups.policy || {};
     fill("backup-root", policy.root);
+    element("backup-root").dataset.saved = policy.root;
     fill("backup-interval", policy.intervalHours);
     fill("backup-retention", policy.retention);
     const notes = [policy.external
       ? "Archives go to the folder you chose."
       : "Archives go to the Mycelium directory's backups folder."];
+    notes.push("Use a separate physical drive. Drive independence is unverified. Clear the destination to reset to the default.");
+    if (policy.available === false) notes.push("Backup destination unavailable.");
     if (backups.manualOnly) notes.push("Only manual backups are available. Scheduling, retention and restore are suspended.");
     else notes.push(`Latest ${policy.retention} verified archives are kept per mind.`);
     notes.push(`Next sweep: ${schedule && schedule.nextDue ? stamp(schedule.nextDue) : "not scheduled"}.`);
@@ -237,7 +240,7 @@
     ]));
     item.append(line(`Destination: ${mind.destination}`));
     item.append(line(`Last successful backup: ${stamp(mind.lastBackup)}`));
-    const archives = (mind.archives || []).filter((archive) => archive.verified);
+    const archives = (mind.archives || []).filter((archive) => archive.verified && archive.available && archive.kind !== "pre-restore");
     const actions = document.createElement("div");
     actions.className = "actions";
     if (archives.length) {
@@ -249,6 +252,13 @@
         option.textContent = `${stamp(archive.created)} · ${amount(archive.bytes)}`;
         picker.append(option);
       }
+      const digest = line("");
+      const showDigest = () => {
+        digest.textContent = `Keep this SHA-256 separately for recovery: ${archives[picker.selectedIndex].sha256}`;
+      };
+      picker.addEventListener("change", showDigest);
+      showDigest();
+      item.append(digest);
       actions.append(picker);
       if (!manualOnly) actions.append(action("Restore…", () => restoreArchive(mind, picker.value)));
     }
@@ -295,7 +305,7 @@
         intervalHours: Number.parseInt(element("backup-interval").value, 10),
         retention: Number.parseInt(element("backup-retention").value, 10),
       };
-      if (!body.root) delete body.root;
+      if (body.root && body.root === element("backup-root").dataset.saved) delete body.root;
       if (!Number.isFinite(body.intervalHours)) delete body.intervalHours;
       if (!Number.isFinite(body.retention)) delete body.retention;
       await request("/api/storage/backups", { body });

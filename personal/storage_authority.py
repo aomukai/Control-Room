@@ -65,6 +65,7 @@ class Authority:
         self.barrier = Barrier()
         self.workspaces = None
         self.host = threading.Lock()
+        self.scheduler = threading.Lock()
         self.lock = root / "personal-host.lock"
         flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
         if self.lock.is_symlink():

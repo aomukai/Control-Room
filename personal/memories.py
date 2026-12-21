@@ -12,7 +12,6 @@ import threading
 import sqlite3
 import stat
 import sys
-import tarfile
 import tempfile
 import storage_authority as authority
 from storage_authority import coordinated, reading
@@ -177,6 +176,8 @@ def ensure_catalog(db):
     for column in ("volume_dev", "volume_ino", "backup_dev", "backup_ino"):
         if column not in stored:
             db.execute(f"ALTER TABLE storage_settings ADD COLUMN {column} INTEGER")
+    db.execute("""CREATE TABLE IF NOT EXISTS backup_directories (
+        path TEXT PRIMARY KEY, dev INTEGER NOT NULL, ino INTEGER NOT NULL, marker TEXT NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS backup_index (
         mind TEXT NOT NULL, path TEXT NOT NULL, kind TEXT NOT NULL,
         created TEXT NOT NULL, bytes INTEGER NOT NULL, verified TEXT, sha256 TEXT,
@@ -628,7 +629,7 @@ class Library:
                                      (scope,)).fetchall()
                 verifying = (self._owner.barrier.writer == threading.get_ident()
                              and getattr(self, "_verifying", None) == scope)
-                if pending and not (verifying and pending == [("migrate", "switched")]):
+                if pending and not (verifying and pending in ([("migrate", "switched")], [("restore", "switched")])):
                     raise InputError("An incomplete storage operation requires recovery.")
                 pinned = db.execute("SELECT binding FROM store_bindings WHERE scope=?", (scope,)).fetchone()
                 if not pinned or pinned[0] != self._binding(db, scope):
@@ -783,7 +784,7 @@ class Library:
         interval = settings.get("backupIntervalHours")
         retention = settings.get("backupRetention")
         return {
-            "root": str(self.backup_root()),
+            "root": settings["backupRoot"] or str(self.mycelium_root / "backups"),
             "intervalHours": BACKUP_INTERVAL_HOURS if interval is None else int(interval),
             "retention": BACKUP_RETENTION if retention is None else int(retention),
             "external": bool(settings.get("backupRoot")),
@@ -803,7 +804,9 @@ class Library:
                 raise InputError("Choose a retention between 1 and 100 archives.")
             policy["retention"] = retention
         identity = None
-        if root is not None:
+        if root == "" or root == str(self.mycelium_root / "backups"):
+            policy.update(root=str(self.mycelium_root / "backups"), external=False)
+        elif root is not None:
             if not isinstance(root, str) or not root.strip():
                 raise InputError("Enter the folder that will hold the backup archives.")
             expanded = Path(root).expanduser()
@@ -814,9 +817,6 @@ class Library:
             except ValueError as error:
                 raise InputError("Choose a real folder, not a symlink, for backups.") from error
             self._check_root()
-            if destination == self.mycelium_root / "backups" and not policy["external"]:
-                self._write_backup_settings(policy, None)
-                return self.backup_policy()
             if any(self._overlap(destination, base) for base in (self.root, self.mycelium_root, self.source)):
                 raise InputError("Choose a backup folder separate from memory, data and source directories.")
             self._protect(destination)
@@ -825,8 +825,9 @@ class Library:
                 settings = self.storage_settings()
                 if info is None or (info.st_dev, info.st_ino) != (settings["backupDev"], settings["backupIno"]):
                     raise InputError("The recorded backup volume is unavailable.")
+            from storage_backup import directory
+            directory(self, destination, create=True)
             if info is None:
-                destination.mkdir(mode=0o700)
                 info = destination.stat()
             policy["root"] = str(destination)
             policy["external"] = True
@@ -835,6 +836,9 @@ class Library:
             settings = self.storage_settings()
             identity = (settings.get("backupDev"), settings.get("backupIno"))
         self._write_backup_settings(policy, identity)
+        wake = getattr(self._owner, "schedule_wake", None)
+        if wake:
+            wake.set()
         return self.backup_policy()
 
     def _write_backup_settings(self, policy, identity):
@@ -875,144 +879,20 @@ class Library:
         keys = ("mind", "path", "kind", "created", "bytes", "verified", "sha256")
         return [dict(zip(keys, row)) for row in rows]
 
-    @staticmethod
-    def _store_counts(path):
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-            if db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-                raise InputError("The memory store failed its integrity check.")
-            memories = db.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
-            links = db.execute("SELECT COUNT(*) FROM links").fetchone()[0]
-        return {"memories": int(memories), "links": int(links)}
-
-    def _archive_manifest(self, scope, identity, snapshot):
-        """The manifest member of an archive: the on-disk one, else a legacy record."""
-        on_disk = self.manifest_path(scope)
-        data = self.read_manifest(on_disk) if on_disk is not None else None
-        store = {"engine": "sqlite", "path": f"{scope}.sqlite3", "format": STORE_FORMAT,
-                 "bytes": snapshot.stat().st_size, "integrity": file_digest(snapshot)}
-        if data is not None:
-            return {**data, "store": store}
-        now = datetime.now(timezone.utc).isoformat()
-        return {
-            "kind": MANIFEST_KIND, "version": MANIFEST_VERSION, "id": scope,
-            "identity": dict(identity), "created": now, "updated": now, "store": store,
-            "origin": {"kind": "legacy", "source": None, "migratedAt": None},
-            "volume": {"dev": snapshot.stat().st_dev},
-        }
-
-    @staticmethod
-    def _extract(archive, destination):
-        """Extract an archive, refusing member names that escape the destination."""
-        with tarfile.open(archive, "r:gz") as tar:
-            names = set(tar.getnames())
-            try:
-                tar.extractall(destination, filter="data")
-            except TypeError:  # Python < 3.11.4 has no extraction filter
-                tar.extractall(destination)
-        return names
-
-    def _verify_archive(self, archive, member, counts):
-        with tempfile.TemporaryDirectory(dir=archive.parent, prefix=".verify-") as check:
-            names = self._extract(archive, check)
-            if names != {member, "manifest.json", "meta.json"}:
-                raise InputError("The backup archive has unexpected contents.")
-            extracted = Path(check) / member
-            if not extracted.is_file() or self._store_counts(extracted) != counts:
-                raise InputError("The backup archive does not match the live store.")
+    def _backup_checkpoint(self, step):
+        """Fault injection boundary for isolated backup and recovery tests."""
 
     @coordinated
     def backup_mind(self, scope, *, kind="manual"):
-        """Archive one mind's store, manifest and metadata (contract §7)."""
-        if not isinstance(scope, str) or not ID.fullmatch(scope):
-            raise InputError("Choose a mind to back up.")
-        if kind not in BACKUP_KINDS:
-            raise InputError("Unknown backup kind.")
-        self.require_volume(scope)
-        identity = self._identity_row(scope)
-        if not identity:
-            raise InputError("Choose a registered mind to back up.")
-        store = self.store_path(scope)
-        if not store.is_file():
-            raise InputError("The mind's memory store is missing.")
-        policy = self.backup_policy()
-        settings = self.storage_settings()
-        if settings.get("backupRoot"):
-            self._protect(Path(policy["root"]))
-            root_info = self._directory_info(Path(policy["root"]))
-            if root_info is None:
-                raise InputError("The backup folder is not available. Reconnect the drive that holds it.")
-            if (settings.get("backupDev"), settings.get("backupIno")) != (root_info.st_dev, root_info.st_ino):
-                raise InputError("The backup folder is not the volume this installation recorded. "
-                                 "Reconnect the original drive.")
-        else:
-            self._check_root()
-        backup_root = checked_path(Path(policy["root"]))
-        if not policy["external"]:
-            backup_root.mkdir(mode=0o700, exist_ok=True)
-            if backup_root.stat().st_dev != self.mycelium_root.stat().st_dev:
-                raise InputError("The default backup folder crosses a volume boundary.")
-        destination = checked_path(backup_root / scope)
-        destination.mkdir(mode=0o700, exist_ok=True)
-        if destination.stat().st_dev != backup_root.stat().st_dev:
-            raise InputError("Backup folder crosses a volume boundary.")
-        usage = os.statvfs(destination)
-        if usage.f_bavail * usage.f_frsize < 3 * store.stat().st_size:
-            raise InputError("Not enough free space on the backup destination.")
-        now = datetime.now(timezone.utc)
-        member = f"{scope}.sqlite3"
-        final = destination / f"mycelium-{now.strftime('%Y%m%dT%H%M%SZ')}-{uuid4().hex[:6]}.tar.gz"
-        partial = destination / f"{final.name}.partial"
-        try:
-            with tempfile.TemporaryDirectory(dir=destination, prefix=".backup-") as work:
-                work = Path(work)
-                snapshot = work / member
-                with closing(sqlite3.connect(store.as_uri() + "?mode=ro", uri=True)) as source:
-                    with closing(sqlite3.connect(snapshot)) as target:
-                        source.backup(target)
-                counts = self._store_counts(snapshot)
-                manifest = json.dumps(self._archive_manifest(scope, identity, snapshot),
-                                      indent=2, sort_keys=True).encode("utf-8") + b"\n"
-                meta = json.dumps({
-                    "id": scope, "identity": identity, "name": identity.get("name") or scope,
-                    "format": STORE_FORMAT, "version": MANIFEST_VERSION, "created": now.isoformat(),
-                    "bytes": snapshot.stat().st_size, "counts": counts, "completeness": "complete",
-                    "appVersion": APP_VERSION,
-                    "sha256": {"manifest.json": sha256(manifest).hexdigest(), member: file_digest(snapshot)},
-                }, indent=2, sort_keys=True).encode("utf-8") + b"\n"
-                (work / "manifest.json").write_bytes(manifest)
-                (work / "meta.json").write_bytes(meta)
-                with tarfile.open(partial, "w:gz") as tar:
-                    tar.add(snapshot, arcname=member)
-                    tar.add(work / "manifest.json", arcname="manifest.json")
-                    tar.add(work / "meta.json", arcname="meta.json")
-                self._verify_archive(partial, member, counts)
-            os.replace(partial, final)
-        except BaseException:
-            partial.unlink(missing_ok=True)
-            raise
-        row = {"mind": scope, "path": str(final), "kind": kind, "created": now.isoformat(),
-               "bytes": final.stat().st_size, "verified": datetime.now(timezone.utc).isoformat(),
-               "sha256": file_digest(final)}
-        with closing(self._catalog_db()) as db, db:
-            db.execute("INSERT OR REPLACE INTO backup_index VALUES (?,?,?,?,?,?,?)",
-                       (row["mind"], row["path"], row["kind"], row["created"], row["bytes"],
-                        row["verified"], row["sha256"]))
-        return row
+        from storage_backup import publish
+        return publish(self, scope, kind)
 
-    @paused(3)
-    def prune_backups(self, scope):
-        """Keep the newest `retention` verified archives; never the last one (§7)."""
-        retention = max(1, int(self.backup_policy()["retention"]))
-        prunable = [row for row in self.backup_index(scope)
-                    if row["kind"] in ("scheduled", "manual") and row["verified"]]
-        removed = []
-        while len(prunable) > retention:
-            oldest = prunable.pop(0)
-            Path(oldest["path"]).unlink(missing_ok=True)
-            with closing(self._catalog_db()) as db, db:
-                db.execute("DELETE FROM backup_index WHERE mind=? AND path=?", (scope, oldest["path"]))
-            removed.append(oldest["path"])
-        return removed
+    @coordinated
+    def prune_backups(self, scope, *, confirm=False):
+        from storage_backup import prune
+        if confirm is not True:
+            raise InputError("Automatic retention is disabled.")
+        return prune(self, scope)
 
     @coordinated
     def backup_all(self, *, kind="scheduled"):
@@ -1028,60 +908,20 @@ class Library:
     @reading
     def backup_status(self):
         """Policy plus per-mind backup state for Settings (contract §5.3, §8.2)."""
-        policy = self.backup_policy()
-        index = self.backup_index()
-        minds = []
-        for row in self.storage_minds():
-            archives = [item for item in index if item["mind"] == row["id"] and item["kind"] != "migration-archive"]
-            verified = [item for item in archives if item["verified"]]
-            last = verified[-1] if verified else None
-            minds.append({**row,
-                          "destination": str(Path(policy["root"]) / row["id"]),
-                          "lastBackup": last["created"] if last else None,
-                          "verified": len(verified),
-                          "archives": archives})
-        return {"policy": policy, "minds": minds, "manualOnly": True}
+        from storage_backup import status
+        return status(self)
 
-    @paused(3)
-    def restore_backup(self, scope, archive):
-        """Replace a mind's store from one of its verified archives (§7).
+    @coordinated
+    def preview_restore(self, scope, archive, *, digest=None):
+        from storage_backup import preview
+        return preview(self, scope, archive, digest)
 
-        A pre-restore snapshot is taken first, so the replaced state stays
-        recoverable; a legacy mind is restored in place at `D`."""
-        if not isinstance(scope, str) or not ID.fullmatch(scope):
-            raise InputError("Choose a mind to restore.")
-        self.require_volume(scope)
-        recorded = next((row for row in self.backup_index(scope) if row["path"] == str(archive)), None)
-        if recorded is None or not recorded["verified"]:
-            raise InputError("Choose a verified archive recorded for this mind.")
-        source = checked_path(Path(archive))
-        if not source.is_file():
-            raise InputError("The chosen archive is missing.")
-        target = self.store_path(scope)
-        member = f"{scope}.sqlite3"
-        staging_parent = self.mycelium_root if self.layout(scope) == "manifest" else self.root
-        with tempfile.TemporaryDirectory(dir=staging_parent, prefix=".restore-") as staging:
-            names = self._extract(source, staging)
-            if member not in names:
-                raise InputError("The archive does not contain this mind's memory store.")
-            staged = Path(staging) / member
-            counts = self._store_counts(staged)
-            if not self._valid_store(staged):
-                raise InputError("The archive's store is not a compatible memory store.")
-            self.backup_mind(scope, kind="pre-restore")
-            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            for suffix in ("-journal", "-wal", "-shm"):
-                Path(f"{target}{suffix}").unlink(missing_ok=True)
-            os.replace(staged, target)
-        if self.layout(scope) == "manifest":
-            identity = self._identity_row(scope) or {"id": "", "name": ""}
-            fingerprint = self._write_manifest(
-                scope, self._layout_row(scope)[1], identity,
-                origin={"kind": "restored", "source": str(source),
-                        "migratedAt": datetime.now(timezone.utc).isoformat()})
-            with closing(self._catalog_db()) as db, db:
-                db.execute("UPDATE mycelia SET manifest_fingerprint=? WHERE id=?", (fingerprint, scope))
-        return {"mind": scope, "path": str(target), "archive": str(source), "counts": counts}
+    @coordinated
+    def restore_backup(self, scope, archive, *, confirm=False, digest=None):
+        from storage_restore import restore
+        if confirm is not True:
+            raise InputError("Production restore is disabled. Confirm an offline rehearsal explicitly.")
+        return restore(self, scope, archive, digest)
 
     # --- migration (contract §6) ---------------------------------------------
 

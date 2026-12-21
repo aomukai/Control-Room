@@ -44,13 +44,6 @@ class StorageBackupTest(unittest.TestCase):
         library = library or self.library
         return Path(library.backup_policy()["root"]) / self.scope
 
-    def _insert(self, rows):
-        with closing(sqlite3.connect(self.library.catalog)) as db, db:
-            for row in rows:
-                db.execute("INSERT OR REPLACE INTO backup_index VALUES (?,?,?,?,?,?,?)",
-                           (row["mind"], row["path"], row["kind"], row["created"],
-                            row["bytes"], row["verified"], row["sha256"]))
-
     def test_archive_contains_exactly_the_manifest_members(self):
         # Acceptance 7: credentials that share the data root never enter an archive.
         (self.root / "browser-pairing.sqlite3").write_bytes(b"pairing key")
@@ -114,58 +107,31 @@ class StorageBackupTest(unittest.TestCase):
         class Torn(Library):
             """Corrupt the partial archive just before the real verification."""
 
-            def _verify_archive(self, archive, member, counts):
-                archive.write_bytes(b"torn write")
-                return super()._verify_archive(archive, member, counts)
+            def _backup_checkpoint(self, step):
+                if step == "partial":
+                    next((self.backup_root() / scope).glob("*.partial")).write_bytes(b"torn write")
 
+        scope = self.scope
         torn = Torn(self.root, SOURCE)
-        with self.assertRaises(tarfile.TarError):
-            torn.backup_mind(self.scope)
-        self.assertEqual([item["path"] for item in torn.backup_index(self.scope)], [good["path"]])
+        with self.assertRaises(InputError):
+            torn.backup_mind(scope)
+        self.assertEqual([item["path"] for item in torn.backup_index(scope)], [good["path"]])
         self.assertTrue(Path(good["path"]).is_file())
-        self.assertEqual([item.name for item in self._destination(torn).iterdir()],
-                         [Path(good["path"]).name])
+        self.assertEqual(len(list(self._destination().glob("*.tar.gz"))), 1)
 
-    @unittest.skip("Destructive operation suspended until phase 3 requalification.")
     def test_retention_keeps_newest_verified_and_never_the_last(self):
-        self.library.set_backup_policy(retention=3)
-        destination = self._destination()
-        destination.mkdir(parents=True, exist_ok=True)
-        rows = []
-        for index in range(5):
-            path = destination / f"archive-{index}.tar.gz"
-            path.write_bytes(b"archive")
-            rows.append({"mind": self.scope, "path": str(path), "kind": "manual",
-                         "created": f"2026-01-0{index + 1}T00:00:00+00:00", "bytes": 7,
-                         "verified": "2026-01-01T00:00:00+00:00", "sha256": "0" * 64})
-        for name, kind, verified in (("migration.tar.gz", "migration-archive", "2026-01-01T00:00:00+00:00"),
-                                     ("unverified.tar.gz", "manual", None)):
-            path = destination / name
-            path.write_bytes(b"archive")
-            rows.append({"mind": self.scope, "path": str(path), "kind": kind,
-                         "created": "2026-01-06T00:00:00+00:00", "bytes": 7,
-                         "verified": verified, "sha256": "0" * 64})
-        self._insert(rows)
-
-        removed = self.library.prune_backups(self.scope)
-        self.assertEqual(sorted(Path(path).name for path in removed),
-                         ["archive-0.tar.gz", "archive-1.tar.gz"])
-        remaining = sorted(Path(item["path"]).name for item in self.library.backup_index(self.scope))
-        self.assertEqual(remaining, ["archive-2.tar.gz", "archive-3.tar.gz", "archive-4.tar.gz",
-                                     "migration.tar.gz", "unverified.tar.gz"])
-        for name in remaining:
-            self.assertTrue((destination / name).is_file())
-        self.assertFalse((destination / "archive-0.tar.gz").exists())
-
-        # Even at retention 1 pruning stops with one verified archive left.
-        self.library.set_backup_policy(retention=1)
-        removed = self.library.prune_backups(self.scope)
-        self.assertEqual(sorted(Path(path).name for path in removed),
-                         ["archive-2.tar.gz", "archive-3.tar.gz"])
-        verified = [item for item in self.library.backup_index(self.scope) if item["verified"]
-                    and item["kind"] in ("scheduled", "manual")]
-        self.assertEqual([Path(item["path"]).name for item in verified], ["archive-4.tar.gz"])
-        self.assertTrue((destination / "archive-4.tar.gz").is_file())
+        lib = self.library
+        rows = [lib.backup_mind(self.scope) for _ in range(5)]
+        safety = lib.backup_mind(self.scope, kind="pre-restore")
+        Path(rows[-1]["path"]).write_bytes(b"corrupt")
+        Path(rows[-2]["path"]).rename(self.root / "away")
+        self.assertEqual(lib.prune_backups(self.scope, confirm=True), [])
+        lib.set_backup_policy(retention=1)
+        removed = lib.prune_backups(self.scope, confirm=True)
+        self.assertEqual(set(removed), {r["path"] for r in rows[:2]})
+        self.assertTrue(Path(rows[2]["path"]).exists())
+        self.assertTrue(Path(safety["path"]).exists())
+        self.assertEqual(lib.backup_status()["minds"][0]["verified"], 1)
 
     def test_backup_all_reports_a_failure_without_touching_valid_archives(self):
         good = self.library.backup_mind(self.scope)
@@ -197,13 +163,12 @@ class StorageBackupTest(unittest.TestCase):
         self.assertTrue((self.root / "backup_scheduler.json").is_file())
         self.assertEqual(len(self.library.backup_index(self.scope)), 1)
 
-    @unittest.skip("Destructive operation suspended until phase 3 requalification.")
     def test_restored_archive_opens_and_recalls(self):
         first = self.library.backup_mind(self.scope)
         self.library.capture(self.scope, "a fact added after the backup", operation_id="after-op")
         self.assertEqual(len(self.library.memories(self.scope)), 2)
 
-        result = self.library.restore_backup(self.scope, first["path"])
+        result = self.library.restore_backup(self.scope, first["path"], confirm=True)
         self.assertEqual(result["counts"], {"memories": 1, "links": 0})
         texts = [entry["text"] for entry in self.library.memories(self.scope)]
         self.assertIn("the first remembered fact", texts)
