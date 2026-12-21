@@ -103,13 +103,14 @@ function renderMindSetup() {
   if (!legacyStores.length) return;
   const options = [
     ["", "Choose starting memory"], ["empty", "Start with empty memory"],
-    ...legacyStores.map(({ id, name }) => [id, name]),
+    ...legacyStores.map(({ id, name, identity, available, error }) =>
+      [id, [name, identity?.id || id, error].filter(Boolean).join(" · "), available === false]),
   ];
-  for (const [value, name] of options) {
+  for (const [value, name, unavailable] of options) {
     const option = document.createElement("option");
     option.value = value;
     option.textContent = name;
-    option.disabled = !value;
+    option.disabled = !value || Boolean(unavailable);
     select.append(option);
   }
   select.value = "";
@@ -124,6 +125,7 @@ async function loadLibrary() {
     legacyStores = existing || [];
     if (mind) selectMycelium(mind);
     renderMindSetup();
+    window.storageOnboarding?.(mind);
     show("library-status");
   } catch (error) {
     show("library-status");
@@ -360,6 +362,12 @@ element("start-ai-form").addEventListener("submit", async (event) => {
     select.focus();
     return;
   }
+  const adoption = legacyStores.find(store => store.id === select.value);
+  if (adoption && !window.confirm([
+    `Use ${adoption.name} as the starting mind?`, adoption.path,
+    `Scope ${adoption.id}`, adoption.identity ? `Preserve identity ${adoption.identity.id}`
+      : `Register a first identity named ${name} for this legacy store.`
+  ].join("\n"))) return;
   creating = true;
   input.readOnly = true;
   select.disabled = true;
@@ -375,6 +383,9 @@ element("start-ai-form").addEventListener("submit", async (event) => {
     input.value = "";
     selectMycelium(mind);
     renderMindSetup();
+    if (!legacyStores.length) {
+      try { localStorage.setItem("control-room.storage-notice.v1", "shown"); } catch { /* optional */ }
+    }
     try {
       const core = await window.configureSetupCore(coreChoice);
       if (wantsWriter && core && !await window.configureSetupMemory(activeView)) {
@@ -491,6 +502,7 @@ function renderMode() {
     panel.hidden = !started || !selected;
     panel.classList.toggle("active", started && selected);
   }
+  syncMemoryButton();
   const ide = mode === "files-view";
   const filesView = element("files-view");
   filesView.hidden = !started || !ide;
@@ -618,7 +630,18 @@ function setMode(nextMode) {
   document.dispatchEvent(new CustomEvent("mode-change"));
 }
 
+function syncMemoryButton() {
+  const button = element("btn-explorer-compendium");
+  const on = memorySurfaceActive();
+  button.setAttribute("aria-pressed", String(on));
+  button.classList.toggle("is-active", on);
+  const settings = element("btn-open-settings");
+  settings.setAttribute("aria-pressed", String(mode === "settings-view" && !on));
+  settings.classList.toggle("is-active", mode === "settings-view" && !on);
+}
+
 document.addEventListener("storage-panel-change", ({ detail }) => {
+  syncMemoryButton();
   if (detail.name === "memories" && activeView) recall(activeView, activeView.appliedQuery);
 });
 
@@ -782,7 +805,12 @@ renderMode();
 
 for (const button of modeButtons) {
   if (button.id === "btn-toggle-mode") continue;
-  button.addEventListener("click", () => setMode(button.dataset.mode));
+  button.addEventListener("click", () => {
+    setMode(button.dataset.mode);
+    if (button.dataset.mode === "settings-view" && memorySurfaceActive()) {
+      window.selectStoragePanel("minds");
+    }
+  });
 }
 
 // The sidebar Memory button opens Settings on its Memories panel.

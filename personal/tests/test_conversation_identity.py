@@ -9,6 +9,7 @@ import hmac
 import json
 import shutil
 import sqlite3
+from tests.support import legacy_schema
 import sys
 import threading
 import unittest
@@ -224,6 +225,7 @@ class ConversationIdentity(TestCase):
             for scope in (SCOPE, OTHER):
                 db.execute('INSERT INTO mycelia (id,name,normalized_name) VALUES (?,?,?)', (scope, scope, scope))
                 with closing(sqlite3.connect(root / f'{scope}.sqlite3')) as store, store:
+                    legacy_schema(library, store)
                     store.execute('CREATE TABLE legacy(value)')
                     store.execute('INSERT INTO legacy VALUES (?)', (scope,))
         library._bind_storage()

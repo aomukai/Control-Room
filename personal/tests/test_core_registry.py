@@ -20,6 +20,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+from tests.support import legacy_schema
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import threading
@@ -142,6 +143,7 @@ class RegistryHost(TestCase):
             for scope in (SCOPE, OTHER):
                 db.execute("INSERT INTO mycelia (id,name,normalized_name) VALUES (?,?,?)", (scope, scope, scope))
                 with closing(sqlite3.connect(self.root / f"{scope}.sqlite3")) as store, store:
+                    legacy_schema(library, store)
                     store.execute("CREATE TABLE legacy(value)")
                     store.execute("INSERT INTO legacy VALUES (?)", (scope,))
         library._bind_storage()

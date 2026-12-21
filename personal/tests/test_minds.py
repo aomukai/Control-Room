@@ -236,6 +236,11 @@ class MindsTest(unittest.TestCase):
             with tempfile.TemporaryDirectory(dir=shm) as shm_dir:
                 other = Path(shm_dir) / "mycelium"
                 other.mkdir(mode=0o700)
+                from storage_platform import filesystem
+                if filesystem(other) == "tmpfs":
+                    with self.assertRaisesRegex(InputError, "Volatile"):
+                        Library(Path(self._tmp.name) / "device-data", SOURCE, mycelium_root=other)
+                    return
                 probe = Library(Path(self._tmp.name) / "device-data", SOURCE, mycelium_root=other)
                 self.assertEqual(probe.storage_settings()["volumeDev"], other.stat().st_dev)
                 self.assertNotEqual(probe.storage_settings()["volumeDev"], self.root.stat().st_dev)

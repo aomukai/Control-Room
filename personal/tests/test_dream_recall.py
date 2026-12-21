@@ -34,6 +34,7 @@ class Inspection(TestCase):
         root = Path(tmp.name)
         lib = self.lib = Library.__new__(Library)
         lib.root, lib.catalog, lib.attachments = root, root/'catalog.sqlite3', {}
+        lib.base_reader = lib.cell_reader = 'fixture'
         lib.store_type, lib.cell_bytes = Cells, 256
         with closing(sqlite3.connect(lib.catalog)) as db, db:
             ensure_catalog(db)
@@ -52,7 +53,8 @@ class Inspection(TestCase):
     def populate(self, scope, text):
         with closing(Cells(self.lib.root/f'{scope}.sqlite3')) as store, store.db as db, \
                 closing(sqlite3.connect(self.lib.root/f'chat-{scope}.sqlite3')) as history, history:
-            db.executescript('''CREATE TABLE memories(id PRIMARY KEY,cluster,source,text,length,added_time,event_time);
+            db.executescript('''CREATE TABLE memories(id PRIMARY KEY,cluster,source,text,length,added_time,event_time,
+                reader DEFAULT 'fixture',weights,weight_hash,payload_hash);
                 CREATE TABLE links(src,dst,relation);''' + PROVENANCE_SCHEMA)
             history.executescript(SCHEMA)
             history.execute("INSERT INTO chats VALUES ('c','title','now')")
@@ -67,7 +69,7 @@ class Inspection(TestCase):
                     db.execute('INSERT INTO memory_provenance VALUES (?,?)', (key,raw))
                     for n, cell in enumerate(self.lib.chunks(body)):
                         name = key if not n else f'{key}-{n:04d}'
-                        db.execute("INSERT INTO memories VALUES (?,?,?,?,?,'now',NULL)",
+                        db.execute("INSERT INTO memories(id,cluster,source,text,length,added_time,event_time) VALUES (?,?,?,?,?,'now',NULL)",
                                    (name,key,'conversation/'+op,cell,len(cell.encode())))
             if scope == ACTIVE:
                 self.report = dict(scope=scope, shadow=True, **audit(history,self.lib,store,scope,lambda:False))

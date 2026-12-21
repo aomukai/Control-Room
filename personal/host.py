@@ -79,7 +79,7 @@ DASHBOARD_WRITES = (
     ("DELETE", re.compile(r"/api/openai-providers(?:/.*)?")),
     ("POST", re.compile(r"/api/provider-templates")),
     ("DELETE", re.compile(r"/api/provider-templates/[a-f0-9]{32}")),
-    ("POST", re.compile(r"/api/storage/root")),
+    ("POST", re.compile(r"/api/storage/(?:root|discover)")),
     ("POST", re.compile(r"/api/storage/(?:backups|restore|migrate)")),
     ("DELETE", re.compile(r"/api/storage/runtime")),
 )
@@ -372,7 +372,28 @@ class Handler(BaseHTTPRequestHandler):
     def storage_payload(self, payload):
         """Attach the live backup schedule to a storage response (contract §5.3)."""
         scheduler = getattr(self.server, "backup_scheduler", None)
-        return {**payload, "schedule": scheduler.status() if scheduler else None}
+        return {**payload, "schedule": scheduler.status() if scheduler else None,
+                "readOnly": bool(getattr(self.server, "personal_dashboard", False))}
+
+    def storage_summary(self):
+        """Versioned, allowlisted Mercury view. Never return journals or recovery paths."""
+        if getattr(self.server, "personal_dashboard", False):
+            raise RuntimeError("Connect to the authoritative Control Room host for storage status.")
+        data = self.server.library.storage_status()
+        policy = data["backups"]["policy"]
+        minds = []
+        for mind in data["backups"]["minds"]:
+            pending = [r["operation"] for r in data["journal"]
+                       if r["mind"] == mind["id"] and r["state"] != "done"]
+            minds.append({key: mind[key] for key in
+                          ("id", "name", "active", "available", "lastBackup", "verified", "lastAttempt")} |
+                         {"recoveryRequired": pending, "destinationAvailable": not mind["destinationError"],
+                          "unavailableArchives": sum(not a["available"] for a in mind["archives"])})
+        return dict(version=1, settingsUrl=f"http://{self.server.expected_host}/#storage-settings",
+                    myceliumRoot=data["roots"]["mycelium"], volumeAvailable=data["volume"]["ok"],
+                    backup={k: policy[k] for k in ("root", "external", "available", "verified",
+                                                  "intervalHours", "retention")},
+                    automaticScheduling=False, pruning=False, minds=minds)
 
     def runtime_scope(self):
         """(live, resumable, blocked): the state behind the runtime-file panel.
@@ -570,6 +591,17 @@ class Handler(BaseHTTPRequestHandler):
                 raise KeyError(path)
             data = self.body(("id",))
             self.json(200, library.delete_anomaly(data["id"]))
+            return True
+        if path == "/api/storage/summary":
+            if self.command != "GET":
+                raise KeyError(path)
+            self.json(200, self.storage_summary())
+            return True
+        if path == "/api/storage/discover":
+            if self.command != "POST":
+                raise KeyError(path)
+            data = self.body(optional=("path",))
+            self.json(200, {"candidates": library.discover_minds(data.get("path"))})
             return True
         if path == "/api/storage":
             if self.command != "GET":
@@ -1199,8 +1231,16 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "POST" and target.path.startswith("/api/memory-access/"):
                 self.memory_access(target.path.removeprefix("/api/memory-access/"))
                 return
-            if self.configuration(target.path):
-                return
+            try:
+                if self.configuration(target.path):
+                    return
+            except (BrokenPipeError, ConnectionResetError):
+                # A tab navigated away before the response finished.
+                raise
+            except (ValueError, OSError) as error:
+                if target.path.startswith("/api/storage"):
+                    raise InputError(str(error)) from error
+                raise
             if target.path == "/api/folders" and self.command == "GET":
                 from workspaces import browse
                 self.json(200, browse(self.query(target, "path", "") or None))

@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from memories import (APP_VERSION, ID, InputError, MANIFEST_KIND, MANIFEST_VERSION, STORE_FORMAT,
                       checked_database, checked_path, clean_name, file_digest)
+from storage_platform import check_folder, capacity
 from storage_migration import connection, generation, pin, require, snapshot, verify
 
 ROUTINE = ("manual", "scheduled")
@@ -34,6 +35,7 @@ LIMIT = 8 * 1024**3 - 1  # USTAR length field
 def directory(lib, path, *, create=False):
     """A previously enrolled directory must never be recreated or silently rebound."""
     checked_path(path)
+    check_folder(path if path.exists() else path.parent, backup=True)
     with closing(lib._catalog_db()) as db, db:
         row = db.execute("SELECT dev,ino,marker FROM backup_directories WHERE path=?", (str(path),)).fetchone()
         if not path.exists():
@@ -41,6 +43,10 @@ def directory(lib, path, *, create=False):
             path.mkdir(mode=0o700)
             lib._fsync_directory(path.parent)
         require(path.is_dir(), "Expected a backup directory.")
+        try:
+            lib._check_private(path.stat())
+        except ValueError as error:
+            raise InputError("Use a private backup folder (0700 or private exFAT mount masks).") from error
         current = tuple(pin(path))
         if row is None and create:
             marker = uuid4().hex
@@ -287,8 +293,8 @@ def publish(lib, scope, kind, *, before=None):
             before.update({n: [pin(files[n]), generation(db)] for n, db in locked.items()})
         sizes = sum(db.execute("PRAGMA page_count").fetchone()[0] * db.execute("PRAGMA page_size").fetchone()[0]
                     for db in locked.values())
-        require(shutil.disk_usage(folder).free >= sizes + sizes // 50 + 2097152, "Insufficient backup space.")
-        require(shutil.disk_usage(lib.root).free >= 2 * sizes + 2097152, "Insufficient staging space.")
+        require(capacity(folder) >= sizes + sizes // 50 + 2097152, "Insufficient backup space.")
+        require(capacity(lib.root) >= 2 * sizes + 2097152, "Insufficient staging space.")
         work = Path(stack.enter_context(TemporaryDirectory(dir=lib.root, prefix=".build-")))
         expected = {"store": store_proof(lib, scope, locked[member])}
         with connection(files[member]) as reader:
@@ -341,6 +347,8 @@ def publish(lib, scope, kind, *, before=None):
         with closing(lib._catalog_db()) as db, db:
             db.execute("PRAGMA synchronous=FULL")
             db.execute("INSERT INTO backup_index VALUES (?,?,?,?,?,?,?)", tuple(row.values()))
+            if kind in ROUTINE:
+                db.execute("UPDATE backup_attempt SET state='published' WHERE mind=?", (scope,))
             lib._backup_checkpoint("indexed")
     return row
 
@@ -397,10 +405,10 @@ def prune(lib, scope):
     return removed
 
 
-def status(lib):
+def status(lib, *, registered=None):
     policy = lib.backup_policy()
     minds = []
-    policy["available"] = True
+    policy.update(available=True, verified=False, error=None)
     try:
         root = lib.backup_root()
         if not policy["external"]:
@@ -409,11 +417,17 @@ def status(lib):
             enrolled = db.execute("SELECT 1 FROM backup_directories WHERE path=?", (str(root),)).fetchone()
         if enrolled:
             directory(lib, root)
-        elif policy["external"] and not root.is_dir():
-            policy["available"] = False
-    except (ValueError, OSError):
-        policy["available"] = False
-    for mind in lib.storage_minds():
+            policy["verified"] = True
+        elif policy["external"] or root.exists():
+            raise InputError("Backup destination has no ownership record.")
+        else:
+            check_folder(root.parent, backup=True)
+    except (ValueError, OSError) as error:
+        policy.update(available=False, error=str(error))
+    with closing(lib._catalog_db()) as db:
+        attempts = {scope: dict(kind=kind, started=started, state=state)
+                    for scope, kind, started, state in db.execute("SELECT mind,kind,started,state FROM backup_attempt")}
+    for mind in registered if registered is not None else lib.storage_minds():
         scope = mind["id"]
         rows = []
         for row in lib.backup_index(scope):
@@ -425,12 +439,14 @@ def status(lib):
             except (ValueError, OSError):
                 row["available"] = False
             rows.append(row)
+        error_message = policy["error"]
         try:
-            if any(Path(r["path"]).parent.parent == Path(policy["root"]) for r in rows):
+            if policy["available"] and any(Path(r["path"]).parent.parent == Path(policy["root"]) for r in rows):
                 destination(lib, scope)
-        except (ValueError, OSError):
-            policy["available"] = False
+        except (ValueError, OSError) as error:
+            error_message = str(error)
         good = [r for r in rows if r["kind"] in ROUTINE and r["available"]]
-        minds.append(dict(mind, destination=str(Path(policy["root"]) / scope), archives=rows,
+        minds.append(dict(mind, lastAttempt=attempts.get(scope), destinationError=error_message,
+                          destination=str(Path(policy["root"]) / scope), archives=rows,
                           verified=len(good), lastBackup=good[-1]["created"] if good else None))
     return dict(policy=policy, minds=minds, manualOnly=True)

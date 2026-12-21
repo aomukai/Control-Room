@@ -11,7 +11,9 @@
     active: "Active", resumable: "Resumable", retained: "Retained", inactive: "Inactive",
   };
   let selected = "minds";
-  let loading = false;
+  let revision = 0;
+  let readOnly = true;
+  let setup = false;
   let loadingRuntime = false;
 
   const panel = (name) => element(`storage-panel-${name}`);
@@ -104,8 +106,13 @@
     const bits = [`Mycelium: ${roots.mycelium || "not configured"}`];
     if (roots.legacy) bits.push("shared with the data root (legacy layout)");
     bits.push(`Data: ${roots.data}`);
+    if (volume.ok) bits.push("Volume identity checked");
     if (!volume.ok) bits.push(`Unavailable: ${volume.error || "the folder did not respond"}`);
     status("storage-roots", bits.join(" · "), !volume.ok);
+    const journal = (data.journal || []).map((entry) =>
+      `${entry.operation} · ${entry.mind} · ${entry.state === "done" ? "complete" : "interrupted, recovery required (" + entry.state + ")"} · ${stamp(entry.updated)}`);
+    for (const marker of data.incompleteSetup || []) journal.push(`Incomplete setup · ${marker} · retained for review`);
+    status("storage-journal", journal.join(" | ") || "No recorded migration or restore.");
   }
 
   function renderMinds(minds) {
@@ -126,14 +133,19 @@
     path.className = "storage-path";
     path.textContent = mind.path;
     item.append(path);
-    const notes = [amount(mind.bytes)];
-    if (!mind.available) notes.push("Unavailable — check the Mycelium folder");
+    const notes = [mind.available ? amount(mind.bytes) : "Size unknown", `Mind ${mind.id}`,
+      `Identity ${mind.identity?.id || "unbound"}`, mind.manifest ? "Manifest verified" : ""].filter(Boolean);
+    if (!mind.available) notes.push(mind.problem || "Unavailable — check the Mycelium folder");
     if (mind.leftover) notes.push(`Pre-migration copy kept at ${mind.leftover}`);
     item.append(line(notes.join(" · ")));
     const actions = document.createElement("div");
     actions.className = "actions";
-    if (!mind.active) actions.append(action("Make active", () => switchMind(mind)));
-    if (mind.layout !== "manifest") actions.append(line("Migration is temporarily disabled."));
+    if (!readOnly && !setup && !mind.active && mind.available) actions.append(action("Make active", () => switchMind(mind)));
+    if (mind.layout === "manifest") actions.append(line("Relocation disabled."));
+    else {
+      actions.append(line("Migration disabled. Estimates require an active mind and separate folder."));
+      if (!readOnly && mind.active && mind.available) actions.append(action("Preview migration", () => migrate(mind)));
+    }
     actions.append(action("Copy path", () => copyPath(mind.path)));
     item.append(actions);
     return item;
@@ -142,9 +154,7 @@
   async function switchMind(mind) {
     try {
       await request("/api/minds/switch", { body: { id: mind.id } });
-      status("storage-summary", `${mind.name} is now the active mind.`);
-      document.dispatchEvent(new CustomEvent("mycelium-change"));
-      await loadStorage();
+      window.location.reload();
     } catch (error) {
       status("storage-error", error.message, true);
     }
@@ -153,32 +163,35 @@
   async function migrate(mind) {
     clear("storage-error");
     try {
+      status("migration-plan", "Checking migration prerequisites…");
       const plan = await request("/api/storage/migrate", { body: { mind: mind.id, dryRun: true } });
-      if (!plan.sufficient) {
-        status("storage-error", "Not enough free space in the Mycelium directory for this migration.", true);
-        return;
-      }
-      if (plan.conflict) {
-        status("storage-error", "That Mycelium directory already belongs to another mind.", true);
-        return;
-      }
-      const lines = [
-        `Move ${mind.name}'s memory store into the Mycelium directory?`,
-        "",
-        `From: ${plan.source}`,
-        `To: ${plan.target}`,
-        `Size: ${amount(plan.bytes)}`,
-        `Old store archived to: ${plan.archive}`,
-        "",
-        "Control Room pauses this mind's writers while it copies, verifies and switches to the new path.",
-      ];
-      if (!window.confirm(lines.join("\n"))) return;
-      const result = await request("/api/storage/migrate", { body: { mind: mind.id, confirm: true } });
-      status("storage-summary", `Migrated ${mind.name}: ${result.path}`);
-      document.dispatchEvent(new CustomEvent("mycelium-change"));
-      await loadStorage();
+      const reason = plan.conflict ? "Destination conflict" : !plan.sufficient ? "Insufficient space"
+        : plan.resuming ? "Interrupted, recovery required" : "Space check passed";
+      status("migration-plan", `${reason}. Execution disabled. ${plan.source} → ${plan.target} · ` +
+        `Required ${amount(plan.requiredBytes)} · available ${amount(plan.freeBytes)} · archive ${plan.archive} · backups ${plan.backup}`);
     } catch (error) {
-      status("storage-error", error.message, true);
+      status("migration-plan", error.message, true);
+    }
+  }
+
+  async function discover() {
+    const path = element("storage-root-path").value.trim();
+    const list = element("storage-discovery");
+    list.replaceChildren();
+    status("storage-root-status", "Checking direct children only…");
+    try {
+      const { candidates } = await request("/api/storage/discover", { body: path ? { path } : {} });
+      for (const candidate of candidates) {
+        const item = row();
+        item.append(heading(candidate.identity?.name || "Unidentified store"),
+          line([candidate.path, candidate.id, candidate.identity?.id, candidate.status, candidate.error].filter(Boolean).join(" · ")));
+        list.append(item);
+      }
+      status("storage-root-status", candidates.length
+        ? "Preview only. Reopen the original installation data folder to use registered identities. Foreign ownership transfer is disabled."
+        : "No additional candidates found. Only registered stores can be selected during setup.");
+    } catch (error) {
+      status("storage-root-status", error.message, true);
     }
   }
 
@@ -189,10 +202,13 @@
       return;
     }
     try {
+      if (!dryRun && !window.confirm(`Use ${path} for new minds? Existing stores will not move.`)) return;
+      clear("migration-plan");
       const plan = await request("/api/storage/root", { body: { path, dryRun: Boolean(dryRun) } });
       const notes = [`Takes ${plan.myceliumRoot}${plan.legacy ? " (the data root, legacy layout)" : ""}.`];
+      if (plan.filesystem) notes.push(plan.filesystem);
       if (plan.freeBytes != null) notes.push(`Free space: ${amount(plan.freeBytes)}.`);
-      if (plan.mindsToMigrate.length) notes.push(`Migrate these minds first: ${plan.mindsToMigrate.join(", ")}.`);
+      if (plan.mindsToMigrate.length) notes.push(`Relocation blocked for registered minds: ${plan.mindsToMigrate.join(", ")}.`);
       if (plan.changed) {
         element("storage-root-path").value = "";
         status("storage-root-status", `Using ${plan.myceliumRoot}.`);
@@ -224,22 +240,32 @@
       ? "Archives go to the folder you chose."
       : "Archives go to the Mycelium directory's backups folder."];
     notes.push("Use a separate physical drive. Drive independence is unverified. Clear the destination to reset to the default.");
-    if (policy.available === false) notes.push("Backup destination unavailable.");
+    if (policy.available === false) notes.push(policy.error || "Backup destination unavailable.");
+    else notes.push(policy.verified ? "Destination identity checked." : "Destination not yet enrolled.");
+    element("backup-now").disabled = readOnly || policy.available === false || !(backups.minds || []).some(m => m.available && !m.destinationError);
     if (backups.manualOnly) notes.push("Only manual backups are available. Scheduling, retention and restore are suspended.");
     else notes.push(`Latest ${policy.retention} verified archives are kept per mind.`);
     notes.push(`Next sweep: ${schedule && schedule.nextDue ? stamp(schedule.nextDue) : "not scheduled"}.`);
     if (schedule && schedule.lastError) notes.push(`Last error: ${schedule.lastError}`);
-    status("backup-policy", notes.join(" "), Boolean(schedule && schedule.lastError));
-    element("backup-minds").replaceChildren(...(backups.minds || []).map((mind) => backupRow(mind, backups.manualOnly)));
+    status("backup-policy", notes.join(" "), policy.available === false || Boolean(schedule && schedule.lastError));
+    element("backup-minds").replaceChildren(...(backups.minds || []).map((mind) => backupRow(mind, policy.available !== false)));
   }
 
-  function backupRow(mind, manualOnly) {
+  function backupRow(mind, available) {
     const item = row();
     item.append(heading(mind.name || "(unnamed)", [
       mind.verified ? [`${mind.verified} verified`, ""] : ["No verified archive", "is-warning"],
     ]));
     item.append(line(`Destination: ${mind.destination}`));
-    item.append(line(`Last successful backup: ${stamp(mind.lastBackup)}`));
+    item.append(line(`Newest usable routine backup · ${stamp(mind.lastBackup)}`));
+    const attempt = mind.lastAttempt;
+    if (attempt) item.append(line(`Last ${attempt.kind} attempt · ${stamp(attempt.started)} · ${attempt.state}`));
+    if (mind.destinationError) item.append(line(mind.destinationError, "error"));
+    if (mind.problem) item.append(line(mind.problem, "error"));
+    for (const archive of mind.archives || []) {
+      const state = archive.available ? "Digest checked" : "Unavailable or digest mismatch";
+      item.append(line(`${stamp(archive.created)} · ${archive.kind} · ${state} · ${archive.path}`));
+    }
     const archives = (mind.archives || []).filter((archive) => archive.verified && archive.available && archive.kind !== "pre-restore");
     const actions = document.createElement("div");
     actions.className = "actions";
@@ -260,26 +286,11 @@
       showDigest();
       item.append(digest);
       actions.append(picker);
-      if (!manualOnly) actions.append(action("Restore…", () => restoreArchive(mind, picker.value)));
+
     }
-    actions.append(action("Back up now", (button) => backupMind(mind, button)));
+    if (!readOnly && available && mind.available && !mind.destinationError) actions.append(action("Back up now", (button) => backupMind(mind, button)));
     item.append(actions);
     return item;
-  }
-
-  async function restoreArchive(mind, archive) {
-    if (!archive) return;
-    if (!window.confirm(`Replace ${mind.name}'s memory store with this archive? A safety snapshot is taken first.`)) return;
-    clear("backup-error");
-    status("backup-status", `Restoring ${mind.name}…`);
-    try {
-      const result = await request("/api/storage/restore", { body: { mind: mind.id, archive, confirm: true } });
-      status("backup-status", `Restored ${mind.name}: ${result.counts.memories} memories.`);
-      document.dispatchEvent(new CustomEvent("mycelium-change"));
-      await loadStorage();
-    } catch (error) {
-      status("backup-error", error.message, true);
-    }
   }
 
   async function backupMind(mind, button) {
@@ -291,6 +302,7 @@
       status("backup-status", `Backed up ${mind.name}: ${result.path}.`);
       await loadStorage();
     } catch (error) {
+      clear("backup-status");
       status("backup-error", error.message, true);
     } finally {
       button.disabled = false;
@@ -312,6 +324,7 @@
       status("backup-status", "Backup policy saved.");
       await loadStorage();
     } catch (error) {
+      clear("backup-status");
       status("backup-error", error.message, true);
     }
   }
@@ -323,9 +336,12 @@
     try {
       const result = await request("/api/storage/backups", { body: { action: "backup" } });
       const done = (result.backups || []).filter((item) => item.path).length;
+      const failures = result.backups.filter(item => !item.path);
+      if (failures.length) status("backup-error", failures.map(item => `${item.mind} · ${item.error}`).join(" | "), true);
       status("backup-status", `Wrote ${done} verified ${done === 1 ? "archive" : "archives"}.`);
       await loadStorage();
     } catch (error) {
+      clear("backup-status");
       status("backup-error", error.message, true);
     } finally {
       button.disabled = false;
@@ -343,7 +359,7 @@
       : "No managed runtime files.";
     status("runtime-summary", note ? `${note} ${summary}` : summary);
     element("runtime-items").replaceChildren(...items.map(runtimeRow));
-    updateRuntimeDelete();
+    element("runtime-delete").disabled = true;
   }
 
   function runtimeRow(item) {
@@ -353,8 +369,7 @@
     const box = document.createElement("input");
     box.type = "checkbox";
     box.value = item.id;
-    box.disabled = !item.deletable;
-    box.addEventListener("change", updateRuntimeDelete);
+    box.disabled = true;
     label.append(box, document.createTextNode(item.id));
     entry.append(label);
     const notes = [stateLabels[item.state] || item.state, amount(item.bytes)];
@@ -366,38 +381,6 @@
     return entry;
   }
 
-  function checkedRuntimeItems() {
-    return Array.from(element("runtime-items").querySelectorAll("input[type=checkbox]"))
-      .filter((box) => box.checked && !box.disabled)
-      .map((box) => box.value);
-  }
-
-  function updateRuntimeDelete() {
-    const button = element("runtime-delete");
-    if (button) button.disabled = checkedRuntimeItems().length === 0;
-  }
-
-  async function deleteRuntime(button) {
-    const items = checkedRuntimeItems();
-    if (!items.length) return;
-    if (!window.confirm(`Delete ${items.length} inactive runtime ${items.length === 1 ? "item" : "items"}? ` +
-      "Regenerable files are removed; conversation history is not.")) return;
-    button.disabled = true;
-    clear("runtime-error");
-    try {
-      const result = await request("/api/storage/runtime", {
-        method: "DELETE", body: { items, confirm: true },
-      });
-      const freed = result.removed.reduce((total, item) => total + (item.bytes || 0), 0);
-      renderRuntime(result.runtime.items,
-        `Removed ${result.removed.length} items, ${amount(freed)} reclaimed.`);
-    } catch (error) {
-      status("runtime-error", error.message, true);
-    } finally {
-      updateRuntimeDelete();
-    }
-  }
-
   async function loadRuntime() {
     if (loadingRuntime) return;
     loadingRuntime = true;
@@ -406,6 +389,8 @@
       const data = await request("/api/storage/runtime");
       renderRuntime(data.items || []);
     } catch (error) {
+      element("runtime-items").replaceChildren();
+      clear("runtime-summary");
       status("runtime-error", error.message, true);
     } finally {
       loadingRuntime = false;
@@ -415,24 +400,33 @@
   // --- Loading and selection -------------------------------------------------
 
   async function loadStorage() {
-    if (loading) return;
-    loading = true;
-    const target = selected === "backups" ? "backup-error" : "storage-error";
+    const current = ++revision;
     try {
       const data = await request("/api/storage");
+      if (revision !== current) return;
+      readOnly = data.readOnly === true;
+      for (const id of ["storage-root-form", "backup-policy-form", "storage-manage-minds"]) {
+        element(id).hidden = readOnly || (setup && id === "storage-manage-minds");
+      }
+      element("storage-root-save").disabled = data.minds.some(m => m.layout === "manifest") || !data.volume.ok;
       renderRoots(data);
       renderMinds(data.minds || []);
       renderBackups(data.backups || {}, data.schedule || null);
-      clear(target);
+      clear("storage-error");
+      if (element("backup-error").dataset.load) clear("backup-error");
+      delete element("backup-error").dataset.load;
     } catch (error) {
-      status(target, error.message, true);
-    } finally {
-      loading = false;
+      if (revision !== current) return;
+      for (const id of ["storage-minds", "backup-minds"]) element(id).replaceChildren();
+      for (const id of ["storage-roots", "storage-summary", "backup-policy", "storage-journal", "migration-plan"]) clear(id);
+      for (const id of ["storage-root-form", "backup-policy-form", "storage-manage-minds"]) element(id).hidden = true;
+      element("backup-error").dataset.load = "1";
+      for (const id of ["storage-error", "backup-error"]) status(id, error.message, true);
     }
   }
 
   function select(name, { focus = false } = {}) {
-    if (!panel(name)) return;
+    if (!panel(name) || (setup && !["minds", "backups"].includes(name))) return;
     selected = name;
     for (const button of tabs) {
       const on = button.dataset.storageTab === name;
@@ -441,6 +435,7 @@
       button.tabIndex = on ? 0 : -1;
       panel(button.dataset.storageTab).hidden = !on;
     }
+    element("storage-settings").scrollIntoView?.({ block: "start" });
     if (focus) tabs.find((button) => button.dataset.storageTab === name)?.focus();
     if (name === "runtime") void loadRuntime();
     else void loadStorage();
@@ -456,6 +451,7 @@
     button.addEventListener("keydown", (event) => {
       if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
       event.preventDefault();
+      const tabs = Array.from(document.querySelectorAll("[data-storage-tab]")).filter(tab => !tab.hidden);
       const index = tabs.indexOf(button);
       const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1
         : (index + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
@@ -463,6 +459,51 @@
     });
   }
 
+  const dialog = element("storage-setup-dialog");
+  const section = element("storage-settings");
+  const parent = section.parentNode;
+  const following = section.nextSibling;
+  function openSetup() {
+    setup = true;
+    for (const name of ["runtime", "memories"]) element(`storage-tab-${name}`).hidden = true;
+    dialog.append(section);
+    dialog.showModal();
+    select("minds");
+  }
+  element("setup-storage").addEventListener("click", openSetup);
+  element("setup-storage-close").addEventListener("click", () => dialog.close());
+  dialog.addEventListener("close", () => {
+    setup = false;
+    parent.insertBefore(section, following);
+    for (const name of ["runtime", "memories"]) element(`storage-tab-${name}`).hidden = false;
+    select("minds");
+  });
+  function manage() {
+    setMode("settings-view");
+    select("minds", { focus: true });
+  }
+  const upgrade = element("storage-upgrade");
+  element("storage-review").addEventListener("click", () => { upgrade.close(); manage(); });
+  element("storage-later").addEventListener("click", () => upgrade.close());
+  window.addEventListener("hashchange", () => {
+    if (window.location.hash === "#storage-settings" && !dialog.open) {
+      if (document.body.dataset.hasMind === "true") manage();
+      else openSetup();
+    }
+  });
+  window.storageOnboarding = async (mind) => {
+    if (window.location.hash === "#storage-settings") return mind ? manage() : openSetup();
+    if (!mind) return;
+    try {
+      const key = "control-room.storage-notice.v1";
+      if (localStorage.getItem(key)) return;
+      const data = await request("/api/storage");
+      if (data.readOnly || !data.minds.some(m => m.layout === "legacy")) return;
+      upgrade.showModal();
+      localStorage.setItem(key, "shown");
+    } catch { /* Setup remains available through Settings. */ }
+  };
+  element("storage-discover").addEventListener("click", () => void discover());
   element("storage-root-check").addEventListener("click", () => void checkRoot(true));
   element("storage-root-form").addEventListener("submit", (event) => {
     event.preventDefault();
@@ -475,7 +516,7 @@
     void savePolicy();
   });
   element("backup-now").addEventListener("click", (event) => void backupAll(event.currentTarget));
-  element("runtime-delete").addEventListener("click", (event) => void deleteRuntime(event.currentTarget));
+
   element("runtime-reload").addEventListener("click", () => void loadRuntime());
   document.addEventListener("mode-change", () => {
     if (!element("settings-view").hidden) void (selected === "runtime" ? loadRuntime() : loadStorage());

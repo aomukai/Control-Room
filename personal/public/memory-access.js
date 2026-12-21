@@ -109,6 +109,7 @@
   }
 
   document.addEventListener("mode-change", syncDestination);
+  document.addEventListener("storage-panel-change", syncDestination);
   document.addEventListener("workbench-agent-change", syncDestination);
   document.addEventListener("core-preset-ready", syncDestination);
   document.addEventListener("memory-route-change", syncDestination);

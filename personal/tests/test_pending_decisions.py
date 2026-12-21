@@ -13,6 +13,7 @@ Run with PYTHONPATH=personal python3 -B -m unittest discover -s personal/tests.
 
 import json
 import sqlite3
+from tests.support import legacy_schema
 import threading
 import unittest
 import uuid
@@ -593,6 +594,7 @@ class HeadlessCardRestartTest(unittest.TestCase):
             ensure_catalog(db)
             db.execute("INSERT INTO mycelia (id,name,normalized_name) VALUES (?,?,?)", (self.scope, self.scope, self.scope))
             with closing(sqlite3.connect(self.root / f"{self.scope}.sqlite3")) as store, store:
+                legacy_schema(library, store)
                 store.execute("CREATE TABLE legacy(value)")
                 store.execute("INSERT INTO legacy VALUES (?)", (self.scope,))
         library._bind_storage()

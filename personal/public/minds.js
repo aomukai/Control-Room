@@ -155,7 +155,7 @@
       const item = document.createElement("li");
       item.className = "mind-item";
       const name = anomaly.name || "Unnamed memory store";
-      const meta = `${anomalyLabels[anomaly.kind] || anomaly.kind} · ${anomaly.id}`;
+      const meta = [anomalyLabels[anomaly.kind] || anomaly.kind, anomaly.id, anomaly.path, anomaly.error].filter(Boolean).join(" · ");
       const actions = document.createElement("div");
       actions.className = "mind-item-actions";
       if (anomaly.kind === "unregistered" && anomaly.hasStore) {
@@ -180,22 +180,6 @@
       return;
     }
     await openMindsDialog();
-  }
-
-  async function deleteAnomaly(anomaly) {
-    show("mind-anomalies-error");
-    try {
-      await request("/api/minds/delete", { body: { id: anomaly.id } });
-      currentAnomalies = currentAnomalies.filter((item) => item.id !== anomaly.id);
-      if (!currentAnomalies.length) {
-        if (anomaliesDialog.open) anomaliesDialog.close();
-        await resumeAfterResolution();
-      } else {
-        renderAnomalies();
-      }
-    } catch (error) {
-      show("mind-anomalies-error", error.message);
-    }
   }
 
   function openRestore(anomaly) {

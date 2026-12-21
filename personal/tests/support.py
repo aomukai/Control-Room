@@ -28,3 +28,11 @@ def hardlinks_available():
     except (OSError, NotImplementedError, AttributeError):
         return False
     return True
+
+
+def legacy_schema(library, db):
+    """Minimum readable schema for catalog and routing fixtures without a native writer."""
+    library.base_reader = library.cell_reader = "fixture"
+    db.execute("""CREATE TABLE memories(id PRIMARY KEY,reader,weights,weight_hash,payload_hash,
+               length,cluster,event_time,added_time,source)""")
+    db.execute("CREATE TABLE links(src,dst,relation)")

@@ -10,7 +10,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import sqlite3
 from uuid import uuid4
 
@@ -187,7 +186,8 @@ def plan(lib, scope):
     archive = directory / "archive" / f"legacy-{stamp}.sqlite3"
     with connection(source) as db:
         size = db.execute("PRAGMA page_size").fetchone()[0] * db.execute("PRAGMA page_count").fetchone()[0]
-    free = shutil.disk_usage(lib.mycelium_root).free
+    from storage_platform import capacity
+    free = capacity(lib.mycelium_root)
     required = 0 if state == "switched" else size * 2 + 1024 * 1024
     require(not any(item["path"] == str(archive) for item in lib.backup_index()),
             "An archive index entry already claims this migration destination.")

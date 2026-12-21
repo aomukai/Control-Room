@@ -152,33 +152,78 @@ test('a failed load lands in the panel error line', async () => {
   assert.equal(ctx.document.getElementById('storage-error').classList.contains('error'), true);
 });
 
-test('runtime files load, gate the delete button and reclaim on request', async () => {
+test('runtime deletion stays disabled even for obsolete server eligibility', async () => {
   const ctx = fixture();
   ctx.responses['/api/storage/runtime'] = { body: { items: [
     { id: 'recall-cache-1', state: 'inactive', bytes: 512, used: '2026-12-01T00:00:00+00:00', deletable: true, mind: 'a' },
     { id: 'remember-2', state: 'active', bytes: 4096, used: '2026-12-21T00:00:00+00:00', deletable: false },
   ] } };
-  ctx.responses['DELETE /api/storage/runtime'] = { body: {
-    removed: [{ id: 'recall-cache-1', bytes: 512 }],
-    runtime: { items: [] },
-  } };
   await ctx.window.selectStoragePanel('runtime');
   await flush();
   assert.match(ctx.document.getElementById('runtime-summary').textContent, /1 active · 0 resumable · 0 retained · 1 inactive/);
   const box = ctx.document.getElementById('runtime-items').children[0].children[0].children[0];
   const blocked = ctx.document.getElementById('runtime-items').children[1].children[0].children[0];
   assert.equal(box.type, 'checkbox');
-  assert.equal(box.disabled, false);
+  assert.equal(box.disabled, true);
   assert.equal(blocked.disabled, true);
   assert.equal(ctx.document.getElementById('runtime-delete').disabled, true);
   box.checked = true;
   box.emit('change');
-  assert.equal(ctx.document.getElementById('runtime-delete').disabled, false);
-  ctx.document.getElementById('runtime-delete').emit('click', { currentTarget: ctx.document.getElementById('runtime-delete') });
+  assert.equal(ctx.document.getElementById('runtime-delete').disabled, true);
+  assert.equal(ctx.requests.length, 1);
+});
+
+test('migration is a dry run only and renders the backend target', async () => {
+  const ctx = fixture();
+  ctx.responses['/api/storage'] = {body: {...STORAGE, minds:[{...STORAGE.minds[0], layout:'legacy'}]}};
+  ctx.responses['/api/storage/migrate'] = {body:{source:'/old',target:'/new',requiredBytes:10,freeBytes:99,sufficient:true}};
+  ctx.window.selectStoragePanel('minds');
   await flush();
-  const deletion = ctx.requests.at(-1);
-  assert.equal(deletion.options.method, 'DELETE');
-  assert.deepEqual([...deletion.options.body.items], ['recall-cache-1']);
-  assert.equal(deletion.options.body.confirm, true);
-  assert.match(ctx.document.getElementById('runtime-summary').textContent, /Removed 1 items, 512 B reclaimed/);
+  const row = ctx.element('storage-minds').children[0];
+  row.children[3].children.find(child => child.textContent === 'Preview migration').emit('click');
+  await flush();
+  assert.match(ctx.element('migration-plan').textContent, /Execution disabled.*old.*new/);
+  assert.equal(ctx.requests.at(-1).options.body.dryRun, true);
+  assert.equal(ctx.requests.length, 2);
+});
+
+test('a failed refresh removes stale healthy status and controls', async () => {
+  const ctx = fixture();
+  ctx.responses['/api/storage'] = {body: STORAGE};
+  await ctx.window.refreshStorage();
+  ctx.responses['/api/storage'] = {error: 'Disconnected'};
+  await ctx.window.refreshStorage();
+  assert.equal(ctx.element('storage-minds').children.length, 0);
+  assert.equal(ctx.element('backup-policy-form').hidden, true);
+  assert.equal(ctx.element('backup-error').textContent, 'Disconnected');
+});
+
+test('selecting Memories directly releases the preceding temporary card grant', async () => {
+  const ctx = fixture();
+  const listeners = new Map();
+  ctx.document.addEventListener = (name, fn) => listeners.set(name, fn);
+  ctx.document.dispatchEvent = event => listeners.get(event.type)?.(event);
+  ctx.queueMicrotask = queueMicrotask;
+  ctx.show = (id, text) => { ctx.element(id).textContent = text; };
+  ctx.mode = 'settings-view';
+  const route = {presetId: 'sample-card'};
+  ctx.window.nativeMemoryDestination = () => route;
+  ctx.window.memorySurfaceActive = () => ctx.window.storagePanelActive('memories');
+  const dialog = ctx.element('memory-access-dialog');
+  dialog.showModal = () => queueMicrotask(() => {
+    dialog.returnValue = 'allow';
+    dialog.emit('close');
+  });
+  ctx.responses['/api/storage'] = {body: STORAGE};
+  ctx.responses['/api/memory-access/check'] = {body: {destination:'cloud'}};
+  ctx.responses['/api/memory-access/choose'] = {body: {grant:'disposable'}};
+  vm.runInContext(require('node:fs').readFileSync(`${__dirname}/../public/memory-access.js`, 'utf8'), ctx);
+  ctx.window.selectStoragePanel('backups');
+  await flush();
+  await ctx.window.authorizeMemoryDestination(route);
+  assert.equal(ctx.window.memoryGrantFor(route), 'disposable');
+  ctx.window.selectStoragePanel('memories');
+  await flush();
+  assert.equal(ctx.window.memoryGrantFor(route), undefined);
+  assert.equal(ctx.requests.filter(call => call.url === '/api/memory-access/release').length, 1);
 });

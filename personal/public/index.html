@@ -165,6 +165,11 @@
               <h1 id="scope-title">Start a mind</h1>
             </header>
             <div id="start-mind-content">
+              <p>Mind storage belongs to you and survives application removal. Keep the Control Room data folder for identity and history. Choose storage and backups or inspect an existing folder before starting.</p>
+              <button type="button" id="setup-storage">Storage and discovery</button>
+              <dialog id="storage-setup-dialog" aria-labelledby="storage-heading">
+                <button type="button" id="setup-storage-close">Return to setup</button>
+              </dialog>
               <form id="start-ai-form" class="sidebar-form" hidden>
                 <label for="personal-ai-name">What’s its name?</label>
                 <input id="personal-ai-name" name="name" required autocomplete="off">
@@ -552,18 +557,23 @@
                   <p class="status" id="storage-roots" role="status"></p>
                   <p class="status" id="storage-summary" role="status"></p>
                   <p class="error" id="storage-error" role="alert"></p>
+                  <p id="storage-journal" role="status"></p>
+                  <p id="migration-plan" role="status"></p>
                   <ul id="storage-minds" class="runtime-list"></ul>
                   <details>
-                    <summary>Move the Mycelium folder</summary>
+                    <summary>Choose a folder or discover existing minds</summary>
+                    <p>Save an empty private folder for new minds. Existing legacy stores stay in place. Moving registered manifest minds, transferring ownership and detaching are disabled. Keep the original data folder when reinstalling.</p>
                     <form id="storage-root-form" class="sidebar-form">
                       <label for="storage-root-path">Mycelium folder</label>
                       <input id="storage-root-path" spellcheck="false" autocomplete="off" placeholder="/home/me/Mycelium">
                       <div class="actions">
-                        <button type="button" id="storage-root-check">Check</button>
+                        <button type="button" id="storage-discover">Preview existing minds</button>
+                        <button type="button" id="storage-root-check">Check new location</button>
                         <button type="submit" id="storage-root-save">Save</button>
                       </div>
                     </form>
                     <p class="status" id="storage-root-status" role="status"></p>
+                    <ul id="storage-discovery" class="runtime-list"></ul>
                   </details>
                   <div class="actions">
                     <button type="button" id="storage-manage-minds">Manage minds</button>
@@ -575,10 +585,10 @@
                   <form id="backup-policy-form" class="sidebar-form">
                     <label for="backup-root">Backup folder</label>
                     <input id="backup-root" spellcheck="false" autocomplete="off" placeholder="Leave empty for the Mycelium backups folder">
-                    <label for="backup-interval">Interval (hours)</label>
-                    <input id="backup-interval" type="number" min="1" step="1">
-                    <label for="backup-retention">Archives kept per mind</label>
-                    <input id="backup-retention" type="number" min="1" step="1">
+                    <label for="backup-interval">Planned interval in hours (0 disables scheduling)</label>
+                    <input id="backup-interval" type="number" min="0" max="8760" required step="1">
+                    <label for="backup-retention">Planned retention per mind</label>
+                    <input id="backup-retention" type="number" min="1" max="100" required step="1">
                     <div class="actions">
                       <button type="submit" id="backup-save">Save policy</button>
                       <button type="button" id="backup-now">Back up now</button>
@@ -593,7 +603,7 @@
                   <p class="error" id="runtime-error" role="alert"></p>
                   <ul id="runtime-items" class="runtime-list"></ul>
                   <div class="actions">
-                    <button type="button" id="runtime-delete">Delete inactive</button>
+                    <button type="button" id="runtime-delete" disabled>Cleanup disabled</button>
                     <button type="button" id="runtime-reload">Reload</button>
                   </div>
                 </div>
@@ -868,6 +878,12 @@
           <button type="submit" class="primary" id="mind-add-submit">Add mind</button>
         </div>
       </form>
+    </dialog>
+    <dialog id="storage-upgrade">
+      <h2>Keep mind storage separate</h2>
+      <p>Updates and application removal leave your minds in place. Keep the original data folder for identity and history. Review storage, backup policy and migration estimates now or later in Settings. Migration is disabled pending qualification.</p>
+      <button type="button" id="storage-review">Review storage</button>
+      <button type="button" id="storage-later">Later</button>
     </dialog>
     <dialog id="mind-anomalies-dialog" aria-labelledby="mind-anomalies-title">
       <h2 id="mind-anomalies-title">Leftover memory stores found</h2>
