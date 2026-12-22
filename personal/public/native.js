@@ -626,8 +626,8 @@ function showSavedNativeHistory(view, state) {
 
 // ---- Active tasks -----------------------------------------------------------
 // One authoritative feed from the host: live turns, pending approvals, durable
-// decision and checkpoint records, delegated runs — across every workspace. The
-// toolbar count and the panel both render that feed; neither is inferred here.
+// decision and checkpoint records — across every workspace. The toolbar count
+// and the panel both render that feed; neither is inferred here.
 const activeTaskState = { tasks: [], count: 0, loading: false, loaded: false, generation: 0 };
 
 // The core a live task is bound to, exactly as the host feed reports it. A
@@ -686,7 +686,7 @@ function activeTaskRow(task) {
   meta.textContent = [
     task.workspaceName || "No workspace",
     formatHistoryStamp(task.updated || task.created),
-    task.origin === "delegation" ? "Delegated" : task.origin === "mercury" ? "Mercury" : "",
+    task.origin === "mercury" ? "Mercury" : "",
   ].filter(Boolean).join(" · ");
   const badges = document.createElement("span");
   badges.className = "active-task-badges";

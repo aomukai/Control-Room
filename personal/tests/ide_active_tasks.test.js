@@ -65,8 +65,8 @@ test('the toolbar count and its badges render from the host feed alone', async (
     tasks: [
       { id: 'a', conversationId: 'c1', turnId: 't1', title: 'Fix the parser', workspaceId: 'w1',
         workspaceName: 'Control-Room', origin: 'ide', states: ['running', 'approval'] },
-      { id: 'b', conversationId: 'c2', title: 'Delegation · scout · e1', workspaceId: null,
-        origin: 'delegation', states: ['checkpoint', 'checkpoint'] },
+      { id: 'b', conversationId: 'c2', title: 'Rollover checkpoint', workspaceId: null,
+        origin: 'mercury', states: ['checkpoint', 'checkpoint'] },
     ],
   };
   await ctx.loadActiveTasks();
@@ -78,7 +78,7 @@ test('the toolbar count and its badges render from the host feed alone', async (
   assert.deepEqual(badges(rows[0]), ['Running', 'Needs approval']);
   assert.deepEqual(badges(rows[1]), ['Checkpoint']);
   assert.equal(rows[0].children[0].children[0].textContent, 'Fix the parser');
-  assert.match(rows[1].children[0].children[1].textContent, /^No workspace · Delegated$/);
+  assert.match(rows[1].children[0].children[1].textContent, /^No workspace · Mercury$/);
   assert.equal(ctx.element('active-tasks-status').text, '');
 });
 

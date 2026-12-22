@@ -49,7 +49,7 @@ NATIVE_ROUTE = re.compile(
 # GET a page of checkpoint/continuation/steering facts, oldest first by default.
 LIFECYCLE_ROUTE = re.compile(r"/api/mycelia/([a-f0-9]{32})/lifecycle-events")
 # Everything one mind currently has in flight: live runtime sessions and durable
-# decisions, checkpoints and delegations, independent of the IDE's workspace.
+# decisions and checkpoints, independent of the IDE's workspace.
 ACTIVE_TASKS_ROUTE = re.compile(r"/api/mycelia/([a-f0-9]{32})/active-tasks")
 # Plain OpenAI-compatible chat bound to a core card (endpoint + model). POST a
 # turn to the collection; GET history by preset and optional conversation id.
@@ -117,9 +117,11 @@ def workspace_names(workspaces):
 def active_task_feed(scope, agents, conversations, workspaces):
     """One mind's Active Tasks feed: every turn in a non-terminal state.
 
-    The durable half (pending decisions, pending continuations, in-flight
-    delegations) always exists; the live half exists only while a runtime session
-    holds the turn, which is exactly when its approval requests are answerable.
+    The durable half (pending decisions, pending continuations) always exists;
+    the live half exists only while a runtime session holds the turn, which is
+    exactly when its approval requests are answerable. A recorded delegation has
+    no live half and never enters this feed: the runtime reported its status once,
+    when the parent turn committed, and nothing revises that report.
     The two are merged by turn id and ordered by last activity, newest first.
     Nothing here depends on the IDE's current workspace."""
     entries = {entry["turnId"]: entry for entry in conversations.active_turns(scope)}

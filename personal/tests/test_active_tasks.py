@@ -2,10 +2,10 @@
 
 One feed answers what a mind currently has in flight, independent of the IDE's
 own workspace: a live runtime session holds a running turn and its approval
-requests, while a saved decision, a pending continuation or a delegation still in
-flight are durable facts a reader follows through the store. Both halves are
-merged by turn id, so the IDE can show running, waiting and delegated work in one
-list — and conversation discovery returns the readable first question of a chat
+requests, while a saved decision or a pending continuation is a durable fact a
+reader follows through the store. Both halves are merged by turn id, so the IDE
+can show running and waiting work in one list — and conversation discovery
+returns the readable first question of a chat
 instead of the truncated provider-prefixed title it stored.
 
 Run with PYTHONPATH=personal python3 -B -m unittest discover -s personal/tests.
@@ -207,29 +207,20 @@ class FeedTest(Base):
         self.assertEqual(task["presetId"], "p" * 32)
         self.assertEqual(self.task(payload, "2" * 32)["origin"], "mercury")
 
-    def test_an_in_flight_delegation_is_delegated_and_a_finished_one_is_gone(self):
+    def test_a_recorded_delegation_is_never_live_work(self):
+        """The recorded status is a single report the host read when the parent
+        turn committed, and nothing revisits it: a non-terminal one must not hold
+        a finished execution in the feed forever."""
         self.seed("1" * 32)
-        running = self.store.record_delegation(
-            self.scope, self.chat, "1" * 32,
-            {"executionId": "exec-running", "role": "scout", "status": "running", "workspace": "ws"},
-            question="Explore the repo")
-        latest = self.store.record_delegation(
-            self.scope, self.chat, "1" * 32,
-            {"executionId": "exec-unknown", "role": "scout", "core": "delegate"},
-            question="Check the configs")
-        self.store.record_delegation(
-            self.scope, self.chat, "1" * 32,
-            {"executionId": "exec-done", "role": "scout", "status": "completed", "workspace": "ws"},
-            question="Summarize the diff")
-        payload = self.feed()
-        task = self.task(payload, running)
-        self.assertEqual(task["conversationId"], delegation_ids("exec-running")[0])
-        self.assertEqual(task["states"], ["delegated"])
-        self.assertEqual(task["origin"], "delegation")
-        self.assertEqual(task["workspaceId"], "ws")
-        self.assertEqual(task["title"], "Explore the repo")
-        self.assertEqual(self.task(payload, latest)["origin"], "delegation")
-        self.assertEqual([task["turnId"] for task in payload["tasks"]], [latest, running])
+        for execution, status in (("exec-running", "running"), ("exec-done", "completed")):
+            self.store.record_delegation(
+                self.scope, self.chat, "1" * 32,
+                {"executionId": execution, "role": "scout", "status": status, "workspace": "ws"},
+                question="Explore the repo")
+        self.assertEqual(self.feed()["tasks"], [])
+        # Both executions stay discoverable as the conversations they are.
+        chat = delegation_ids("exec-running")[0]
+        self.assertEqual(self.store.chat_details(self.scope, [chat])[chat]["status"], "delegated")
 
     def test_the_feed_is_sorted_newest_first_and_counted(self):
         self.seed("1" * 32, created="2026-01-05T00:00:00+00:00", continuation="pending")

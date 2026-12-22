@@ -25,9 +25,6 @@ PLAN_CORE = "chatgpt-plan:"
 UNSET = object()
 # Final turn states. A turn also needs its continuation chain resolved (see read).
 TERMINAL_TURN_STATES = ("complete", "failed", "interrupted", "canceled")
-# Terminal recorded outcomes of one delegated subagent execution (see
-# acp_runtime._delegation_records / _settle). Anything else is still in flight.
-DELEGATION_TERMINAL = ("completed", "failed", "aborted", "cancelled")
 # The stored chat title is "<provider name> · <truncated question>" (see
 # begin_native). A reader that has no turn question left to show strips that
 # leading provider prefix rather than presenting it as the title.
@@ -274,11 +271,8 @@ def _task_entry(row, titles, *, require=True):
 
     ``states`` is a subset of the feed's own vocabulary: running and approval
     come only from a live session, so here only the durable facts appear —
-    decision, checkpoint, delegated."""
+    decision, checkpoint."""
     snapshot = json.loads(row["snapshot"]) if row["snapshot"] else {}
-    delegated = row["core"] == "delegation"
-    if delegated and snapshot.get("status") in DELEGATION_TERMINAL:
-        return None
     decision = row["decision_state"] in ("pending", "starting")
     owner = "caller" if row["continuation_owner"] == "caller" else "host"
     states = []
@@ -289,13 +283,9 @@ def _task_entry(row, titles, *, require=True):
     if row["continuation"] == "pending" or (
             decision and row["decision_continuation"] is not None):
         states.append("checkpoint")
-    if delegated:
-        states.append("delegated")
     if require and not states:
         return None
-    if delegated:
-        origin = "delegation"
-    elif snapshot.get("profile") == CONVERSATION_PROFILE or owner == "caller":
+    if snapshot.get("profile") == CONVERSATION_PROFILE or owner == "caller":
         origin = "mercury"
     else:
         origin = "ide"
@@ -655,11 +645,14 @@ class Conversations:
     def active_turns(self, scope):
         """The durable Active Tasks feed: turns still waiting on a reader.
 
-        A pending decision, a turn whose continuation is still pending, or a
-        delegation execution whose recorded status is not terminal. One entry
-        per turn, with the states it actually carries."""
-        where = ("pending_decisions.state IN ('pending','starting')"
-                 " OR turns.continuation='pending' OR turns.core='delegation'")
+        A pending decision, or a turn whose continuation is still pending. A
+        recorded delegation is deliberately absent: its status is the runtime's
+        last report, read once when the parent turn committed (see
+        acp_runtime._capture_delegations), and nothing ever revisits it — a
+        non-terminal snapshot would therefore hold a finished execution in the
+        feed forever. The execution stays discoverable as the conversation it
+        is. One entry per turn, with the states it actually carries."""
+        where = "pending_decisions.state IN ('pending','starting') OR turns.continuation='pending'"
         with self.db(scope) as db:
             rows = db.execute(self.TASK_TURNS.format(where=where)).fetchall()
             return self._task_entries(db, rows)
