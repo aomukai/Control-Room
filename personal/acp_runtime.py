@@ -1083,6 +1083,9 @@ class ACPRuntime(Runtime):
                             if level > offered_tier and not session.ripcord_payload:
                                 # Skip crossed tiers, even on rejection. Never log an internal steer as user input.
                                 offered_tier = level
+                                # The tier the turn reached, so a handover at the
+                                # safety threshold may stop work still in flight.
+                                session.rollover_tier = level
                                 rpc = server.request(SESSION_STEERING_METHOD, {
                                     "sessionId": session.thread_id,
                                     "prompt": [{"type": "text", "text": rollover.instruction(level, used, size)}],

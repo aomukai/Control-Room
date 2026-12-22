@@ -122,6 +122,44 @@ class RipcordTurnTest(unittest.TestCase):
         self.assertEqual({event["kind"] for event in self.conversations.events},
                          {"checkpoint.rejected"})
 
+    def test_outstanding_work_waits_below_the_safety_threshold(self):
+        handoff = {"objective": "o", "verified": "v", "next_action": "n"}
+        self.session.capture_tools["bash"] = ("commandExecution", "started")
+        self.session.capture_tools["ripcord"] = ("mcpToolCall", "started")
+        status, body = self.ripcord(handoff)
+        self.assertEqual(status, 200)
+        self.assertTrue(body["result"]["isError"])
+        self.assertEqual(body["result"]["content"][0]["text"],
+                         "Handoff rejected: Wait for outstanding tools before pulling ripcord.")
+        self.assertIsNone(self.session.ripcord_payload)
+        self.assertEqual([event["detail"]["reason"] for event in self.conversations.events],
+                         ["Wait for outstanding tools before pulling ripcord."])
+
+    def test_safety_threshold_aborts_outstanding_work_and_rolls_over(self):
+        handoff = {"objective": "o", "verified": "v", "next_action": "n"}
+        self.session.rollover_tier = 3
+        self.session.capture_tools["bash"] = ("commandExecution", "started")
+        self.session.capture_tools["ripcord"] = ("mcpToolCall", "started")
+        status, body = self.ripcord(handoff)
+        self.assertEqual(status, 200)
+        self.assertFalse(body["result"].get("isError"))
+        self.assertIn("Handover accepted", body["result"]["content"][0]["text"])
+        self.assertEqual(self.session.ripcord_payload,
+                         "Objective: o\nVerified: v\nNext: n\nAborted: command (started)")
+        self.assertEqual(self.conversations.events,
+                         [{"kind": "checkpoint.aborted", "state": None,
+                           "detail": {"work": "command (started)"}},
+                          {"kind": "checkpoint.accepted", "state": None,
+                           "detail": {"waitingForUser": False}}])
+
+    def test_safety_threshold_aborts_pending_steering(self):
+        handoff = {"objective": "o", "verified": "v", "next_action": "n"}
+        self.session.rollover_tier = 3
+        self.session.steers.append("are you still there?")
+        _, body = self.ripcord(handoff)
+        self.assertFalse(body["result"].get("isError"))
+        self.assertIn("Aborted: a steering message still being delivered", self.session.ripcord_payload)
+
     def test_malformed_and_oversized_handoffs_never_reach_the_turn(self):
         status, body = self.ripcord({"objective": "o", "verified": "v", "next_action": "n",
                                      "bogus": "x"})

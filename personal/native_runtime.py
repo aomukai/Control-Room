@@ -1690,10 +1690,12 @@ class Runtime:
     def _ripcord_refusal(s, closing):
         """Why this turn cannot accept a checkpoint, or None when it can.
 
-        The refusal set is exactly the guard ``_accept_ripcord`` has always
-        enforced; each condition is named so an intermittent rejection reports
-        what actually blocked it — a pending approval, or a turn that is not
-        running, must never be misreported as a malformed handoff."""
+        Each condition is named so an intermittent rejection reports what
+        actually blocked it — a pending approval, or a turn that is not running,
+        must never be misreported as a malformed handoff. Work still in flight
+        (outstanding tools, steering messages) is not checked here: it is
+        transient, so ``_accept_ripcord`` weighs it against the safety
+        threshold rather than refusing outright."""
         if not s.rollover_enabled:
             return "Rollover is disabled for this turn."
         if s.profile != CONVERSATION_PROFILE and not s.workspace:
@@ -1712,27 +1714,57 @@ class Runtime:
             return "A checkpoint was already accepted for this turn."
         if s.approvals:
             return "An approval is pending; answer it before pulling ripcord."
-        if s.steers or s.steer_requests:
-            return "Steering messages are still being delivered; pull ripcord after they settle."
         if closing:
             return "The runtime is closing."
         if s.recall_permission and not s.recall_permission():
             return "Recall permission was withdrawn for this turn."
         return None
 
+    @staticmethod
+    def _aborted_work(active, pending):
+        """Name the work a safety-threshold handover aborts, for the checkpoint.
+
+        The invoking ripcord call is itself one of the active tools, so it is
+        dropped from the note; the rest are what the interrupt stops. A steering
+        message still being delivered is aborted too. The continuation reads this
+        to restart what it can."""
+        rest = list(active)
+        for index, (_item, kind, _state) in enumerate(rest):
+            if kind == "mcpToolCall":
+                del rest[index]
+                break
+        else:
+            if rest:
+                rest.pop()
+        parts = [f"{TOOL_NAMES.get(kind, kind).lower()} ({state})" for _item, kind, state in rest]
+        if pending:
+            parts.append("a steering message still being delivered")
+        return "; ".join(parts)
+
     def _accept_ripcord(self, s, data):
-        from rollover import MARKER, checkpoint
+        from rollover import MARKER, SAFETY_TIER, checkpoint
         reason = None
+        aborted = None
         with self._lock:
             try:
                 refusal = self._ripcord_refusal(s, self._closing)
                 if refusal is not None:
                     raise _HandoffRefused(refusal)
-                # The invoking CLI/MCP tool may itself still be marked in progress.
-                active = sum(state in {"started", "running", "pending", "in_progress"}
-                             for _, state in s.capture_tools.values())
-                if active > 1:
-                    raise _HandoffRefused("Wait for outstanding tools before pulling ripcord.")
+                # Work still in flight. The invoking CLI/MCP tool is itself one
+                # active tool, so a single active tool is the handover call.
+                # Below the safety threshold the turn waits for anything else to
+                # settle; at the safety threshold the handover wins: the turn is
+                # interrupted, the outstanding work is recorded as aborted in the
+                # checkpoint, and the continuation restarts it.
+                active = [(item, kind, state) for item, (kind, state) in s.capture_tools.items()
+                          if state in {"started", "running", "pending", "in_progress"}]
+                pending = bool(s.steers or s.steer_requests)
+                if len(active) > 1 or pending:
+                    if s.rollover_tier < SAFETY_TIER:
+                        raise _HandoffRefused(
+                            "Wait for outstanding tools before pulling ripcord." if len(active) > 1
+                            else "Steering messages are still being delivered; pull ripcord after they settle.")
+                    aborted = self._aborted_work(active, pending)
                 fields = (("Objective", "objective"), ("Verified", "verified"), ("Outstanding", "outstanding"),
                           ("Next", "next_action"), ("Blockers", "blockers"))
                 body = "\n".join(f"{label}: {data[key].strip()}" for label, key in fields if data.get(key))
@@ -1742,6 +1774,11 @@ class Runtime:
                     question = "How should I proceed with these blockers?\n" + data["blockers"][:650]
                 if question:
                     body += "\nWaiting for your reply:\n" + question
+                if aborted:
+                    # The safety-threshold handover aborts work still in flight;
+                    # the checkpoint carries what it was so the continuation can
+                    # restart it.
+                    body += "\nAborted: " + aborted
                 if MARKER in body:
                     raise _HandoffRefused("Nested checkpoint marker.")
                 if s.recall_url:
@@ -1763,6 +1800,10 @@ class Runtime:
             # so a reader of the log learns why, not merely that it failed.
             self._record_lifecycle(s, "checkpoint.rejected", detail={"reason": reason})
             raise ValueError(reason)
+        if aborted is not None:
+            # Durable evidence: a safety-threshold handover stopped work still in
+            # flight, and what that work was, so a reader learns what to restart.
+            self._record_lifecycle(s, "checkpoint.aborted", detail={"work": aborted})
         # The handover was accepted, and whether the runtime stopped to ask the
         # user. The pending decision itself is recorded once, when the terminal
         # capture makes the pause durable (see _record_decision).
