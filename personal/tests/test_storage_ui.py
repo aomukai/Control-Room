@@ -14,6 +14,7 @@ import tempfile
 import threading
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 from unittest.mock import Mock
 
 from backup_scheduler import BackupScheduler
@@ -146,9 +147,9 @@ class StorageRouteTest(unittest.TestCase):
         self.handler = Handler.__new__(Handler)
         self.handler.server = SimpleNamespace(library=self.library)
 
-    def api(self, method, path):
+    def api(self, method, path, body=None):
         self.handler.command = method
-        self.handler.body = Mock(return_value={})
+        self.handler.body = Mock(return_value=body or {})
         self.handler.json = Mock()
         self.handler.configuration(path)
         return self.handler.json.call_args.args[1]
@@ -167,6 +168,7 @@ class StorageRouteTest(unittest.TestCase):
         self.assertEqual([row["id"] for row in status["backups"]["minds"]], [self.scope])
         self.assertIsNone(status["backups"]["minds"][0]["lastBackup"])
         self.assertIsNone(status["schedule"])
+        self.assertIn("service", status)
         self.library.backup_mind(self.scope)
         archived = self.api("GET", "/api/storage")
         row = archived["backups"]["minds"][0]
@@ -176,6 +178,16 @@ class StorageRouteTest(unittest.TestCase):
             self.api("POST", "/api/storage")
         self.assertFalse(any(method == "GET" and pattern.fullmatch("/api/storage")
                              for method, pattern in DASHBOARD_WRITES))
+
+    def test_the_cutover_route_forwards_the_migration_flag(self):
+        with mock.patch.object(self.library, "launch_cutover",
+                               return_value={"started": True}) as launch:
+            payload = self.api("POST", "/api/storage/cutover",
+                               {"target": "/new", "migrate": True, "scope": self.scope})
+        self.assertEqual(payload, {"started": True})
+        self.assertEqual(launch.call_args.args, ("/new",))
+        self.assertEqual(launch.call_args.kwargs["scopes"], [self.scope])
+        self.assertTrue(launch.call_args.kwargs["migrate"])
 
     def test_only_one_backup_scheduler_runs_at_a_time(self):
         baseline = self.schedulers()

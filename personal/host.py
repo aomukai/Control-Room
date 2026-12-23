@@ -23,6 +23,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from assistant_provider import _split_inline_images
 import cleanup
 from memories import InputError, Library, ReadOnlyError, checked_path, clean_text, MAX_MESSAGE_BYTES
+import storage_cutover
 from pairing import CHALLENGE, COOKIE_LIFETIME, OPERATOR_ERROR, Pairing
 
 PUBLIC = Path(__file__).resolve().parent / "public"
@@ -372,9 +373,14 @@ class Handler(BaseHTTPRequestHandler):
                    for method, pattern in DASHBOARD_WRITES)
 
     def storage_payload(self, payload):
-        """Attach the live backup schedule to a storage response (contract §5.3)."""
+        """Attach the live backup schedule to a storage response (contract §5.3).
+
+        `service` is the systemd user unit this host runs under, so the Settings
+        section can say whether a relocation can restart the host by itself; it
+        is null in a foreground session, which must not promise a restart."""
         scheduler = getattr(self.server, "backup_scheduler", None)
         return {**payload, "schedule": scheduler.status() if scheduler else None,
+                "service": storage_cutover.unit_name(),
                 "readOnly": bool(getattr(self.server, "personal_dashboard", False))}
 
     def storage_summary(self):
@@ -670,13 +676,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/storage/cutover":
             if self.command != "POST":
                 raise KeyError(path)
-            data = self.body(("target",), ("scope", "scopes", "service", "timeout"))
+            data = self.body(("target",), ("scope", "scopes", "service", "timeout", "migrate"))
             scopes = data.get("scopes")
             if scopes is None and data.get("scope") is not None:
                 scopes = [data["scope"]]
             self.json(200, library.launch_cutover(
-                data["target"], scopes=scopes, service=data.get("service"),
-                timeout=data.get("timeout")))
+                data["target"], scopes=scopes, migrate=bool(data.get("migrate")),
+                service=data.get("service"), timeout=data.get("timeout")))
             return True
         if path == "/api/storage/backups":
             if self.command == "GET":

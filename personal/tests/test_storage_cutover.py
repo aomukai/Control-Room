@@ -14,15 +14,44 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import storage_cutover as cutover
 from memories import Library
 
 SOURCE = Path(os.environ.get("CONTROL_ROOM_MYCELIUM_SOURCE", Path.home() / "Ninereeds/Mycelium"))
+
+
+class UnitDetection(unittest.TestCase):
+    """The cutover names the unit that owns the host, and nothing invented."""
+
+    def test_the_deepest_service_component_names_the_unit(self):
+        self.assertEqual(cutover._unit_from_cgroup(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/control-room.service\n"),
+            "control-room")
+
+    def test_the_session_manager_is_never_a_cutover_target(self):
+        self.assertIsNone(cutover._unit_from_cgroup(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-term.scope\n"))
+
+    def test_no_systemd_names_no_unit(self):
+        self.assertIsNone(cutover._unit_from_cgroup(""))
+
+    def test_unit_name_reads_this_process_cgroup(self):
+        directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        cgroup = directory / "cgroup"
+        cgroup.write_text("0::/user.slice/user-1000.slice/user@1000.service/app.slice/control-room.service\n",
+                          encoding="utf-8")
+        with mock.patch.object(cutover, "CGROUP", cgroup):
+            cutover._unit_from_cgroup.cache_clear()
+            self.addCleanup(cutover._unit_from_cgroup.cache_clear)
+            self.assertEqual(cutover.unit_name(), "control-room")
 
 
 @unittest.skipUnless((SOURCE / "mycelium" / "store.py").is_file(), "requires Mycelium")
@@ -115,6 +144,27 @@ class StorageCutover(unittest.TestCase):
         self.assertEqual(reopened.layout(kept), "legacy")
         self.assertEqual(reopened.store_path(kept), plain / f"{kept}.sqlite3")
         self.assertEqual([item["text"] for item in reopened.memories(kept)], ["kept flat"])
+
+    def test_launch_cutover_names_the_migrate_flag_and_the_owning_unit(self):
+        recorded = {}
+
+        def start(argv, **options):
+            recorded["argv"] = argv
+            return SimpleNamespace(returncode=0, stdout="{}", stderr="")
+        with mock.patch.object(cutover.subprocess, "run", start), \
+                mock.patch.object(cutover, "unit_name", return_value="control-room"):
+            report = self.library.launch_cutover(self.base / "new", scopes=[self.scope])
+        self.assertTrue(report["started"])
+        argv = recorded["argv"]
+        self.assertIn("--migrate", argv)
+        self.assertEqual([argv[index + 1] for index, item in enumerate(argv) if item == "--scope"],
+                         [self.scope])
+        self.assertEqual(argv[argv.index("--service") + 1], "control-room")
+        with mock.patch.object(cutover.subprocess, "run", start), \
+                mock.patch.object(cutover, "unit_name", return_value=None):
+            self.library.launch_cutover(self.base / "new", migrate=True)
+        self.assertIn("--migrate", recorded["argv"])
+        self.assertNotIn("--service", recorded["argv"])
 
     def test_main_reports_json_and_refuses_a_scope_without_migrate(self):
         target = self.base / "new"

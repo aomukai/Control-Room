@@ -926,13 +926,22 @@ class Library:
         return adopt(self, path, scopes=scopes, confirm=confirm)
 
     @coordinated
-    def launch_cutover(self, target, *, scopes=None, service=None, timeout=None):
-        """Start the detached relocation cutover; the host stops and restarts itself."""
+    def launch_cutover(self, target, *, scopes=None, migrate=False, service=None, timeout=None):
+        """Start the detached relocation cutover; the host stops and restarts itself.
+
+        `scopes` imply `--migrate`, which the CLI already requires of `--scope`.
+        Without an explicit service the unit this process runs under is named, so
+        the detached cutover stops and starts the host that owns it; outside
+        systemd there is no unit to name and none is passed."""
+        from storage_cutover import unit_name
         argv = [sys.executable, "-B", "-m", "storage_cutover",
                 "--data-root", str(self.root), "--mycelium-source", str(self.source),
                 "--target", str(target), "--detach"]
+        if migrate or scopes:
+            argv += ["--migrate"]
         for scope in scopes or ():
             argv += ["--scope", str(scope)]
+        service = service or unit_name()
         if service:
             argv += ["--service", str(service)]
         if timeout is not None:

@@ -13,9 +13,11 @@ failure is recorded with the restart command, the service is started again, and
 the report is returned rather than raised.
 """
 import argparse
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -32,6 +34,32 @@ STEPS = ("stop", "relocate", "migrate", "start")
 DEFAULT_TIMEOUT = 120.0
 OWNERSHIP_ERROR = "exclusive storage ownership"
 MODULE_DIRECTORY = Path(__file__).resolve().parent
+CGROUP = Path("/proc/self/cgroup")
+MANAGER_UNIT = re.compile(r"^user@\d+\.service$")
+
+
+@lru_cache(maxsize=8)
+def _unit_from_cgroup(text):
+    """The deepest non-manager `.service` component of one cgroup text, or None."""
+    for line in text.splitlines():
+        for component in reversed(line.split("/")):
+            if component.endswith(".service") and not MANAGER_UNIT.match(component):
+                return component[: -len(".service")]
+    return None
+
+
+def unit_name():
+    """The systemd user unit this process runs under, or None outside systemd.
+
+    The detached cutover stops and starts the host it is moving, so it must name
+    the very unit that owns this process instead of a guessed default. A
+    foreground session — a terminal scope, or no systemd at all — reports None,
+    and callers must then decline to claim the host restarts itself."""
+    try:
+        text = CGROUP.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    return _unit_from_cgroup(text)
 
 
 def service_argv(service, action):
