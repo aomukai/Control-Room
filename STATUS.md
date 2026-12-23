@@ -68,8 +68,10 @@ probed read-only afterwards (see *Publication and post-restart health*).
 
 ## Verification of the deployed patch
 
-The production code is `d56e6d8`, deployed 2026-12-23 21:03:50 JST. The
-candidate-series checks below were run in the `Control-Room-stable` worktree with
+The rows below are the candidate-series checks as they stood when `d56e6d8` was
+deployed on 2026-12-23 21:03:50 JST; the production code is now `71993da`, published
+as the parent of the tip recorded under *Publication and post-restart health*. They
+were run in the `Control-Room-stable` worktree with
 the interpreter from `/home/aomukai/Ninereeds/Mycelium/.venv`; the storage suites
 were run with `PYTHONPATH=..` from `personal/tests` and
 `CONTROL_ROOM_MYCELIUM_SOURCE=/home/aomukai/Ninereeds/Mycelium`. The rows marked
