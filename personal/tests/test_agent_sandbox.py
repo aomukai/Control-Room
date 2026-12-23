@@ -9,10 +9,12 @@ import shutil
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 from agent_sandbox import (
-    NativeLaunch, load_extra_mounts, resolve_mounts, sandbox_command, workspace_id_for,
+    NativeLaunch, load_extra_mounts, native_allowed, resolve_mounts, sandbox_command,
+    session_environment, workspace_id_for,
 )
 from tests.support import own_data_root, symlinks_available
 
@@ -296,6 +298,57 @@ class ReadOnlyWorkspaceTest(unittest.TestCase):
 
     def test_the_default_stays_a_read_write_bind(self):
         self.assertEqual(self.bind(), ("--bind", str(self.workspace)))
+
+
+@unittest.skipUnless(sys.platform == "linux", "Linux agents")
+class NativeBoundaryTest(unittest.TestCase):
+    """A granted IDE turn is native only where the boundary allows it: a
+    personal-dashboard host (the mind's own agentic execution) or the operator's
+    own sandbox-off consent. A conversation, a scopeless turn and a continuation
+    of a confined turn never gain it."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.workspace = str(Path(directory.name) / "workspace")
+        os.mkdir(self.workspace)
+        self.on, self.off = {"sandbox": True}, {"sandbox": False}
+
+    def test_an_agentic_host_is_native_without_the_sandbox_consent(self):
+        self.assertTrue(native_allowed(self.on, "ide", self.workspace, None, agentic_host=True))
+        self.assertFalse(native_allowed(self.on, "ide", self.workspace, None))
+
+    def test_only_a_granted_ide_turn_can_be_native(self):
+        self.assertFalse(native_allowed(self.on, "conversation", self.workspace, None, agentic_host=True))
+        self.assertFalse(native_allowed(self.on, "ide", None, None, agentic_host=True))
+
+    def test_a_confined_turn_never_gains_native_access(self):
+        confined = SimpleNamespace(native=False)
+        self.assertFalse(native_allowed(self.off, "ide", self.workspace, confined))
+        self.assertTrue(native_allowed(self.off, "ide", self.workspace, None))
+
+
+class SessionEnvironmentTest(unittest.TestCase):
+    """The user-session runtime a native launch needs, and nothing else from the
+    service environment."""
+
+    def test_the_launching_process_values_are_preferred(self):
+        environment = session_environment({"XDG_RUNTIME_DIR": "/run/user/1000",
+                                           "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+                                           "SECRET": "must-not-leak"})
+        self.assertEqual(environment, {"XDG_RUNTIME_DIR": "/run/user/1000",
+                                       "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus"})
+
+    def test_the_runtime_directory_is_derived_and_the_bus_named_only_when_present(self):
+        socket = SessionEnvironmentTest.socket
+        self.assertEqual(session_environment({}, uid=1000, is_socket=lambda path: path == socket),
+                         {"XDG_RUNTIME_DIR": "/run/user/1000",
+                          "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus"})
+        # No bus socket: the runtime directory is still there, the bus is not invented.
+        self.assertEqual(session_environment({}, uid=1000, is_socket=lambda path: False),
+                         {"XDG_RUNTIME_DIR": "/run/user/1000"})
+
+    socket = os.path.join("/run/user/1000", "bus")
 
 
 if __name__ == "__main__":

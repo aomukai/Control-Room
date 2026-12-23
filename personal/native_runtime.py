@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 
-from agent_sandbox import NativeLaunch, native_allowed, sandbox_command
+from agent_sandbox import NativeLaunch, native_allowed, sandbox_command, session_environment
 from yolo import read_settings, yolo_enabled
 from assistant_provider import _split_inline_images, loopback_base_url, memory_excerpts
 from memories import MAX_MESSAGE_BYTES, checked_path, clean_text
@@ -704,6 +704,11 @@ class Runtime:
             shell_env += f", CONTROL_ROOM_RECALL_URL={json.dumps(session.recall_server.url)}"
         native = None
         cwd = SANDBOX_CWD
+        # A mind's own agentic execution runs natively, under the operator's
+        # account: the turn gets that account's session runtime -- so filesystem
+        # access and `systemctl --user` work as they do in a login shell -- and
+        # nothing else from the service environment.
+        session_env = session_environment() if session.native else {}
         if session.native:
             native = NativeLaunch(profile, session.path, settings, workspace_id=session.workspace,
                                   data_root=self._data_root)
@@ -711,6 +716,8 @@ class Runtime:
             args = [str(installed)]
             shell_env += f", HOME={json.dumps(str(profile), ensure_ascii=False)}"
             shell_env += f", TMPDIR={json.dumps(str(profile / 'ide-tmp'), ensure_ascii=False)}"
+            for name, value in session_env.items():
+                shell_env += f", {name}={json.dumps(value, ensure_ascii=False)}"
         else:
             readonly = session.profile == CONVERSATION_PROFILE and (session.grant or {}).get("mode") != "write"
             args = sandbox_command(profile, session.path, command, "/codex", settings=settings,
@@ -730,6 +737,7 @@ class Runtime:
             "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
             "HOME": "/profile", "CODEX_HOME": "/profile/.codex",
         }
+        env.update(session_env)
         if session.recall_server is not None:
             args += [
                 "-c", f"mcp_servers.mind_memory.url={json.dumps(session.recall_server.url)}",
@@ -992,7 +1000,10 @@ class Runtime:
     def start(self, mycelium_id, workspace_id, workspace_path, conversation_id, question, memories,
               *, provider="configured", model=None, editor_context=None, identity=None, core_preset=None,
               effort=None, rollover=False, resume_from=None, continuation_owner=None,
-              own_continuation=False, decision_id=None, profile=None, recall_ids=None, _previous=None):
+              own_continuation=False, decision_id=None, profile=None, recall_ids=None,
+              agentic_host=False, _previous=None):
+        if type(agentic_host) is not bool:
+            raise ValueError("Invalid agentic host flag.")
         if type(rollover) is not bool or (resume_from is not None and (
                 not rollover or not conversation_id or not isinstance(resume_from, str)
                 or question != CONTINUATION_QUESTION or editor_context)):
@@ -1239,7 +1250,8 @@ class Runtime:
                                profile=profile, grant=grant if execution_path else None,
                                recall_ids=tuple(dict.fromkeys(recall_ids or ())))
             settings = read_settings(self._data_root)
-            session.native = native_allowed(settings, profile, execution_path, previous)
+            session.native = native_allowed(settings, profile, execution_path, previous,
+                                            agentic_host=agentic_host)
             session.auto_approve = (profile == "ide" and settings["yolo"]
                                     and (previous is None or previous.auto_approve is True))
             # What a host-owned continuation of this turn's checkpoint needs to
@@ -1248,6 +1260,9 @@ class Runtime:
                 "runtime_id": self._runtime_id, "provider": provider, "model": model, "effort": effort,
                 "identity": identity, "core_preset": core_preset,
                 "continuation_owner": continuation_owner, "profile": profile,
+                # A rollover continuation and a durable snapshot's answer path
+                # stay on the host this turn ran on (see native_allowed).
+                "agentic_host": agentic_host,
             }
             session.predecessor = previous.id if previous is not None else None
             if account and self._plan is not None and self._runtime_id.startswith("omp-card-"):
@@ -1873,6 +1888,8 @@ class Runtime:
                 core_preset=resume.get("core_preset"),
                 rollover=True, decision_id=decision_id,
                 profile=profile if profile == CONVERSATION_PROFILE else None,
+                # The answer keeps the host the paused turn ran on.
+                agentic_host=bool(resume.get("agentic_host")),
                 _previous=session if recovered else None,
             )
         except (ValueError, RuntimeError, OSError, sqlite3.Error):
@@ -1934,6 +1951,7 @@ class Runtime:
                 "effort": resume.get("effort"),
                 "identity": resume.get("identity"),
                 "profile": resume.get("profile"),
+                "agentic_host": bool(resume.get("agentic_host")),
                 "core_preset": ({key: preset.get(key) for key in
                                  ("id", "name", "endpoint", "model", "cli", "internet", "runtimeId",
                                   "provider", "effort", "registry", "digest")}

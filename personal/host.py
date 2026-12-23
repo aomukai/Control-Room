@@ -1075,7 +1075,12 @@ class Handler(BaseHTTPRequestHandler):
                 # the host refuses it here so the caller gets the boundary's 400
                 # rather than a generic 500 from a request it just validated.
                 raise InputError("Recall ids are only valid for a conversation.")
-            config = {**config, "profile": data.get("profile"), "recall_ids": recall_ids}
+            # A personal-dashboard host runs the mind's own agentic execution:
+            # its IDE turns are that mind's, so they run natively (see
+            # agent_sandbox.native_allowed). The host decides this, never the
+            # request body.
+            config = {**config, "profile": data.get("profile"), "recall_ids": recall_ids,
+                      "agentic_host": bool(getattr(self.server, "personal_dashboard", False))}
             # Who manages this turn's continuation: the host, or a caller (e.g.
             # Mercury) that starts it itself. Defaults to the host. Only a turn
             # that asks for a checkpoint has a continuation to own, so the owner

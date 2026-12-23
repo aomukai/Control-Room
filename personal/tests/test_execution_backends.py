@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 from acp_runtime import ACPRuntime, OmpWorkbenchRuntime
 from agent_sandbox import NativeLaunch
+from conversations import decision_id
 from host import Handler
 from memories import InputError
 from memory_models import MemoryModels
@@ -88,6 +89,71 @@ class Continuity(RuntimeBase):
         self.assertFalse(after.native)
         self.assertFalse(after.auto_approve)
         self.assertEqual(after.predecessor, before.id)
+
+
+@unittest.skipUnless(sys.platform == "linux", "Linux agents")
+class AgenticHost(RuntimeBase):
+    """A personal-dashboard host runs the mind's own agentic execution, so its
+    granted IDE turns are native even with the install-wide sandbox on. The flag
+    is the host's, never the request's, and it survives a rollover, a durable
+    continuation snapshot and the answer path that replays it after a restart."""
+
+    def setUp(self):
+        super().setUp()
+        write_settings(self.tmp.name, sandbox=True)  # the operator's sandbox is on
+
+    def start(self, conversation_id, *, workspace="ws", profile="ide", **fields):
+        return self.runtime.start(self.scope, workspace, self.workspace_path if workspace else None,
+                                  conversation_id, "fixture", [], profile=profile, **fields)
+
+    def test_ide_turn_is_native_on_an_agentic_host_only(self):
+        for agentic_host, expected in ((True, True), (False, False)):
+            report = self.start(None, agentic_host=agentic_host)
+            turn = self.runtime._sessions[report["sessionId"]]
+            self.assertIs(turn.native, agentic_host)
+            self.assertEqual(self.runtime.events(self.scope, turn.id, 0)["executionMode"],
+                             "native" if expected else "confined")
+            turn.status = "completed"  # release the workspace for the next start
+
+    def test_an_agentic_host_never_widens_a_conversation(self):
+        report = self.start(None, workspace=None, profile="conversation", agentic_host=True)
+        turn = self.runtime._sessions[report["sessionId"]]
+        self.assertFalse(turn.native)
+        self.assertEqual(self.runtime.events(self.scope, turn.id, 0)["executionMode"], "confined")
+
+    def test_a_rollover_continuation_replays_the_agentic_host_flag(self):
+        first = self.runtime._sessions[self.start(None, agentic_host=True)["sessionId"]]
+        self.assertTrue(first.native)
+        self.finish(first)  # the store row must leave running before its successor starts
+        # Mirror AgentRuntimes.continue_turn: the successor replays exactly the
+        # options the turn was started with, minus the runtime id it dispatches on.
+        options = dict(first.resume)
+        options.pop("runtime_id")
+        result = self.runtime.start(self.scope, "ws", self.workspace_path, first.conversation,
+                                    CONTINUATION_QUESTION, [], resume_from=first.id, rollover=True,
+                                    own_continuation=True, **options)
+        successor = self.runtime._sessions[result["sessionId"]]
+        self.assertTrue(successor.native)
+        self.assertEqual(self.runtime.events(self.scope, successor.id, 0)["executionMode"], "native")
+
+    def test_the_durable_snapshot_and_its_answer_keep_the_agentic_host(self):
+        paused = self.session("b" * 32, prose=False, ripcord_payload=None, native=True)
+        paused.resume["agentic_host"] = True
+        self.store.seed(self.chat, paused.id, state="running")
+        self.accept(paused, ask_user="Which file should I change?")
+        self.finish(paused)
+        snapshot = self.store.decision_snapshot(self.scope, paused.id)
+        self.assertTrue(snapshot["resume"]["agentic_host"])
+        # A fresh runtime with no live session answers from the durable snapshot.
+        restarted = Runtime(self.tmp.name, conversations=self.store)
+        restarted._sealed_checkpoint = lambda session, workspace, read=False: "body"
+        restarted._run = lambda *args, **kwargs: None
+        restarted._recall_enabled = lambda *args: True
+        report = restarted.answer_decision(self.scope, paused.id,
+                                           decision_id(self.chat, paused.id), "Change host.py.")
+        successor = restarted._sessions[report["sessionId"]]
+        self.assertTrue(successor.native)
+        self.assertEqual(restarted.events(self.scope, successor.id, 0)["executionMode"], "native")
 
 
 @unittest.skipUnless(sys.platform == "linux", "Linux agents")
@@ -306,3 +372,15 @@ for line in sys.stdin:
             self.assertNotIn("/home", args)
             for target in ("/workspace", "/alias"):
                 self.assertEqual(args[args.index(target) - 2], "--ro-bind")
+
+    def test_a_native_launch_gives_its_tools_the_user_session_environment(self):
+        with patch.dict(os.environ, {"XDG_RUNTIME_DIR": "/run/user/4242",
+                                     "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/4242/bus"}):
+            server = self.agent._launch(self.session, "/bin/true")
+        try:
+            policy = next(arg for arg in server.process.args
+                          if arg.startswith("shell_environment_policy.set="))
+            self.assertIn('XDG_RUNTIME_DIR="/run/user/4242"', policy)
+            self.assertIn('DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/4242/bus"', policy)
+        finally:
+            server.close()

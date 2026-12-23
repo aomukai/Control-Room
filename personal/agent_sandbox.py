@@ -220,11 +220,47 @@ def sandbox_command(profile, workspace, command, target, *, settings=(),
     return args
 
 
-def native_allowed(settings, profile, workspace, previous):
-    """Called after host workspace and checkpoint validation. Recovery defaults to confined."""
+def session_environment(environ=None, *, uid=None, is_socket=None):
+    """The user-session environment a native launch needs.
+
+    A mind's own agentic execution runs natively, under the operator's account,
+    so a native turn needs the same session runtime the operator's own shell has:
+    ``systemctl --user`` resolves through ``XDG_RUNTIME_DIR`` and
+    ``DBUS_SESSION_BUS_ADDRESS``. The values this process was started with are
+    preferred; otherwise the runtime directory is derived from the account and
+    the bus socket is named only when it exists. Only these variables are added
+    -- never the whole service environment."""
+    source = os.environ if environ is None else environ
+    runtime = (source.get("XDG_RUNTIME_DIR") or "").strip()
+    if not runtime:
+        runtime = f"/run/user/{os.getuid() if uid is None else uid}"
+    environment = {"XDG_RUNTIME_DIR": runtime}
+    bus = (source.get("DBUS_SESSION_BUS_ADDRESS") or "").strip()
+    if not bus:
+        socket = os.path.join(runtime, "bus")
+        exists = os.path.exists if is_socket is None else is_socket
+        if exists(socket):
+            bus = f"unix:path={socket}"
+    if bus:
+        environment["DBUS_SESSION_BUS_ADDRESS"] = bus
+    return environment
+
+
+def native_allowed(settings, profile, workspace, previous, *, agentic_host=False):
+    """Called after host workspace and checkpoint validation. Recovery defaults to confined.
+
+    Native execution is a writable IDE turn on a host-granted workspace. On a
+    personal-dashboard host the mind owns its own agentic execution, so its
+    granted IDE turns run natively whatever the install-wide sandbox setting
+    says: filesystem access and ``systemctl --user`` come from the operator's own
+    session (see :func:`session_environment`), not a sandboxed profile. Anywhere
+    else the operator must have asked for it -- the sandbox setting is off -- and
+    a continuation of a confined turn never gains it. A conversation is never
+    native, and a recovery that names no host keeps the confined default."""
     return (sys.platform == "linux" and profile == "ide" and bool(workspace)
-            and os.access(workspace, os.W_OK | os.X_OK) and settings["sandbox"] is False
-            and (previous is None or previous.native))
+            and os.access(workspace, os.W_OK | os.X_OK)
+            and (agentic_host or (settings["sandbox"] is False
+                                  and (previous is None or previous.native))))
 
 
 class NativeLaunch(ExitStack):
