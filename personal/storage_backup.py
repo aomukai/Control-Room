@@ -16,7 +16,8 @@ from uuid import uuid4
 from memories import (APP_VERSION, ID, InputError, MANIFEST_KIND, MANIFEST_VERSION, STORE_FORMAT,
                       _WINDOWS, checked_database, checked_path, clean_name, file_digest)
 from storage_platform import check_folder, capacity
-from storage_migration import connection, generation, pin, require as _require, snapshot, verify
+from storage_migration import (connection, generation, pin, require as _require, snapshot,
+                               unresolved_receipts, verify)
 
 
 def require(condition, message="Inconsistent backup or restore evidence. Manual recovery required."):
@@ -302,9 +303,16 @@ def check_history(db, name, scope, memory, identity):
         require(not db.execute("SELECT 1 FROM turns WHERE state='running'").fetchone()
                 and not db.execute("SELECT 1 FROM pending_decisions WHERE state='starting'").fetchone(),
                 "Finish active turns before taking a recovery snapshot.")
-        for receipt, in db.execute("SELECT receipt FROM outbox WHERE state='sealed'"):
-            require(memory.execute("SELECT 1 FROM memories WHERE id=?", (receipt,)).fetchone(),
-                    "Unresolved conversation receipt.")
+        # A sealed receipt with no memory is pre-existing state, not a
+        # corruption, so it is recorded rather than refused. The recorded gap
+        # makes the proof enforce preservation: `validate` recomputes the proof
+        # from the archive's own bytes and compares it with the live store's, so
+        # every receipt the source resolved must still resolve in the archive.
+        # Written only when non-empty, so an archive from an earlier release
+        # still re-verifies.
+        unresolved = unresolved_receipts(db, memory)
+        if unresolved:
+            proof = dict(proof, unresolved=unresolved)
     return proof
 
 

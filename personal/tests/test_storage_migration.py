@@ -391,17 +391,52 @@ lib.migrate_mind(scope, confirm=True)
             self._reopen().migrate_mind(self.scope, confirm=True)
         self.assertEqual(len(list(self.mycelium.glob(".migration-*"))), 1)
 
-    def test_mismatched_receipt_and_unsupported_schema_refused_before_copy(self):
+    def test_unsupported_schema_is_refused_before_copy(self):
         with closing(sqlite3.connect(self.library.store_path(self.scope))) as db:
             db.execute("PRAGMA user_version=42")
             with self.assertRaisesRegex(InputError, "schema version"):
                 self.library.migrate_mind(self.scope, confirm=True)
             db.execute("PRAGMA user_version=0")
-        with closing(sqlite3.connect(self.library.state_path(self.scope, "chat"))) as db, db:
-            db.execute("UPDATE outbox SET receipt='foreign'")
-        with self.assertRaisesRegex(InputError, "receipt"):
-            self.library.migrate_mind(self.scope, confirm=True)
         self.assertEqual(self.library.journal(), [])
+
+    def test_migration_preserves_a_pre_existing_unresolved_receipt(self):
+        # Operator bench maintenance removes captures older turns still
+        # reference. That gap is pre-existing data, so the relocation carries it
+        # across instead of refusing, while the memory the source resolved still
+        # resolves in the destination.
+        receipt = self.library.memories(self.scope)[0]["id"]
+        with closing(sqlite3.connect(self.library.state_path(self.scope, "chat"))) as db, db:
+            db.execute("INSERT INTO outbox VALUES ('orphan','t','answer',2,'lost fact','sealed',NULL,'gone')")
+        self.library.migrate_mind(self.scope, confirm=True)
+        target = self.library.store_path(self.scope)
+        self.assertEqual(target, self.mycelium / "alpha" / "store.sqlite3")
+        with closing(sqlite3.connect(target)) as db:
+            self.assertTrue(db.execute("SELECT 1 FROM memories WHERE id=?", (receipt,)).fetchone())
+        with closing(sqlite3.connect(self.library.state_path(self.scope, "chat"))) as db:
+            self.assertEqual(dict(db.execute("SELECT id,receipt FROM outbox WHERE state='sealed'")),
+                             {"id": receipt, "orphan": "gone"})
+        detail = self.library.journal(self.scope)[0]["detail"]
+        self.assertEqual(detail["history"]["chat_unresolved"], ["gone"])
+
+    def test_a_receipt_that_resolved_before_the_copy_must_still_resolve(self):
+        # The store verification already refuses a copy that lost a memory, so
+        # this asserts the receipt-specific gate itself: preserving the source's
+        # unresolved set is the only tolerated difference.
+        from storage_migration import require_receipts_preserved, unresolved_receipts
+        receipt = self.library.memories(self.scope)[0]["id"]
+        source = self.root / f"{self.scope}.sqlite3"
+        copied = Path(self._tmp.name) / "copied.sqlite3"
+        with closing(sqlite3.connect(source)) as origin, closing(sqlite3.connect(copied)) as target:
+            origin.backup(target)
+            target.execute("DELETE FROM memories WHERE id=?", (receipt,))
+            target.commit()
+        with closing(sqlite3.connect(self.library.state_path(self.scope, "chat"))) as chat, \
+                closing(sqlite3.connect(source)) as origin, closing(sqlite3.connect(copied)) as damaged:
+            self.assertEqual(unresolved_receipts(chat, origin), [])
+            require_receipts_preserved(chat, origin, ())
+            self.assertEqual(unresolved_receipts(chat, damaged), [receipt])
+            with self.assertRaisesRegex(InputError, "no longer resolves"):
+                require_receipts_preserved(chat, damaged, ())
 
     def test_replaced_target_is_never_adopted(self):
         with self.assertRaises(KeyboardInterrupt):

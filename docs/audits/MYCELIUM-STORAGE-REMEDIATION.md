@@ -396,14 +396,45 @@ text:
 
 Evidence, all from `/tmp/cr-rehearsal` with
 `CONTROL_ROOM_MYCELIUM_SOURCE=/home/aomukai/Ninereeds/Mycelium`, `PYTHONPATH=personal` and the
-development Mycelium interpreter. No live service, no production store or data root, no push.
+development Mycelium interpreter. No production service or data root, no push.
 
-- `python -B -m unittest discover -s personal/tests -p test_storage_backup.py` — 11 tests OK (8 before
-  the port).
+- `python -B -m unittest discover -s personal/tests` — 717 tests, `OK (skipped=1)`, 350 s. The whole
+  candidate suite, green after the continuity correction below.
+- `test_storage_backup.py` — 12 tests OK (8 before the port), `test_storage_migration.py` — 24 OK.
 - Green earlier on this branch: `node --test personal/tests/*.test.js` 60 pass,
   `test_storage_lifecycle_e2e.py` 9 OK, `test_storage_operator.py` 8 OK 1 skipped,
   `test_storage_recovery.py` 10 OK, `test_backup_scheduler.py` 13 OK. The port's last edits touched no
   JavaScript.
+- Development-instance relocation proof on a disposable copy of the authoritative Ninereeds store
+  (`/tmp/cr-dev/ninereeds/data`, port 8899, candidate code): the host returned the 16 recent heads and
+  all 16 exist in the authoritative store; a fresh marker was captured and recalled; the host was
+  stopped and `Library.set_mycelium_root("/mnt/data/cr-rehearsal-minds")` then
+  `Library.migrate_mind(scope, confirm=True)` completed; the journal recorded `history.chat_unresolved`
+  equal to the authoritative store's 84 pre-existing dangling receipts; the host restarted on the
+  relocated store and recalled the marker (16 heads, marker first, `inspect` 200, text matches). No
+  receipt was marked and no production store changed.
 
-Production remains **NO-GO** for this candidate until the development-instance proof against a copy of
-the authoritative store and the operator's approval.
+### Continuity correction: a pre-existing receipt gap is preserved, not refused
+
+The stable release refused **any** sealed conversation receipt with no matching memory — in migration
+`continuity` ("A sealed conversation receipt has no matching memory.") and in backup `check_history`
+("Unresolved conversation receipt."). The authoritative store legitimately carries 84 such receipts:
+bench maintenance pruned the captures while older turns still reference them. The refusal blocked the
+real store.
+
+Both sites now record that pre-existing gap instead of refusing it. Migration writes it under
+`history["chat_unresolved"]` (`storage_migration.continuity`); the existing
+`history != detail["history"]` comparison plus a new `require_receipts_preserved` call in the final
+loop of `migrate` then enforce preservation, not a gap-free history: every receipt the source resolved
+must still resolve against the destination and the unresolved set must be identical. Backup records it
+as `proof["chat.sqlite3"]["unresolved"]`; `validate` recomputes the proof from the archive's own bytes,
+so the archive must carry the same gap. The key is written **only when non-empty**, so an archive or
+history an earlier release wrote still re-validates.
+
+The new migration refusal is unreachable end to end: `migrate` holds both history stores under
+`BEGIN IMMEDIATE` and byte-verifies the destination memory store against the source proof before the
+final loop, so no concurrent writer can change a receipt between the two reads. It is an explicit,
+redundant guard, which is why its regression test drives the gate directly with two real databases
+rather than corrupting a live migration.
+
+Production remains **NO-GO** for this candidate until the operator approves it.

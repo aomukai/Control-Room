@@ -210,6 +210,25 @@ class StorageBackupTest(unittest.TestCase):
         with self.assertRaises(InputError):
             adopt(self.library, repair=True)
 
+    def test_a_pre_existing_unresolved_receipt_is_archived_and_recorded(self):
+        # An archive of a mind with a receipt its memory no longer resolves is
+        # still written: the gap is recorded in the proof, so validation of the
+        # archive's own bytes enforces that every receipt the source resolved
+        # still resolves, and the live store's backup is never blocked.
+        from conversations import SCHEMA
+        receipt = self.library.memories(self.scope)[0]["id"]
+        with closing(sqlite3.connect(self.library.state_path(self.scope, "chat"))) as db, db:
+            db.executescript(SCHEMA)
+            db.execute("INSERT INTO chats VALUES ('chat','title','now')")
+            db.execute("""INSERT INTO turns(id,chat,created,question,answer,core,state,capture)
+                        VALUES ('t','chat','now','Q','A','card','complete',1)""")
+            db.execute("INSERT INTO outbox VALUES ('id','t','answer',1,'A','sealed',NULL,?)", (receipt,))
+            db.execute("INSERT INTO outbox VALUES ('orphan','t','answer',2,'lost','sealed',NULL,'gone')")
+        row = self.library.backup_mind(self.scope, kind="manual")
+        with tarfile.open(row["path"], "r:gz") as tar:
+            meta = json.loads(tar.extractfile("meta.json").read())
+        self.assertEqual(meta["proof"]["chat.sqlite3"]["unresolved"], ["gone"])
+
     def test_archive_state_reads_the_file_not_the_index(self):
         row = self.library.backup_mind(self.scope)
         index = self.library.backup_index(self.scope)[0]

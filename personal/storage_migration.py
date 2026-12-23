@@ -157,6 +157,27 @@ def history_paths(lib, scope):
     yield "simple", checked_database(lib.root / "simple-chat.sqlite3")
 
 
+def unresolved_receipts(chat, memory):
+    """Sealed conversation receipts the memory store does not resolve.
+
+    A receipt can legitimately have no memory: bench maintenance on the live
+    store (a prune back to an earlier snapshot) removes captures that older
+    turns still reference. The read is a resolution test, never a write."""
+    return sorted(row[0] for row in chat.execute("SELECT receipt FROM outbox WHERE state='sealed'")
+                  if not memory.execute("SELECT 1 FROM memories WHERE id=?", (row[0],)).fetchone())
+
+
+def require_receipts_preserved(chat, memory, recorded):
+    """Every receipt the source resolved must still resolve against the copy.
+
+    `recorded` is the pre-existing unresolved set the source carried. The gate
+    preserves that state instead of demanding a history with no gap, and
+    refuses a new loss: a receipt the source resolved that the destination no
+    longer resolves (audit MA continuity)."""
+    require(unresolved_receipts(chat, memory) == list(recorded),
+            "A conversation receipt that resolved before the copy no longer resolves.")
+
+
 def continuity(lib, scope, stack, origin):
     result = {}
     for kind, path in history_paths(lib, scope):
@@ -169,9 +190,15 @@ def continuity(lib, scope, stack, origin):
         result[kind] = generation(db)
         if kind == "chat":
             db.execute("SELECT id,turn,state,receipt FROM outbox LIMIT 0")
-            for receipt, in db.execute("SELECT receipt FROM outbox WHERE state='sealed'"):
-                require(origin.execute("SELECT 1 FROM memories WHERE id=?", (receipt,)).fetchone(),
-                        "A sealed conversation receipt has no matching memory.")
+            # A sealed receipt with no memory is pre-existing state, not a
+            # corruption. Recording it makes the existing history comparison in
+            # `migrate` test preservation: every receipt the source resolves
+            # must still resolve, and the unresolved set must be identical.
+            # Written only when non-empty, so a mind with no gap keeps the exact
+            # history an earlier release recorded.
+            unresolved = unresolved_receipts(db, origin)
+            if unresolved:
+                result["chat_unresolved"] = unresolved
             require(not db.execute("SELECT 1 FROM turns WHERE state='running'").fetchone(),
                     "Finish active turns before migrating.")
             if "pending_decisions" in result[kind]["counts"]:
@@ -442,6 +469,8 @@ def migrate(lib, scope):
                     require(file_digest(path) == history[kind])
                 else:
                     with connection(path) as db:
+                        if kind == "chat":
+                            require_receipts_preserved(db, destination, history.get("chat_unresolved", ()))
                         require(generation(db) == history[kind])
         now = datetime.now(timezone.utc).isoformat()
         done = dict(detail, archive=str(archive))
