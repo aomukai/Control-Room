@@ -1,6 +1,6 @@
 # Status
 
-As of 2026-12-23. Facts below were verified against the live system and the git
+As of 2026-12-24. Facts below were verified against the live system and the git
 history; anything unverified is marked.
 
 ## Production
@@ -33,17 +33,55 @@ installations, a disposable systemd user unit and a disposable host on port 8899
 rather than by driving the production service; the production surface itself was
 probed read-only afterwards (see *Publication and post-restart health*).
 
+## Accepted tip — native personal-dashboard IDE turns (2026-12-24)
+
+The accepted tip is `f7528a20de` — *feat(sandbox): run a personal dashboard's IDE turns
+natively* — on top of `e9ed537` (the per-card memory notice). A personal-dashboard host
+now runs the mind's own agentic execution, so its granted IDE turns run natively on the
+host account whatever the install-wide sandbox setting says, and a native launch carries
+the account's session runtime (`XDG_RUNTIME_DIR`, and the session bus when its socket
+exists) so `systemctl --user` works without the agent reconstructing its environment. The
+flag survives a rollover continuation, the durable decision snapshot and the answer path
+that replays it after a restart; a conversation and a confined continuation stay confined.
+`personal/agent_sandbox.py`, `personal/host.py` and `personal/native_runtime.py` plus their
+tests; frontend untouched.
+
+| Item | Value |
+|---|---|
+| Accepted code commit | `f7528a20de`, 2026-12-24 05:48:58 JST, parent `e9ed537` |
+| Vesta's host (loads it) | `mercury-mycelium.service`, MainPID **1442306**, started 2026-12-24 05:51:24 JST — `/home/aomukai/Control-Room-stable/personal/host.py --port 8877 … --mycelium-root /mnt/data/mycelium/vesta` |
+| Ninereeds' own host | `control-room.service`, MainPID 1363626, started 2026-12-24 02:38:20 JST — **unchanged**, so its imported Python predates `f7528a20de`; only its static files are read per request (`personal/host.py:326`) |
+| Mercury gateway | `mercury-gateway.service`, MainPID 1427381, started 2026-12-24 05:08:34 JST |
+| Loopback | `GET /` 200 on 8765 (Ninereeds) and 8877 (Vesta) |
+
+Python modules are imported once at process start — `personal/host.py` has no reload path —
+so the 05:51:24 start of Vesta's host is what loaded `f7528a20de`.
+
+### Operator acceptance (2026-12-24)
+
+Accepted by the operator: Vesta, driven through Discord, ran her own native agentic
+execution on her personal-dashboard host — the `f7528a20de` native launch, session runtime
+included — and correctly reported Mercury's gateway PID, the systemd **user**-service
+status and the Git revision, then returned to conversational mode on its own.
+
+### Publication (2026-12-24)
+
+`origin/stable` and `origin/main` were fast-forwarded from `e9ed537` to this documentation
+commit on top of `f7528a20de`, so both remote branches resolve to the same accepted
+revision. Local `main` was not touched.
+
 ## Branches
 
 - `main`, `stable` — `stable` is the production pin: created at `d1ca21a`,
   advanced by cherry-pick through the storage series and its follow-ups to
   `d56e6d8`, plus the documentation corrections that re-pointed `main` onto it on
   2026-12-23, then the two Settings commits `97dc7ce` (the two-column redesign) and
-  `71993da` (the refinement, visually accepted). **The published tip is this
-  commit** — documentation on top of `71993da` — and `origin/stable` and
+  `71993da` (the refinement, visually accepted). **The tip then published was that
+  documentation commit** — on top of `71993da` — and `origin/stable` and
   `origin/main` were both fast-forwarded to it from `97bea05` on 2026-12-23, so the
-  storage-operations backend, the storage Settings UI, both Settings commits and this
-  documentation are published. Local `main` alone still points at `fc64098`, the
+  storage-operations backend, the storage Settings UI, both Settings commits and that
+  documentation are published. The tip has since advanced to `f7528a20de` plus
+  documentation (see *Accepted tip — native personal-dashboard IDE turns*). Local `main` alone still points at `fc64098`, the
   earlier baseline recorded while the storage work was still unpushed: it was not
   advanced and is not re-pointed because `main` is checked out in the development
   checkout `/home/aomukai/Control-Room`, which Mercury runs from and which this work

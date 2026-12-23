@@ -77,6 +77,18 @@ development, VM qualification, filesystem cleanup.
   post-restart probes confirmed the storage status, recall and capture, the native
   IDE runtimes and the Monaco assets over loopback on 8765. Evidence: `STATUS.md` →
   *Publication and post-restart health*.
+- **Native personal-dashboard IDE turns deployed and operator-accepted.**
+  `f7528a20de` makes a personal-dashboard host run the mind's own agentic execution and
+  carry the account's session runtime (`XDG_RUNTIME_DIR`, plus the session bus when its
+  socket exists) into a native launch, so `systemctl --user` works from the agent without
+  reconstructing its environment; the flag survives a rollover continuation, the durable
+  decision snapshot and the restart replay, while a conversation and a confined
+  continuation stay confined. Loaded by Vesta's host (`mercury-mycelium.service`, MainPID
+  1442306, 2026-12-24 05:51:24 JST) and accepted by the operator: Vesta's own native
+  agentic turn through Discord reported Mercury's gateway PID, the systemd user-service
+  status and the Git revision, then returned to conversational mode. Published on
+  `origin/stable` and `origin/main`. Evidence: `STATUS.md` → *Accepted tip — native
+  personal-dashboard IDE turns*.
 
 ## Now
 
