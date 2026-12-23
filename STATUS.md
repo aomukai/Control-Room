@@ -16,46 +16,42 @@ history; anything unverified is marked.
 | Granted workspace | `/home/aomukai/Control-Room` |
 | Restart | `systemctl --user restart control-room` (needs `XDG_RUNTIME_DIR=/run/user/1000`, `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus`) |
 
-**The unit restarted again, and the drop-in runs the worktree.** The 21:03:50 JST
-restart (Main PID 1276000) served `d56e6d8` and is verified under *Verification of
-the deployed patch*. The operator restarted the unit again at
-`ActiveEnterTimestamp` 2026-12-23 23:02:12 JST (Main PID 1309399). Its drop-in
-`ExecStart` `/home/aomukai/Control-Room-stable/run.sh` runs the worktree directly,
-and the host serves each static file by reading it per request
-(`personal/host.py:326`), so that process loaded the `97dc7ce` tree (22:10:48 JST)
-and answers with whatever the worktree holds. Read-only probes of the running
-process after this work rewrote the frontend files (23:12–23:15 JST): `/settings.js`
-returns the six-entry `CATEGORIES` with no `widgets`, and `/styles.css` carries
-`.settings-columns` and `max-width: 87.5rem`. Nothing was pushed and no release
-build was cut.
+**The unit runs the worktree, and the operator's latest restart serves the accepted
+tip.** The drop-in `ExecStart` `/home/aomukai/Control-Room-stable/run.sh` runs the
+worktree directly, and the host serves each static file by reading it per request
+(`personal/host.py:326`), so the process answers with whatever the worktree holds.
+The operator restarted the unit at `ActiveEnterTimestamp` 2026-12-23 23:27:17 JST
+(Main PID 1317738), which loaded the worktree at `71993da`; the read-only probes
+under *Publication and post-restart health* confirm the running process serves it.
 
-**The branch tip is ahead of the pin and is not published.** `stable` now carries
-`9d69378c0b` (the Settings storage UI and its tests), the two-column Settings
-redesign, the Settings refinement and this commit's documentation; none of it is on
-`origin`, whose tip is still `97bea05`. The running service serves these files from
-the worktree, so the checks recorded below were run against disposable
+**The accepted tip is published.** `stable` carries `9d69378c0b` (the Settings
+storage UI and its tests), `97dc7ce` (the two-column Settings redesign) and
+`71993da` (the Settings refinement, visually accepted) plus this documentation;
+`origin/stable` and `origin/main` were fast-forwarded to it from `97bea05` on
+2026-12-23. The checks recorded below were nevertheless run against disposable
 installations, a disposable systemd user unit and a disposable host on port 8899
-rather than by driving the production service.
+rather than by driving the production service; the production surface itself was
+probed read-only afterwards (see *Publication and post-restart health*).
 
 ## Branches
 
 - `main`, `stable` — `stable` is the production pin: created at `d1ca21a`,
   advanced by cherry-pick through the storage series and its follow-ups to
   `d56e6d8`, plus the documentation corrections that re-pointed `main` onto it on
-  2026-12-23 (that rev carries the code on which the production restart was
-  verified). **The published tip is `97bea05`**: `origin/main` and `origin/stable`
-  both point at it, carrying `e9e7299` (the storage-operations backend),
-  `9d69378c0b` (the Settings storage UI) and that commit's documentation, so the
-  storage work itself is published. The two-column Settings redesign, the
-  Settings refinement and this documentation are local `stable` only and unpushed,
-  while the running service serves them from the worktree (see *Production*).
-  Local `main` alone still points at `fc64098`, the earlier
-  baseline recorded while the storage work was still unpushed: it was not advanced
-  and is not yet re-pointed, and
-  `stable` is the branch that carries production. `main`'s earlier development line (`1af1355`,
-  33 commits diverging from `stable` at `d1ca21a`) is discarded: nothing was
-  merged from it and it is published nowhere. Its worktree files are untouched on
-  disk under `/home/aomukai/Control-Room` because Mercury runs from them.
+  2026-12-23, then the two Settings commits `97dc7ce` (the two-column redesign) and
+  `71993da` (the refinement, visually accepted). **The published tip is this
+  commit** — documentation on top of `71993da` — and `origin/stable` and
+  `origin/main` were both fast-forwarded to it from `97bea05` on 2026-12-23, so the
+  storage-operations backend, the storage Settings UI, both Settings commits and this
+  documentation are published. Local `main` alone still points at `fc64098`, the
+  earlier baseline recorded while the storage work was still unpushed: it was not
+  advanced and is not re-pointed because `main` is checked out in the development
+  checkout `/home/aomukai/Control-Room`, which Mercury runs from and which this work
+  must not modify; `stable` is the branch that carries production. `main`'s earlier
+  development line (`1af1355`, 33 commits diverging from `stable` at `d1ca21a`) is
+  discarded: nothing was merged from it and it is published nowhere. Its worktree
+  files are untouched on disk under `/home/aomukai/Control-Room` because Mercury runs
+  from them.
 - The two owner README edits that were already on `origin/main` before the
   re-point (`a5487b0` "Add warning for unwanted bots in README", `2770ece`
   "Remove 'Claude Code' from README.md") are preserved in this baseline's
@@ -110,7 +106,7 @@ interface.
 | Native IDE | `control-room.service` spawns its own `omp acp` child (`omp-card-e941a402…`, `--approval-mode=yolo`) plus an `omp` worker daemon; `/api/ide-runtimes` lists the configured runtimes available |
 | Startup/runtime journal since the restart | 407 lines; 375×`GET 200`, 24×`POST 200`, 1×`POST 201`; one `GET 400` (21:03:55) and one `GET 404` (21:04:06), the routine browser startup misses seen at earlier restarts too; no traceback, error or 5xx |
 
-### Settings storage UI (branch `stable` `9d69378c0b`, unpushed; live from the worktree)
+### Settings storage UI (branch `stable` `9d69378c0b`, published; served from the worktree)
 
 The storage Settings interface: the location block with the folder field and
 Browse, the folder browser, the move/backup/connect dialog, the seven-phase
@@ -133,7 +129,7 @@ Marionette runs every `ExecuteScript` in its own sandbox, so the post-reload
 verification parks its fetched payload on the document rather than on a window
 global.
 
-### Two-column Settings redesign (branch `stable`, unpushed; live from the worktree)
+### Two-column Settings redesign (branch `stable`, published; served from the worktree)
 
 Settings is now a category navigation beside one visible category, in the order
 General, Cores, Providers, Mycelium, Storage, Runtimes (the Widgets category the
@@ -176,7 +172,7 @@ production data root were never touched.
 | Browser, Memory round-trip | `#btn-explorer-compendium` → Settings on the Storage category with the Memories tab visible and `aria-selected`; `#btn-open-settings` returns to Settings, where the pre-existing rule resets the storage tab to Minds while the Memories surface is active (unchanged from the shipped behaviour) |
 | Browser, console and network | console errors `[]`; 148 requests observed, none failed, none 4xx/5xx |
 
-### Settings refinement (branch `stable`, unpushed; live from the worktree)
+### Settings refinement (branch `stable`, published; served from the worktree)
 
 The Widgets category is gone: nav button, section, its stylesheet rules and the
 `settings.js` entry. The content body no longer inherits the shipped 520px cap on
@@ -212,6 +208,29 @@ service or its data root, which the running process serves from the worktree.
 | Browser, Storage Memories tab | still renders remember/recall/ask |
 | Browser, screenshot review | two columns per category, Widgets absent from the nav, provider catalogue collapsed, no double separators; console has no entries and no page error |
 
+## Publication and post-restart health
+
+The operator restarted `control-room.service` at 2026-12-23 23:27:17 JST (Main PID
+1317738, the `Control-Room-stable` worktree at `71993da`). Every probe below was
+run read-only over loopback on port 8765 against that running process, using the
+host's own pairing cookie (`/tmp/nr-migration/api.py`); the browser's cookie was
+untouched. The only mutation is the capture probe, which is additive and retained.
+
+| Check | Result |
+|---|---|
+| Unit | `active (running)` since 2026-12-23 23:27:17 JST; one `omp acp` child (`omp-card-e941a402…`, `--approval-mode=yolo`) and one `omp` worker daemon |
+| `GET /` | 200, the 781-byte app shell |
+| `GET /settings.js` vs the worktree file | byte-identical (md5 `0fcb627d2df21b5f7e0e433552e09e58`) — the process serves the `71993da` tree |
+| `GET /app.js`, `/styles.css`, `/original/styles.css` | 200 |
+| Monaco `GET /vendor/monaco/vs/loader.js`, `/editor/editor.main.js`, `/editor/editor.main.css` | 200 — 30051 / 3422447 / 111736 bytes with JavaScript/CSS content types; Monaco 0.44.0 is installed at `node_modules/monaco-editor/min/vs` and served by `personal/host.py:33` |
+| `GET /api/storage` | `roots.mycelium=/mnt/data/mycelium/ninereeds`; Ninereeds `layout=manifest` at `ninereeds/store.sqlite3`, `manifest=true`, `archiveState=verified`, `retiredSourceState=verified`, `volume.ok=true`, one mind, `incompleteSetup=[]` |
+| `GET /api/storage/summary` | `version=1`, `volumeAvailable=true`, one mind, `automaticScheduling=false`, `pruning=false` |
+| `GET /api/storage/operation` | `null` — no storage operation pending or active |
+| Recall — `GET /api/mycelia/2369150e…/memories?q=…` | 200, memories returned |
+| Capture — `POST /api/mycelia/2369150e…/memories` | 201, entry `c55f3b02ec624bf8b1b719bc84b7848d`, read back by `GET …/memories/<id>` with `source=control-room` (probe retained) |
+| `GET /api/ide-runtimes` | 200; `codex`, `oh-my-pi` and the configured runtimes all `available=true` |
+| Journal since the restart | 372 request lines — 369×`200`, 2×`201`, 1×`404` (23:27:25, the routine browser startup miss); no traceback, error or 5xx |
+
 ## Mycelium relocation
 
 Milestone: move the mind stores out of the Control Room data root onto
@@ -243,8 +262,8 @@ sha256 `096ae66b…`). Evidence: `docs/audits/MYCELIUM-STORAGE-REMEDIATION.md`.
    `personal/storage_migration.py`, `personal/storage_recovery.py`,
    `personal/storage_operations.py`, `personal/storage_adopt.py` and the detached
    `personal/storage_cutover.py` orchestrator; their Settings interface is
-   implemented and tested on local `stable` (`9d69378c0b`) but not deployed (see
-   *Settings storage UI* under *Verification of the deployed patch*).
+   implemented, tested and published (`9d69378c0b`) and served live from the
+   worktree (see *Settings storage UI* under *Verification of the deployed patch*).
 3. **`workshop/`** — not established. `/home/aomukai/workshop` exists and is empty.
 
 ## Open risks

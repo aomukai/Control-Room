@@ -24,30 +24,31 @@ development, VM qualification, filesystem cleanup.
   the storage-operations backend. Recall, capture, storage status and native IDE
   execution were re-verified against the running process. Evidence: `STATUS.md` →
   *Verification of the deployed patch*.
-- **Baseline published.** `origin/main` and `origin/stable` both point at
-  `97bea05`, carrying the storage-operations backend and the Settings storage UI;
-  local `main` alone remains at `fc64098` and still needs re-pointing. The
-  two-column Settings redesign sits on local `stable` only, unpushed. The old
-  development line was abandoned: nothing was merged from it. The two owner README edits already on
-  `origin/main` were preserved in the baseline's `README.md`.
+- **Storage baseline published.** `origin/main` and `origin/stable` were advanced
+  to `97bea05`, carrying the storage-operations backend and the Settings storage UI;
+  local `main` alone remains at `fc64098` and still needs re-pointing (see *Next
+  patches*). The old development line was abandoned: nothing was merged from it. The
+  two owner README edits already on `origin/main` were preserved in the baseline's
+  `README.md`. The two-column Settings redesign and the refinement were published on
+  top of it later (see *Settings work published and visually accepted*).
 - **Storage-operations backend.** Relocation between independent roots (copy, verify,
   publish, switch, with the source retained), adoption of an existing Mycelium
   directory, durable single-row operation status, and a detached cutover orchestrator
   (`personal/storage_cutover.py`) that stops the unit, migrates and relocates, and
   restarts it. Interrupted relocations are discarded rather than resumed; the
   temporary qualification gates on the storage routes are gone.
-- **Settings UI for the storage operations.** Local `stable` `9d69378c0b` (on the
-  backend commit `e9e7299`) exposes the location block with the folder field and
+- **Settings UI for the storage operations.** `stable` `9d69378c0b` (on the
+  backend commit `e9e7299`, both published) exposes the location block with the folder field and
   Browse, the destination check that offers Move, Create backup or Connect existing
   Mycelium, the seven-phase progress record, and the operation identity that
   survives a reload without a duplicate submission; a legacy mind is converted by
   the move the backend names, not by a plain root switch. Verified with the unit
   tests, the headless Firefox smoke test and a **real** move under a disposable
   systemd user unit whose MainPID changed while `control-room.service` stayed
-  untouched. Unpushed, but live: the operator restarted `control-room.service` at
-  2026-12-23 23:02:12 JST and the drop-in runs the worktree directly, so the
-  running process serves this work. Evidence: `STATUS.md` → *Settings storage UI*.
-- **Two-column Settings redesign.** Local `stable` only and unpushed; the running
+  untouched. Published on `origin/stable` and `origin/main` as `9d69378c0b`, and
+  live: the drop-in runs the worktree directly, so the running process serves this
+  work. Evidence: `STATUS.md` → *Settings storage UI*.
+- **Two-column Settings redesign.** Published as `97dc7ce`; the running
   service serves it from the worktree. Settings is a category navigation beside one
   visible category (General, Cores, Providers, Mycelium, Storage, Runtimes,
   Widgets — the last removed by the refinement below), remembered across a reload
@@ -60,14 +61,22 @@ development, VM qualification, filesystem cleanup.
   storage suites, the Python storage UI suites and a WebKit crawl of a disposable
   host at 1000px, 700px and 640px. Evidence: `STATUS.md` → *Two-column Settings
   redesign*.
-- **Settings refinement.** Local `stable` only and unpushed; the running service
-  serves it from the worktree. The Widgets category is gone (nav button, section,
+- **Settings refinement.** Published as `71993da` and visually accepted; the running
+  service serves it from the worktree. The Widgets category is gone (nav button, section,
   stylesheet rules and the `settings.js` entry), the body is no longer capped at
   720px or at the shipped 520px per-category card, and Cores, Providers, Mycelium,
   Storage and Runtimes each lay their existing subsections out in two columns, with
   a one-column fallback under 62rem. Providers and Runtimes lost a heading apiece
   and the duplicated separators. Frontend only — no backend, route, API or Mycelium
   change. Evidence: `STATUS.md` → *Settings refinement*.
+- **Settings work published and visually accepted.** The two-column Settings
+  redesign (`97dc7ce`) and the refinement (`71993da`) passed manual visual
+  acceptance, and `origin/stable` and `origin/main` were fast-forwarded from
+  `97bea05` to the documentation commit on top of `71993da`. The operator's
+  23:27:17 JST restart of `control-room.service` serves it from the worktree; the
+  post-restart probes confirmed the storage status, recall and capture, the native
+  IDE runtimes and the Monaco assets over loopback on 8765. Evidence: `STATUS.md` →
+  *Publication and post-restart health*.
 
 ## Now
 
@@ -77,13 +86,10 @@ development, VM qualification, filesystem cleanup.
 
 ## Next patches (each its own deploy)
 
-2. **Publish the Settings work.** The storage-operations backend (`e9e7299`) and
-   the storage Settings UI (`9d69378c0b`) are published on `origin/stable` and
-   `origin/main`; the two-column Settings redesign and the refinement are local
-   `stable` only. Push them and re-point local `main` (still `fc64098`). No restart
-   is needed to serve them: the drop-in runs this worktree and the 23:02:12 JST
-   restart already loaded it. Re-verify storage status, recall and capture against
-   the running process.
+2. **Re-point local `main`.** It still carries `fc64098` because it is checked out
+   in the development checkout `/home/aomukai/Control-Room`, which Mercury runs
+   from; re-point it once Mercury is re-homed. The remote branches already carry the
+   published tip.
 3. **Reclaim disk.** Delete `mercury-partial-clone-broken` and the Phase 9C
    rehearsal data once `recovery9*` and `rehearsal/storage` are pushed or proven
    reproducible, and drop the retained pre-migration flat stores once their archives
