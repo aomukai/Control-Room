@@ -26,14 +26,24 @@ backend, resolving Ninereeds through `/mnt/data/mycelium/ninereeds` (see
 documentation, so the pin still matches the running code. The live verification of
 this restart is under *Verification of the deployed patch*.
 
+**The branch tip is ahead of the pin and is not deployed.** `stable` now carries
+`9d69378c0b` (the Settings storage UI and its tests) plus this commit's
+documentation. `control-room.service` still serves `d56e6d8` and was not
+restarted: its MainPID stayed 1276000 across that work. The new checks below were
+run against disposable installations and a disposable systemd user unit, never
+against the production service.
+
 ## Branches
 
-- `main`, `stable` — **the same accepted implementation, published to GitHub**
-  (`origin/main`, `origin/stable`). `stable` is the production pin: created at
-  `d1ca21a`, advanced by cherry-pick through the storage series and its follow-ups
-  to `d56e6d8`, plus the documentation corrections of this commit (`main` was
-  re-pointed onto this tip on 2026-12-23, which also carries the rev on which the
-  production restart was verified). `main`'s earlier development line (`1af1355`,
+- `main`, `stable` — `stable` is the production pin: created at `d1ca21a`,
+  advanced by cherry-pick through the storage series and its follow-ups to
+  `d56e6d8`, plus the documentation corrections that re-pointed `main` onto it on
+  2026-12-23 (that rev carries the code on which the production restart was
+  verified). **The published baseline is `fc64098`**: `main`, `origin/main` and
+  `origin/stable` all point at it. Local `stable` is three commits ahead of it and
+  none is pushed or deployed — `e9e7299` (the storage-operations backend),
+  `9d69378c0b` (the Settings storage UI) and this documentation commit. `main`
+  was not advanced and is not yet re-pointed. `main`'s earlier development line (`1af1355`,
   33 commits diverging from `stable` at `d1ca21a`) is discarded: nothing was
   merged from it and it is published nowhere. Its worktree files are untouched on
   disk under `/home/aomukai/Control-Room` because Mercury runs from them.
@@ -91,6 +101,29 @@ interface.
 | Native IDE | `control-room.service` spawns its own `omp acp` child (`omp-card-e941a402…`, `--approval-mode=yolo`) plus an `omp` worker daemon; `/api/ide-runtimes` lists the configured runtimes available |
 | Startup/runtime journal since the restart | 407 lines; 375×`GET 200`, 24×`POST 200`, 1×`POST 201`; one `GET 400` (21:03:55) and one `GET 404` (21:04:06), the routine browser startup misses seen at earlier restarts too; no traceback, error or 5xx |
 
+### Settings storage UI (branch `stable` `9d69378c0b`, not deployed)
+
+The storage Settings interface: the location block with the folder field and
+Browse, the folder browser, the move/backup/connect dialog, the seven-phase
+progress record, and the recovery behaviour around a real host restart. Run in
+`Control-Room-stable` after the last edit of each file, against disposable data
+roots; the production service was never the subject of a move.
+
+| Check | Result |
+|---|---|
+| `node --test personal/tests/storage_settings.test.js` | 14 passed — dialogs, destination check, phase mapping, duplicate-submission refusal, resume after reload, disconnection, expired record |
+| `PYTHONPATH=personal … -m unittest tests.test_storage_ui tests.test_storage_cutover tests.test_storage_relocation` | 24 passed — the real `index.html` outline (location block, browse/move/progress dialogs, no `migration-plan`, no qualification wording), the transient unit's `--working-directory`/`--setenv=PYTHONPATH`, relocation |
+| `TMPDIR=/tmp/nr-prov … -B personal/tests/storage_firefox.py` | Passed — headless Firefox against a disposable host on port 0: onboarding, the storage settings, recall, backup, runtime panel, Browse into a private folder, destination check, and the move dialog (cancelled, never taken) |
+| `XDG_RUNTIME_DIR=/run/user/1000 TMPDIR=/tmp/nr-prov … -B personal/tests/storage_host_restart.py` | Passed — a disposable systemd user unit `cr-storage-proof` on a private data root, driven through a **real** Move: `MainPID 1293951 → 1294478` (the move stopped and started it), all four reported steps `done` (`stop`, `relocate`, `migrate`, `start`) with the interface following all seven phases, the page reloading itself only after the restarted host reported the new root, and `control-room.service` MainPID `1276000` unchanged on both sides |
+| Post-proof state | `~/.config/systemd/user/cr-storage-proof.service` removed; `systemctl --user list-unit-files 'cr-*'` lists none; `control-room.service` still `active`, MainPID 1276000 |
+
+Two bugs the proof itself caught and fixed in the test plumbing: the systemd user
+manager reads the **account's** `~/.config/systemd/user`, not the agent session's
+remapped `HOME`, so the unit directory is derived from the password database; and
+Marionette runs every `ExecuteScript` in its own sandbox, so the post-reload
+verification parks its fetched payload on the document rather than on a window
+global.
+
 ## Mycelium relocation
 
 Milestone: move the mind stores out of the Control Room data root onto
@@ -121,8 +154,9 @@ sha256 `096ae66b…`). Evidence: `docs/audits/MYCELIUM-STORAGE-REMEDIATION.md`.
    stores now live outside their data roots. Relocation and adoption are automated by
    `personal/storage_migration.py`, `personal/storage_recovery.py`,
    `personal/storage_operations.py`, `personal/storage_adopt.py` and the detached
-   `personal/storage_cutover.py` orchestrator; the Settings UI for them is still to
-   come.
+   `personal/storage_cutover.py` orchestrator; their Settings interface is
+   implemented and tested on local `stable` (`9d69378c0b`) but not deployed (see
+   *Settings storage UI* under *Verification of the deployed patch*).
 3. **`workshop/`** — not established. `/home/aomukai/workshop` exists and is empty.
 
 ## Open risks

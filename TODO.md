@@ -24,9 +24,10 @@ development, VM qualification, filesystem cleanup.
   the storage-operations backend. Recall, capture, storage status and native IDE
   execution were re-verified against the running process. Evidence: `STATUS.md` →
   *Verification of the deployed patch*.
-- **Baseline published.** `main` and `stable` both point at the accepted
-  implementation and are published to GitHub. The old development line was
-  abandoned: nothing was merged from it. The two owner README edits already on
+- **Baseline published.** `main`, `origin/main` and `origin/stable` all point at
+  `fc64098`, the accepted implementation; the storage-operations backend and the
+  Settings storage UI now sit on local `stable` only, unpushed. The old
+  development line was abandoned: nothing was merged from it. The two owner README edits already on
   `origin/main` were preserved in the baseline's `README.md`.
 - **Storage-operations backend.** Relocation between independent roots (copy, verify,
   publish, switch, with the source retained), adoption of an existing Mycelium
@@ -34,19 +35,28 @@ development, VM qualification, filesystem cleanup.
   (`personal/storage_cutover.py`) that stops the unit, migrates and relocates, and
   restarts it. Interrupted relocations are discarded rather than resumed; the
   temporary qualification gates on the storage routes are gone.
+- **Settings UI for the storage operations.** Local `stable` `9d69378c0b` (on the
+  backend commit `e9e7299`) exposes the location block with the folder field and
+  Browse, the destination check that offers Move, Create backup or Connect existing
+  Mycelium, the seven-phase progress record, and the operation identity that
+  survives a reload without a duplicate submission; a legacy mind is converted by
+  the move the backend names, not by a plain root switch. Verified with the unit
+  tests, the headless Firefox smoke test and a **real** move under a disposable
+  systemd user unit whose MainPID changed while `control-room.service` stayed
+  untouched. Not deployed — `control-room.service` still serves `d56e6d8`. Evidence:
+  `STATUS.md` → *Settings storage UI*.
 
 ## Now
 
-1. **Settings UI for the storage operations.** Expose relocation, adoption of an
-   existing Mycelium directory, the durable operation status and the detached cutover
-   in Settings, over the routes and library calls the backend commit added. No new
-   backend work is expected to be needed; the copy/verify/switch contract is fixed.
+1. **Goal 3 — establish `workshop/`.** Define the layout, move worktrees, probes
+   and backups under it, document it in `AGENTS.md`, and record what each entry is
+   and whether it is deletable.
 
 ## Next patches (each its own deploy)
 
-2. **Goal 3 — establish `workshop/`.** Define the layout, move worktrees, probes
-   and backups under it, document it in `AGENTS.md`, and record what each entry is
-   and whether it is deletable.
+2. **Deploy the storage Settings UI.** `stable` carries `e9e7299` and `9d69378c0b`
+   unpushed and undeployed; push, re-point `main`, restart `control-room.service`
+   and re-verify storage status, recall and capture against the running process.
 3. **Reclaim disk.** Delete `mercury-partial-clone-broken` and the Phase 9C
    rehearsal data once `recovery9*` and `rehearsal/storage` are pushed or proven
    reproducible, and drop the retained pre-migration flat stores once their archives
