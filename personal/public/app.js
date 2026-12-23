@@ -620,7 +620,8 @@ bindPaneResize("console-resize", "bottom-console", "--console-height", -1, {
 // The Memories surface moved into Settings, so the remember/recall widgets are
 // reachable only while that panel is the visible one.
 function memorySurfaceActive() {
-  return mode === "settings-view" && window.storagePanelActive?.("memories") === true;
+  return mode === "settings-view" && window.settingsCategory?.() === "storage"
+    && window.storagePanelActive?.("memories") === true;
 }
 window.memorySurfaceActive = memorySurfaceActive;
 
@@ -643,6 +644,15 @@ function syncMemoryButton() {
 document.addEventListener("storage-panel-change", ({ detail }) => {
   syncMemoryButton();
   if (detail.name === "memories" && activeView) recall(activeView, activeView.appliedQuery);
+});
+
+// The Memories panel lives in the Storage category, so entering that category
+// changes which sidebar button is active and may reveal a fresh panel.
+document.addEventListener("settings-category-change", ({ detail }) => {
+  syncMemoryButton();
+  if (detail.name === "storage" && window.storagePanelActive?.("memories") === true && activeView) {
+    recall(activeView, activeView.appliedQuery);
+  }
 });
 
 function showIdeConsole(name) {
@@ -816,6 +826,7 @@ for (const button of modeButtons) {
 // The sidebar Memory button opens Settings on its Memories panel.
 element("btn-explorer-compendium").addEventListener("click", () => {
   setMode("settings-view");
+  window.selectSettingsCategory?.("storage");
   window.selectStoragePanel?.("memories");
 });
 

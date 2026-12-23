@@ -180,11 +180,19 @@
     path.className = "storage-path";
     path.textContent = mind.path;
     item.append(path);
-    const notes = [mind.available ? amount(mind.bytes) : "Size unknown", `Mind ${mind.id}`,
-      `Identity ${mind.identity?.id || "unbound"}`, mind.manifest ? "Manifest verified" : ""].filter(Boolean);
+    const notes = [mind.available ? amount(mind.bytes) : "Size unknown"];
     if (!mind.available) notes.push(mind.problem || "Unavailable — check the Mycelium folder");
     if (mind.leftover) notes.push(`Pre-migration copy kept at ${mind.leftover}`);
     item.append(line(notes.join(" · ")));
+    // Identifiers and the manifest verdict are reference detail: one disclosure
+    // below the human-readable size and status line.
+    const detail = document.createElement("details");
+    const summary = document.createElement("summary");
+    summary.textContent = "Identifiers";
+    detail.append(summary);
+    detail.append(line([`Mind ${mind.id}`, `Identity ${mind.identity?.id || "unbound"}`,
+      mind.manifest ? "Manifest verified" : ""].filter(Boolean).join(" · ")));
+    item.append(detail);
     const actions = document.createElement("div");
     actions.className = "actions";
     if (!readOnly && !setup && !mind.active && mind.available) actions.append(action("Make active", () => switchMind(mind)));
@@ -688,9 +696,17 @@
     if (attempt) item.append(line(`Last ${attempt.kind} attempt · ${stamp(attempt.started)} · ${attempt.state}`));
     if (mind.destinationError) item.append(line(mind.destinationError, "error"));
     if (mind.problem) item.append(line(mind.problem, "error"));
+    // The archive inventory and the recovery digest are reference detail, not
+    // everyday policy: one disclosure below the status lines.
+    const details = document.createElement("details");
+    const summary = document.createElement("summary");
+    summary.textContent = "Archives";
+    details.append(summary);
+    let disclosed = false;
     for (const archive of mind.archives || []) {
       const state = archive.available ? "Digest checked" : "Unavailable or digest mismatch";
-      item.append(line(`${stamp(archive.created)} · ${archive.kind} · ${state} · ${archive.path}`));
+      details.append(line(`${stamp(archive.created)} · ${archive.kind} · ${state} · ${archive.path}`));
+      disclosed = true;
     }
     const archives = (mind.archives || []).filter((archive) => archive.verified && archive.available
       && archive.kind !== "pre-restore" && archive.kind !== "migration-archive");
@@ -711,10 +727,11 @@
       };
       picker.addEventListener("change", showDigest);
       showDigest();
-      item.append(digest);
+      details.append(digest);
+      disclosed = true;
       actions.append(picker);
-
     }
+    if (disclosed) item.append(details);
     if (!readOnly && available && mind.available && !mind.destinationError) actions.append(action("Back up now", (button) => backupMind(mind, button)));
     item.append(actions);
     return item;
@@ -910,6 +927,7 @@
   });
   function manage() {
     setMode("settings-view");
+    window.selectSettingsCategory?.("storage");
     select("minds", { focus: true });
   }
   const upgrade = element("storage-upgrade");

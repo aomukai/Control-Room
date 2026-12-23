@@ -27,11 +27,12 @@ documentation, so the pin still matches the running code. The live verification 
 this restart is under *Verification of the deployed patch*.
 
 **The branch tip is ahead of the pin and is not deployed.** `stable` now carries
-`9d69378c0b` (the Settings storage UI and its tests) plus this commit's
-documentation. `control-room.service` still serves `d56e6d8` and was not
-restarted: its MainPID stayed 1276000 across that work. The new checks below were
-run against disposable installations and a disposable systemd user unit, never
-against the production service.
+`9d69378c0b` (the Settings storage UI and its tests), the two-column Settings
+redesign and this commit's documentation. `control-room.service` still serves
+`d56e6d8` and was not restarted: its MainPID stayed 1276000 across that work. The
+new checks below were run against disposable installations, a disposable systemd
+user unit and a disposable host on port 8899, never against the production
+service.
 
 ## Branches
 
@@ -39,11 +40,14 @@ against the production service.
   advanced by cherry-pick through the storage series and its follow-ups to
   `d56e6d8`, plus the documentation corrections that re-pointed `main` onto it on
   2026-12-23 (that rev carries the code on which the production restart was
-  verified). **The published baseline is `fc64098`**: `main`, `origin/main` and
-  `origin/stable` all point at it. Local `stable` is three commits ahead of it and
-  none is pushed or deployed — `e9e7299` (the storage-operations backend),
-  `9d69378c0b` (the Settings storage UI) and this documentation commit. `main`
-  was not advanced and is not yet re-pointed. `main`'s earlier development line (`1af1355`,
+  verified). **The published tip is `97bea05`**: `origin/main` and `origin/stable`
+  both point at it, carrying `e9e7299` (the storage-operations backend),
+  `9d69378c0b` (the Settings storage UI) and that commit's documentation, so the
+  storage work itself is published. The two-column Settings redesign and this
+  documentation are local `stable` only, unpushed and undeployed. Local `main`
+  alone still points at `fc64098`, the earlier baseline recorded while the storage
+  work was still unpushed: it was not advanced and is not yet re-pointed, and
+  `stable` is the branch that carries production. `main`'s earlier development line (`1af1355`,
   33 commits diverging from `stable` at `d1ca21a`) is discarded: nothing was
   merged from it and it is published nowhere. Its worktree files are untouched on
   disk under `/home/aomukai/Control-Room` because Mercury runs from them.
@@ -123,6 +127,48 @@ remapped `HOME`, so the unit directory is derived from the password database; an
 Marionette runs every `ExecuteScript` in its own sandbox, so the post-reload
 verification parks its fetched payload on the document rather than on a window
 global.
+
+### Two-column Settings redesign (branch `stable`, not deployed)
+
+Settings is now a category navigation beside one visible category, in the order
+General, Cores, Providers, Mycelium, Storage, Runtimes, Widgets. It is built on
+the classes the shipped stylesheet already carries — `.settings-layout`,
+`.settings-nav`, `.settings-nav-list`, `.settings-nav-item(.active)`,
+`.settings-main`, `.settings-content`, `.settings-section(.active)` and its own
+`@media (max-width: 700px)` one-column rule — instead of a second convention:
+the first attempt appended a `.settings-layout { display: grid; … }` block that
+never applied, because `#settings-view .settings-layout` in
+`personal/public/original/styles.css` (id plus class, `display: flex`) outranks a
+bare class selector. `personal/public/settings.js` owns the selection, keeps it in
+`localStorage` under `control-room.settings-category.v1`, reopens it whenever
+Settings is entered and announces it as `settings-category-change`;
+`app.js` reads it through `window.settingsCategory()` for the Memory surface and
+routes the sidebar Memory button, `storage.js` routes its Manage button, into the
+Storage category. Progressive disclosure: the provider form starts hidden behind
+Add provider (revealed and dismissed with Cancel, cancellation also on the Edit
+path) and the storage identifiers, archive inventory and recovery digest moved
+into `<details>`. Frontend only — no backend, route, API or Mycelium change.
+
+Every check below was run in `Control-Room-stable` after the last edit of each
+file. The browser crawl drove the disposable host on port 8899
+(`/tmp/crscratch/data`, mind “Scratch”) with WebKit; the production service and the
+production data root were never touched.
+
+| Check | Result |
+|---|---|
+| `node --check personal/public/settings.js personal/public/openai-providers.js` | clean |
+| `node --test personal/tests/settings_navigation.test.js personal/tests/storage_settings.test.js personal/tests/dreaming.test.js personal/tests/personal_dashboard.test.js` | 45 passed, 0 failed (12 of them the navigation suite) |
+| `PYTHONPATH=personal … -m unittest tests.test_storage_ui tests.test_storage_operator` | 15 passed, 1 skipped (the optional external Mercury client, `MERCURY_TEST_CLIENT` unset) |
+| HTML parse of `personal/public/index.html` (tag balance and outline) | no unclosed or mismatched tag; one `settings-nav`, one `settings-main`, seven nav items, seven sections |
+| Browser, 1000px | two columns: nav 240px left of `.settings-main` (696px, `overflow-y: auto`); `.settings-layout` computes `display:flex`; document has no horizontal overflow; `.settings-content` caps at 720px |
+| Browser, 700px and 640px | one column: the nav sits above the content, full width, items wrapped; still no horizontal overflow and no clipped control |
+| Browser, selection | exactly one `.settings-nav-item.active` and exactly one visible `.settings-section` at all times, `aria-current="true"`/`aria-pressed="true"` on the active item, which is the visually distinct one (background `rgb(57,69,83)` against `rgb(45,52,62)` for the rest, white text, accent border) |
+| Browser, keyboard | from General: ArrowUp → Widgets (wrap), ArrowDown → General, End → Widgets, ArrowRight → General (wrap), Home → General, ArrowLeft → Widgets; focus follows the selection each time |
+| Browser, all seven categories | each click reveals exactly one section with its own title and its own controls (section-scoped controls counted after this edit: General 1, Cores 6, Providers 11, Mycelium 21, Storage 35, Runtimes 9, Widgets 12), the other six sections stay hidden |
+| Browser, persistence | Providers selected → reload → Settings reopened on Providers with the stored key still `providers` |
+| Browser, disclosure | provider form hidden, Add provider reveals it plus Cancel and focuses the name field, Cancel hides both again |
+| Browser, Memory round-trip | `#btn-explorer-compendium` → Settings on the Storage category with the Memories tab visible and `aria-selected`; `#btn-open-settings` returns to Settings, where the pre-existing rule resets the storage tab to Minds while the Memories surface is active (unchanged from the shipped behaviour) |
+| Browser, console and network | console errors `[]`; 148 requests observed, none failed, none 4xx/5xx |
 
 ## Mycelium relocation
 

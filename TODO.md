@@ -24,9 +24,10 @@ development, VM qualification, filesystem cleanup.
   the storage-operations backend. Recall, capture, storage status and native IDE
   execution were re-verified against the running process. Evidence: `STATUS.md` →
   *Verification of the deployed patch*.
-- **Baseline published.** `main`, `origin/main` and `origin/stable` all point at
-  `fc64098`, the accepted implementation; the storage-operations backend and the
-  Settings storage UI now sit on local `stable` only, unpushed. The old
+- **Baseline published.** `origin/main` and `origin/stable` both point at
+  `97bea05`, carrying the storage-operations backend and the Settings storage UI;
+  local `main` alone remains at `fc64098` and still needs re-pointing. The
+  two-column Settings redesign sits on local `stable` only, unpushed. The old
   development line was abandoned: nothing was merged from it. The two owner README edits already on
   `origin/main` were preserved in the baseline's `README.md`.
 - **Storage-operations backend.** Relocation between independent roots (copy, verify,
@@ -45,6 +46,18 @@ development, VM qualification, filesystem cleanup.
   systemd user unit whose MainPID changed while `control-room.service` stayed
   untouched. Not deployed — `control-room.service` still serves `d56e6d8`. Evidence:
   `STATUS.md` → *Settings storage UI*.
+- **Two-column Settings redesign.** Local `stable` only, unpushed and undeployed.
+  Settings is a category navigation beside one visible category (General, Cores,
+  Providers, Mycelium, Storage, Runtimes, Widgets), remembered across a reload in
+  `localStorage` under `control-room.settings-category.v1`; the selection lives in
+  `personal/public/settings.js`, and the Memory surface plus the sidebar Memory and
+  storage Manage buttons route into the Storage category through it. Built on the
+  classes the shipped stylesheet already carries, with the provider form and the
+  storage identifier, archive and digest lines behind disclosures. Frontend only —
+  no backend, route, API or Mycelium change. Verified with the navigation and
+  storage suites, the Python storage UI suites and a WebKit crawl of a disposable
+  host at 1000px, 700px and 640px. Evidence: `STATUS.md` → *Two-column Settings
+  redesign*.
 
 ## Now
 
@@ -54,8 +67,10 @@ development, VM qualification, filesystem cleanup.
 
 ## Next patches (each its own deploy)
 
-2. **Deploy the storage Settings UI.** `stable` carries `e9e7299` and `9d69378c0b`
-   unpushed and undeployed; push, re-point `main`, restart `control-room.service`
+2. **Deploy the Settings work.** The storage-operations backend (`e9e7299`) and
+   the storage Settings UI (`9d69378c0b`) are published on `origin/stable` and
+   `origin/main`; the two-column Settings redesign is local `stable` only. Push
+   it, re-point local `main` (still `fc64098`), restart `control-room.service`
    and re-verify storage status, recall and capture against the running process.
 3. **Reclaim disk.** Delete `mercury-partial-clone-broken` and the Phase 9C
    rehearsal data once `recovery9*` and `rehearsal/storage` are pushed or proven

@@ -6,6 +6,7 @@
   const keyField = element("openai-provider-key");
   const modelsField = element("openai-provider-models");
   const form = element("openai-provider-form");
+  const addButton = element("openai-provider-add");
   const list = element("openai-provider-list");
   const saveButton = element("openai-provider-save");
   const cancelButton = element("openai-provider-cancel");
@@ -96,6 +97,7 @@
     overrides = {};
     chatModels = [];
     form.reset();
+    form.hidden = true;
     saveButton.textContent = "Add provider";
     cancelButton.hidden = true;
     detectButton.hidden = true;
@@ -116,6 +118,7 @@
     saveButton.textContent = "Save provider";
     cancelButton.hidden = false;
     detectButton.hidden = false;
+    form.hidden = false;
     renderVision();
     nameField.focus();
   }
@@ -209,6 +212,15 @@
       busy = false;
       saveButton.disabled = false;
     }
+  });
+
+  addButton.addEventListener("click", () => {
+    show("openai-provider-error");
+    reset();
+    form.hidden = false;
+    // The Add disclosure is dismissible, exactly like Edit's.
+    cancelButton.hidden = false;
+    nameField.focus();
   });
 
   cancelButton.addEventListener("click", () => {
