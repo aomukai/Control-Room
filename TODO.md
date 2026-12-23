@@ -44,20 +44,30 @@ development, VM qualification, filesystem cleanup.
   the move the backend names, not by a plain root switch. Verified with the unit
   tests, the headless Firefox smoke test and a **real** move under a disposable
   systemd user unit whose MainPID changed while `control-room.service` stayed
-  untouched. Not deployed — `control-room.service` still serves `d56e6d8`. Evidence:
-  `STATUS.md` → *Settings storage UI*.
-- **Two-column Settings redesign.** Local `stable` only, unpushed and undeployed.
-  Settings is a category navigation beside one visible category (General, Cores,
-  Providers, Mycelium, Storage, Runtimes, Widgets), remembered across a reload in
-  `localStorage` under `control-room.settings-category.v1`; the selection lives in
-  `personal/public/settings.js`, and the Memory surface plus the sidebar Memory and
-  storage Manage buttons route into the Storage category through it. Built on the
-  classes the shipped stylesheet already carries, with the provider form and the
+  untouched. Unpushed, but live: the operator restarted `control-room.service` at
+  2026-12-23 23:02:12 JST and the drop-in runs the worktree directly, so the
+  running process serves this work. Evidence: `STATUS.md` → *Settings storage UI*.
+- **Two-column Settings redesign.** Local `stable` only and unpushed; the running
+  service serves it from the worktree. Settings is a category navigation beside one
+  visible category (General, Cores, Providers, Mycelium, Storage, Runtimes,
+  Widgets — the last removed by the refinement below), remembered across a reload
+  in `localStorage` under `control-room.settings-category.v1`; the selection lives
+  in `personal/public/settings.js`, and the Memory surface plus the sidebar Memory
+  and storage Manage buttons route into the Storage category through it. Built on
+  the classes the shipped stylesheet already carries, with the provider form and the
   storage identifier, archive and digest lines behind disclosures. Frontend only —
   no backend, route, API or Mycelium change. Verified with the navigation and
   storage suites, the Python storage UI suites and a WebKit crawl of a disposable
   host at 1000px, 700px and 640px. Evidence: `STATUS.md` → *Two-column Settings
   redesign*.
+- **Settings refinement.** Local `stable` only and unpushed; the running service
+  serves it from the worktree. The Widgets category is gone (nav button, section,
+  stylesheet rules and the `settings.js` entry), the body is no longer capped at
+  720px or at the shipped 520px per-category card, and Cores, Providers, Mycelium,
+  Storage and Runtimes each lay their existing subsections out in two columns, with
+  a one-column fallback under 62rem. Providers and Runtimes lost a heading apiece
+  and the duplicated separators. Frontend only — no backend, route, API or Mycelium
+  change. Evidence: `STATUS.md` → *Settings refinement*.
 
 ## Now
 
@@ -67,11 +77,13 @@ development, VM qualification, filesystem cleanup.
 
 ## Next patches (each its own deploy)
 
-2. **Deploy the Settings work.** The storage-operations backend (`e9e7299`) and
+2. **Publish the Settings work.** The storage-operations backend (`e9e7299`) and
    the storage Settings UI (`9d69378c0b`) are published on `origin/stable` and
-   `origin/main`; the two-column Settings redesign is local `stable` only. Push
-   it, re-point local `main` (still `fc64098`), restart `control-room.service`
-   and re-verify storage status, recall and capture against the running process.
+   `origin/main`; the two-column Settings redesign and the refinement are local
+   `stable` only. Push them and re-point local `main` (still `fc64098`). No restart
+   is needed to serve them: the drop-in runs this worktree and the 23:02:12 JST
+   restart already loaded it. Re-verify storage status, recall and capture against
+   the running process.
 3. **Reclaim disk.** Delete `mercury-partial-clone-broken` and the Phase 9C
    rehearsal data once `recovery9*` and `rehearsal/storage` are pushed or proven
    reproducible, and drop the retained pre-migration flat stores once their archives

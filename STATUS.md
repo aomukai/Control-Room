@@ -16,23 +16,26 @@ history; anything unverified is marked.
 | Granted workspace | `/home/aomukai/Control-Room` |
 | Restart | `systemctl --user restart control-room` (needs `XDG_RUNTIME_DIR=/run/user/1000`, `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus`) |
 
-**Pin and running code agree.** The unit restarted at `ActiveEnterTimestamp`
-2026-12-23 21:03:50 JST (Main PID 1276000, drop-in `ExecStart`
-`/home/aomukai/Control-Room-stable/run.sh`). The running code is `d56e6d8`
-(committed 20:57:24 JST): the storage series and its follow-ups, the ripcord and
-stale-active-task fixes, the native-IDE bind-mount fix and the storage-operations
-backend, resolving Ninereeds through `/mnt/data/mycelium/ninereeds` (see
-*Mycelium relocation*). The published branch tip adds only this commit's
-documentation, so the pin still matches the running code. The live verification of
-this restart is under *Verification of the deployed patch*.
+**The unit restarted again, and the drop-in runs the worktree.** The 21:03:50 JST
+restart (Main PID 1276000) served `d56e6d8` and is verified under *Verification of
+the deployed patch*. The operator restarted the unit again at
+`ActiveEnterTimestamp` 2026-12-23 23:02:12 JST (Main PID 1309399). Its drop-in
+`ExecStart` `/home/aomukai/Control-Room-stable/run.sh` runs the worktree directly,
+and the host serves each static file by reading it per request
+(`personal/host.py:326`), so that process loaded the `97dc7ce` tree (22:10:48 JST)
+and answers with whatever the worktree holds. Read-only probes of the running
+process after this work rewrote the frontend files (23:12–23:15 JST): `/settings.js`
+returns the six-entry `CATEGORIES` with no `widgets`, and `/styles.css` carries
+`.settings-columns` and `max-width: 87.5rem`. Nothing was pushed and no release
+build was cut.
 
-**The branch tip is ahead of the pin and is not deployed.** `stable` now carries
+**The branch tip is ahead of the pin and is not published.** `stable` now carries
 `9d69378c0b` (the Settings storage UI and its tests), the two-column Settings
-redesign and this commit's documentation. `control-room.service` still serves
-`d56e6d8` and was not restarted: its MainPID stayed 1276000 across that work. The
-new checks below were run against disposable installations, a disposable systemd
-user unit and a disposable host on port 8899, never against the production
-service.
+redesign, the Settings refinement and this commit's documentation; none of it is on
+`origin`, whose tip is still `97bea05`. The running service serves these files from
+the worktree, so the checks recorded below were run against disposable
+installations, a disposable systemd user unit and a disposable host on port 8899
+rather than by driving the production service.
 
 ## Branches
 
@@ -43,10 +46,12 @@ service.
   verified). **The published tip is `97bea05`**: `origin/main` and `origin/stable`
   both point at it, carrying `e9e7299` (the storage-operations backend),
   `9d69378c0b` (the Settings storage UI) and that commit's documentation, so the
-  storage work itself is published. The two-column Settings redesign and this
-  documentation are local `stable` only, unpushed and undeployed. Local `main`
-  alone still points at `fc64098`, the earlier baseline recorded while the storage
-  work was still unpushed: it was not advanced and is not yet re-pointed, and
+  storage work itself is published. The two-column Settings redesign, the
+  Settings refinement and this documentation are local `stable` only and unpushed,
+  while the running service serves them from the worktree (see *Production*).
+  Local `main` alone still points at `fc64098`, the earlier
+  baseline recorded while the storage work was still unpushed: it was not advanced
+  and is not yet re-pointed, and
   `stable` is the branch that carries production. `main`'s earlier development line (`1af1355`,
   33 commits diverging from `stable` at `d1ca21a`) is discarded: nothing was
   merged from it and it is published nowhere. Its worktree files are untouched on
@@ -105,7 +110,7 @@ interface.
 | Native IDE | `control-room.service` spawns its own `omp acp` child (`omp-card-e941a402…`, `--approval-mode=yolo`) plus an `omp` worker daemon; `/api/ide-runtimes` lists the configured runtimes available |
 | Startup/runtime journal since the restart | 407 lines; 375×`GET 200`, 24×`POST 200`, 1×`POST 201`; one `GET 400` (21:03:55) and one `GET 404` (21:04:06), the routine browser startup misses seen at earlier restarts too; no traceback, error or 5xx |
 
-### Settings storage UI (branch `stable` `9d69378c0b`, not deployed)
+### Settings storage UI (branch `stable` `9d69378c0b`, unpushed; live from the worktree)
 
 The storage Settings interface: the location block with the folder field and
 Browse, the folder browser, the move/backup/connect dialog, the seven-phase
@@ -128,10 +133,11 @@ Marionette runs every `ExecuteScript` in its own sandbox, so the post-reload
 verification parks its fetched payload on the document rather than on a window
 global.
 
-### Two-column Settings redesign (branch `stable`, not deployed)
+### Two-column Settings redesign (branch `stable`, unpushed; live from the worktree)
 
 Settings is now a category navigation beside one visible category, in the order
-General, Cores, Providers, Mycelium, Storage, Runtimes, Widgets. It is built on
+General, Cores, Providers, Mycelium, Storage, Runtimes (the Widgets category the
+redesign first carried was removed by the refinement below). It is built on
 the classes the shipped stylesheet already carries — `.settings-layout`,
 `.settings-nav`, `.settings-nav-list`, `.settings-nav-item(.active)`,
 `.settings-main`, `.settings-content`, `.settings-section(.active)` and its own
@@ -159,16 +165,52 @@ production data root were never touched.
 | `node --check personal/public/settings.js personal/public/openai-providers.js` | clean |
 | `node --test personal/tests/settings_navigation.test.js personal/tests/storage_settings.test.js personal/tests/dreaming.test.js personal/tests/personal_dashboard.test.js` | 45 passed, 0 failed (12 of them the navigation suite) |
 | `PYTHONPATH=personal … -m unittest tests.test_storage_ui tests.test_storage_operator` | 15 passed, 1 skipped (the optional external Mercury client, `MERCURY_TEST_CLIENT` unset) |
-| HTML parse of `personal/public/index.html` (tag balance and outline) | no unclosed or mismatched tag; one `settings-nav`, one `settings-main`, seven nav items, seven sections |
-| Browser, 1000px | two columns: nav 240px left of `.settings-main` (696px, `overflow-y: auto`); `.settings-layout` computes `display:flex`; document has no horizontal overflow; `.settings-content` caps at 720px |
+| HTML parse of `personal/public/index.html` (tag balance and outline) | no unclosed or mismatched tag; one `settings-nav`, one `settings-main`, six nav items, six sections |
+| Browser, 1000px | two columns: nav 240px left of `.settings-main` (696px, `overflow-y: auto`); `.settings-layout` computes `display:flex`; document has no horizontal overflow; `.settings-content` capped at 720px then, widened by the refinement below |
 | Browser, 700px and 640px | one column: the nav sits above the content, full width, items wrapped; still no horizontal overflow and no clipped control |
 | Browser, selection | exactly one `.settings-nav-item.active` and exactly one visible `.settings-section` at all times, `aria-current="true"`/`aria-pressed="true"` on the active item, which is the visually distinct one (background `rgb(57,69,83)` against `rgb(45,52,62)` for the rest, white text, accent border) |
-| Browser, keyboard | from General: ArrowUp → Widgets (wrap), ArrowDown → General, End → Widgets, ArrowRight → General (wrap), Home → General, ArrowLeft → Widgets; focus follows the selection each time |
-| Browser, all seven categories | each click reveals exactly one section with its own title and its own controls (section-scoped controls counted after this edit: General 1, Cores 6, Providers 11, Mycelium 21, Storage 35, Runtimes 9, Widgets 12), the other six sections stay hidden |
+| Browser, keyboard | from General: ArrowUp → Runtimes (wrap), ArrowDown → General, End → Runtimes, ArrowRight → General (wrap), Home → General, ArrowLeft → Runtimes; focus follows the selection each time |
+| Browser, all six categories | each click reveals exactly one section with its own title and its own controls (the section-scoped controls counted at the redesign were General 1, Cores 6, Providers 11, Mycelium 21, Storage 35, Runtimes 9 and Widgets 12, gone with its section), the others stay hidden |
 | Browser, persistence | Providers selected → reload → Settings reopened on Providers with the stored key still `providers` |
 | Browser, disclosure | provider form hidden, Add provider reveals it plus Cancel and focuses the name field, Cancel hides both again |
 | Browser, Memory round-trip | `#btn-explorer-compendium` → Settings on the Storage category with the Memories tab visible and `aria-selected`; `#btn-open-settings` returns to Settings, where the pre-existing rule resets the storage tab to Minds while the Memories surface is active (unchanged from the shipped behaviour) |
 | Browser, console and network | console errors `[]`; 148 requests observed, none failed, none 4xx/5xx |
+
+### Settings refinement (branch `stable`, unpushed; live from the worktree)
+
+The Widgets category is gone: nav button, section, its stylesheet rules and the
+`settings.js` entry. The content body no longer inherits the shipped 520px cap on
+each category card, nor the 720px cap: `#settings-view .settings-section` is
+released to `max-width: none` and `.settings-content` runs at `max-width: 87.5rem`
+with `padding: 1.4rem clamp(1rem, 2.5vw, 2.5rem) 2rem`, so a category fills the
+body instead of a narrow column. Cores, Providers, Mycelium, Storage and Runtimes
+each put their existing subsections into `.settings-columns`, a two-column grid
+(`1.25rem 2.25rem` gap) that collapses to one column at `<=62rem`. Providers and
+Runtimes lost a heading each and the duplicated separators. Frontend only — no
+backend, route, API or Mycelium change.
+
+Deliberate behaviour change: Widgets carried the only `[data-widget]` controls, so
+`app.js`'s `applyWidgets()` no longer applies a saved hidden/width layout (the
+saved per-view order is still applied) and the Agent activity toggle is gone; the
+remaining Memory panels keep the same half-width grid as before.
+
+Every check below was run in `Control-Room-stable` after the last edit of each
+file. The browser measurements are from WebKit on the disposable host on port 8899
+(`/tmp/crscratch/data`, mind “Scratch”); the crawl did not drive the production
+service or its data root, which the running process serves from the worktree.
+
+| Check | Result |
+|---|---|
+| `node --check personal/public/settings.js personal/public/app.js personal/public/native.js personal/public/storage.js` | clean |
+| `node --test personal/tests/settings_navigation.test.js personal/tests/storage_settings.test.js personal/tests/dreaming.test.js personal/tests/personal_dashboard.test.js` | 45 passed, 0 failed |
+| `PYTHONPATH=personal CONTROL_ROOM_MYCELIUM_SOURCE=/home/aomukai/Ninereeds/Mycelium … -m unittest tests.test_storage_ui tests.test_storage_operator` | 15 passed, 1 skipped (the optional external Mercury client) |
+| HTML tag balance over `div/section/details/form/fieldset/ul/li`, and ids | no unclosed or mismatched tag; no duplicate id; nav and sections are exactly general, cores, providers, mycelium, storage, runtimes |
+| Browser, 1440x900, every category | `scrollHeight == clientHeight` (no overflow) where the baseline overflowed by 235px (Providers) and 496px (Mycelium); two 500px columns inside a 1066px card in a 1136px body |
+| Browser, 1000x700 | two 290px columns; only Mycelium scrolls (265px) and nothing is clipped |
+| Browser, 800x700 | the columns collapse to one 462px column |
+| Browser, control bounds | no control in any category lies outside the content box |
+| Browser, Storage Memories tab | still renders remember/recall/ask |
+| Browser, screenshot review | two columns per category, Widgets absent from the nav, provider catalogue collapsed, no double separators; console has no entries and no page error |
 
 ## Mycelium relocation
 

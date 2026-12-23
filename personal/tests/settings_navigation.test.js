@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const SRC = fs.readFileSync(`${__dirname}/../public/settings.js`, 'utf8');
 const HTML = fs.readFileSync(`${__dirname}/../public/index.html`, 'utf8');
 const KEY = 'control-room.settings-category.v1';
-const CATEGORIES = ['general', 'cores', 'providers', 'mycelium', 'storage', 'runtimes', 'widgets'];
+const CATEGORIES = ['general', 'cores', 'providers', 'mycelium', 'storage', 'runtimes'];
 
 class CustomEvent {
   constructor(type, options = {}) { this.type = type; this.detail = options.detail; }
@@ -134,7 +134,7 @@ test('clicking a category swaps the visible section and announces once', () => {
 
 test('never dispatches mode-change from the category selector', () => {
   const ctx = fixture();
-  ctx.buttons.find((b) => b.dataset.settingsCategory === 'widgets').emit('click');
+  ctx.buttons.find((b) => b.dataset.settingsCategory === 'runtimes').emit('click');
   assert.equal(ctx.events.some((event) => event.type === 'mode-change'), false);
 });
 
@@ -164,12 +164,12 @@ test('arrow, Home and End keys move the selection with wrap and focus', () => {
   press(ctx, 'cores', 'ArrowLeft');
   assert.equal(ctx.window.settingsCategory(), 'general');
   press(ctx, 'general', 'ArrowUp');
-  assert.equal(ctx.window.settingsCategory(), 'widgets');
-  press(ctx, 'widgets', 'ArrowRight');
+  assert.equal(ctx.window.settingsCategory(), 'runtimes');
+  press(ctx, 'runtimes', 'ArrowRight');
   assert.equal(ctx.window.settingsCategory(), 'general');
   press(ctx, 'general', 'End');
-  assert.equal(ctx.window.settingsCategory(), 'widgets');
-  press(ctx, 'widgets', 'Home');
+  assert.equal(ctx.window.settingsCategory(), 'runtimes');
+  press(ctx, 'runtimes', 'Home');
   assert.equal(ctx.window.settingsCategory(), 'general');
   // A key the nav does not handle leaves the selection alone.
   press(ctx, 'general', 'Tab');
@@ -178,11 +178,11 @@ test('arrow, Home and End keys move the selection with wrap and focus', () => {
 
 test('remembers the category across a fresh module load', () => {
   const first = fixture();
-  first.buttons.find((b) => b.dataset.settingsCategory === 'widgets').emit('click');
-  assert.equal(first.store.get(KEY), 'widgets');
+  first.buttons.find((b) => b.dataset.settingsCategory === 'runtimes').emit('click');
+  assert.equal(first.store.get(KEY), 'runtimes');
   const second = fixture({ stored: Object.fromEntries(first.store) });
-  assert.deepEqual(second.visible(), ['widgets']);
-  assert.equal(second.window.settingsCategory(), 'widgets');
+  assert.deepEqual(second.visible(), ['runtimes']);
+  assert.equal(second.window.settingsCategory(), 'runtimes');
 });
 
 test('re-applies the remembered category when Settings is entered', () => {
@@ -218,7 +218,7 @@ function sectionSlice(name, text) {
   return next === -1 ? text.slice(start) : after.slice(0, next);
 }
 
-test('index.html carries the seven categories in the required order', () => {
+test('index.html carries the six categories in the required order', () => {
   const text = region();
   const nav = marks(text, /class="settings-nav-item" data-settings-category="([a-z]+)"/g);
   const sections = marks(text, /<section class="settings-section" data-settings-category="([a-z]+)"/g);
@@ -242,7 +242,6 @@ test('every setting sits inside its category section', () => {
       'id="remember-panel"', 'id="recall-panel"', 'id="ask-panel"', 'id="storage-location"',
       'id="storage-root-form"', 'id="storage-migrate"', 'id="storage-journal"'],
     runtimes: ['id="runtime-settings"', 'id="runtime-list"', 'id="runtime-rescan"', 'id="runtime-register"'],
-    widgets: ['id="widget-settings"', 'data-widget="remember-panel"', 'data-widget="recall-panel"', 'data-widget="ask-panel"'],
   };
   for (const [name, ids] of Object.entries(expected)) {
     const slice = sectionSlice(name, text);

@@ -296,10 +296,6 @@
                       <span class="nav-icon"><img src="/original/assets/icons/heroicons_outline/command-line.svg" alt=""></span>
                       <span>Runtimes</span>
                     </button>
-                    <button type="button" class="settings-nav-item" data-settings-category="widgets" aria-current="false" aria-pressed="false">
-                      <span class="nav-icon"><img src="/original/assets/icons/heroicons_outline/swatch.svg" alt=""></span>
-                      <span>Widgets</span>
-                    </button>
                     </div>
                   </nav>
                   <div class="settings-main">
@@ -318,6 +314,7 @@
                     </section>
                     <section class="settings-section" data-settings-category="cores" aria-labelledby="settings-category-cores-title">
                       <h2 class="settings-section-title" id="settings-category-cores-title">Cores</h2>
+                      <div class="settings-columns">
                       <section class="scope-panel" id="core-settings-content" aria-labelledby="core-preset-heading">
                         <h2 id="core-preset-heading">Core cards</h2>
                         <p class="status">Core cards are sealed so runs and memories stay attributed to the model and settings that produced them. To change settings, clone a card. Archiving retires it from new runs while keeping its history.</p>
@@ -354,23 +351,25 @@
                             <button type="button" id="core-memory-reset" hidden>Reset memory choice for this card</button>
                           </form>
                         </details>
-                        <details>
-                          <summary>Default cores</summary>
-                          <form id="core-assignment-form" class="sidebar-form">
-                            <label for="core-default-conversation">New Workbench conversations</label>
-                            <select id="core-default-conversation"></select>
-                            <label for="core-default-coding">IDE agent</label>
-                            <select id="core-default-coding" aria-describedby="coding-core-note"></select>
-                            <p class="status" id="coding-core-note"></p>
-                          </form>
-                        </details>
                         <p class="error" id="core-preset-error" role="alert"></p>
                       </section>
+                      <section class="scope-panel" aria-labelledby="core-defaults-heading">
+                        <h2 id="core-defaults-heading">Default cores</h2>
+                        <form id="core-assignment-form" class="sidebar-form">
+                          <label for="core-default-conversation">New Workbench conversations</label>
+                          <select id="core-default-conversation"></select>
+                          <label for="core-default-coding">IDE agent</label>
+                          <select id="core-default-coding" aria-describedby="coding-core-note"></select>
+                          <p class="status" id="coding-core-note"></p>
+                        </form>
+                      </section>
+                      </div>
                     </section>
                     <section class="settings-section" data-settings-category="providers" aria-labelledby="settings-category-providers-title">
                       <h2 class="settings-section-title" id="settings-category-providers-title">Providers</h2>
+                      <div class="settings-columns">
                       <section class="scope-panel" id="openai-providers-settings" aria-labelledby="openai-providers-heading">
-                        <h2 id="openai-providers-heading">OpenAI-compatible providers</h2>
+                        <h2 id="openai-providers-heading">Configured providers</h2>
                         <p class="status">OpenRouter and other OpenAI-compatible Chat Completions endpoints. Names, base URLs and keys are stored privately on this computer, outside the core cards. Use a base URL ending in /v1. A core card picks one of these endpoints by name; a card with no endpoint and no CLI is chat-only.</p>
                         <ul id="openai-provider-list" class="runtime-list"></ul>
                         <div class="actions">
@@ -404,23 +403,28 @@
                       <section class="scope-panel" id="provider-templates-settings" aria-labelledby="provider-templates-heading">
                         <h2 id="provider-templates-heading">Provider templates</h2>
                         <p class="status">Reusable base URLs shown in the New core wizard. Built-in templates live in <code>provider-templates.json</code>; templates you save here stay private on this computer. Templates never store API keys.</p>
-                        <ul id="provider-template-list" class="runtime-list"></ul>
-                        <form id="provider-template-form" class="sidebar-form">
-                          <label for="provider-template-name">Template name</label>
-                          <input id="provider-template-name" required maxlength="120" autocomplete="off" spellcheck="false">
-                          <label for="provider-template-url">Base URL</label>
-                          <input id="provider-template-url" required autocomplete="off" spellcheck="false"
-                                 placeholder="https://api.example.com/v1">
-                          <div class="actions">
-                            <button type="submit" id="provider-template-save">Save template</button>
-                          </div>
-                        </form>
+                        <details class="settings-details">
+                          <summary>Template catalogue and a new template</summary>
+                          <ul id="provider-template-list" class="runtime-list"></ul>
+                          <form id="provider-template-form" class="sidebar-form">
+                            <label for="provider-template-name">Template name</label>
+                            <input id="provider-template-name" required maxlength="120" autocomplete="off" spellcheck="false">
+                            <label for="provider-template-url">Base URL</label>
+                            <input id="provider-template-url" required autocomplete="off" spellcheck="false"
+                                   placeholder="https://api.example.com/v1">
+                            <div class="actions">
+                              <button type="submit" id="provider-template-save">Save template</button>
+                            </div>
+                          </form>
+                        </details>
                         <p class="status" id="provider-template-status" role="status"></p>
                         <p class="error" id="provider-template-error" role="alert"></p>
                       </section>
+                      </div>
                     </section>
                     <section class="settings-section" data-settings-category="mycelium" aria-labelledby="settings-category-mycelium-title">
                       <h2 class="settings-section-title" id="settings-category-mycelium-title">Mycelium</h2>
+                      <div class="settings-columns">
                       <section class="scope-panel" id="memory-processing-settings" aria-labelledby="memory-processing-heading">
                         <h2 id="memory-processing-heading">Memory creation</h2>
                         <p class="status">When enabled, a cloud writer or reviewer can receive new exchanges after chat ends. Turning this off stops background model requests and new notes. Chats and existing memories are still available.</p>
@@ -491,11 +495,12 @@
                         <p class="status" id="dreaming-status" role="status"></p>
                         <p class="error" id="dreaming-error" role="alert"></p>
                       </section>
+                      </div>
                     </section>
                     <section class="settings-section" data-settings-category="storage" aria-labelledby="settings-category-storage-title">
                       <h2 class="settings-section-title" id="settings-category-storage-title">Storage</h2>
                     <section class="scope-panel" id="storage-settings" aria-labelledby="storage-heading">
-                      <h2 id="storage-heading">Mycelium &amp; Storage</h2>
+                      <h2 id="storage-heading" class="sr-only">Storage details</h2>
                       <div class="storage-tabs" role="tablist" aria-labelledby="storage-heading">
                         <button type="button" class="storage-tab" id="storage-tab-minds" role="tab" data-storage-tab="minds" aria-controls="storage-panel-minds" aria-selected="true">Mycelia</button>
                         <button type="button" class="storage-tab" id="storage-tab-backups" role="tab" data-storage-tab="backups" aria-controls="storage-panel-backups" aria-selected="false" tabindex="-1">Backups</button>
@@ -503,14 +508,21 @@
                         <button type="button" class="storage-tab" id="storage-tab-memories" role="tab" data-storage-tab="memories" aria-controls="storage-panel-memories" aria-selected="false" tabindex="-1">Memories</button>
                       </div>
                       <div class="storage-panel" id="storage-panel-minds" role="tabpanel" aria-labelledby="storage-tab-minds">
-                        <p class="status" id="storage-roots" role="status"></p>
-                        <p class="status" id="storage-summary" role="status"></p>
-                        <p class="error" id="storage-error" role="alert"></p>
-                        <details class="settings-details">
-                          <summary>Migration and recovery record</summary>
-                          <p id="storage-journal" role="status"></p>
-                        </details>
-                        <ul id="storage-minds" class="runtime-list"></ul>
+                        <div class="settings-columns">
+                        <div>
+                          <p class="status" id="storage-roots" role="status"></p>
+                          <p class="status" id="storage-summary" role="status"></p>
+                          <p class="error" id="storage-error" role="alert"></p>
+                          <ul id="storage-minds" class="runtime-list"></ul>
+                          <details class="settings-details">
+                            <summary>Migration and recovery record</summary>
+                            <p id="storage-journal" role="status"></p>
+                          </details>
+                          <div class="actions">
+                            <button type="button" id="storage-manage-minds">Manage minds</button>
+                            <button type="button" id="storage-reload">Reload</button>
+                          </div>
+                        </div>
                         <div id="storage-location" class="storage-location">
                           <h3>Storage location</h3>
                           <p class="status" id="storage-location-status" role="status"></p>
@@ -536,9 +548,6 @@
                             <ul id="storage-discovery" class="runtime-list"></ul>
                           </details>
                         </div>
-                        <div class="actions">
-                          <button type="button" id="storage-manage-minds">Manage minds</button>
-                          <button type="button" id="storage-reload">Reload</button>
                         </div>
                       </div>
                       <div class="storage-panel" id="storage-panel-backups" role="tabpanel" aria-labelledby="storage-tab-backups" hidden>
@@ -614,113 +623,44 @@
                     </section>
                     <section class="settings-section" data-settings-category="runtimes" aria-labelledby="settings-category-runtimes-title">
                       <h2 class="settings-section-title" id="settings-category-runtimes-title">Runtimes</h2>
-                      <details id="runtime-settings">
-                        <summary>CLI runtimes</summary>
-                        <p class="status">A saved core already chooses its runtime, model and environment. Routing a chat by hand belongs here; the IDE toolbar lists cores only.</p>
-                        <div class="runtime-manual">
-                          <div id="native-runtime-control">
-                            <label for="native-runtime">Runtime</label>
-                            <select id="native-runtime">
-                              <option value="codex">Codex</option>
-                            </select>
+                      <div class="settings-columns" id="runtime-settings">
+                        <section class="scope-panel" aria-labelledby="runtime-installed-heading">
+                          <h2 id="runtime-installed-heading">CLI runtimes</h2>
+                          <p class="status">A saved core already chooses its runtime, model and environment. Routing a chat by hand belongs here; the IDE toolbar lists cores only.</p>
+                          <div class="runtime-manual">
+                            <div id="native-runtime-control">
+                              <label for="native-runtime">Runtime</label>
+                              <select id="native-runtime">
+                                <option value="codex">Codex</option>
+                              </select>
+                            </div>
+                            <div id="native-plan-control" hidden>
+                              <label for="native-plan-model">Codex model</label>
+                              <select id="native-plan-model">
+                                <option value="">Runtime default</option>
+                              </select>
+                            </div>
                           </div>
-                          <div id="native-plan-control" hidden>
-                            <label for="native-plan-model">Codex model</label>
-                            <select id="native-plan-model">
-                              <option value="">Runtime default</option>
-                            </select>
+                          <ul id="runtime-list" class="runtime-list"></ul>
+                          <p id="runtime-settings-status" class="status" role="status"></p>
+                          <p id="runtime-settings-error" class="error" role="alert"></p>
+                          <div class="actions">
+                            <button type="button" id="runtime-rescan">Rescan installed CLIs</button>
                           </div>
-                        </div>
-                        <ul id="runtime-list" class="runtime-list"></ul>
-                        <p id="runtime-settings-status" class="status" role="status"></p>
-                        <p id="runtime-settings-error" class="error" role="alert"></p>
-                        <button type="button" id="runtime-rescan">Rescan installed CLIs</button>
-                        <form id="runtime-register">
-                          <label for="runtime-name">Runtime name</label>
-                          <input id="runtime-name" name="name" required>
-                          <label for="runtime-command">Executable</label>
-                          <input id="runtime-command" name="command" spellcheck="false" required>
-                          <label for="runtime-args">Arguments (one per line)</label>
-                          <textarea id="runtime-args" name="args" rows="3" spellcheck="false"></textarea>
-                          <button type="submit" id="runtime-add">Add custom ACP runtime</button>
-                        </form>
-                      </details>
-                    </section>
-                    <section class="settings-section" data-settings-category="widgets" aria-labelledby="settings-category-widgets-title">
-                      <h2 class="settings-section-title" id="settings-category-widgets-title">Widgets</h2>
-                      <details class="view-settings" id="widget-settings">
-                        <summary>Widgets</summary>
-                        <fieldset data-layout-widget="remember-panel">
-                          <legend>Give it a memory</legend>
-                          <label>
-                            <input type="checkbox" data-widget="remember-panel" checked>
-                            Show
-                          </label>
-                          <label>
-                            Position
-                            <select data-widget-position="remember-panel">
-                              <option value="0">First</option>
-                              <option value="1">Second</option>
-                              <option value="2">Third</option>
-                            </select>
-                          </label>
-                          <label>
-                            Width
-                            <select data-widget-width="remember-panel">
-                              <option value="half">Half</option>
-                              <option value="full">Full</option>
-                            </select>
-                          </label>
-                        </fieldset>
-                        <fieldset data-layout-widget="recall-panel">
-                          <legend>Recall</legend>
-                          <label>
-                            <input type="checkbox" data-widget="recall-panel" checked>
-                            Show
-                          </label>
-                          <label>
-                            Position
-                            <select data-widget-position="recall-panel">
-                              <option value="0">First</option>
-                              <option value="1">Second</option>
-                              <option value="2">Third</option>
-                            </select>
-                          </label>
-                          <label>
-                            Width
-                            <select data-widget-width="recall-panel">
-                              <option value="half">Half</option>
-                              <option value="full">Full</option>
-                            </select>
-                          </label>
-                        </fieldset>
-                        <fieldset data-layout-widget="ask-panel">
-                          <legend>Ask from memory</legend>
-                          <label>
-                            <input type="checkbox" data-widget="ask-panel" checked>
-                            Show
-                          </label>
-                          <label>
-                            Position
-                            <select data-widget-position="ask-panel">
-                              <option value="0">First</option>
-                              <option value="1">Second</option>
-                              <option value="2">Third</option>
-                            </select>
-                          </label>
-                          <label>
-                            Width
-                            <select data-widget-width="ask-panel">
-                              <option value="half">Half</option>
-                              <option value="full">Full</option>
-                            </select>
-                          </label>
-                        </fieldset>
-                        <label>
-                          <input type="checkbox" data-widget="native-activity-widget" checked>
-                          Agent activity
-                        </label>
-                      </details>
+                        </section>
+                        <section class="scope-panel" aria-labelledby="runtime-register-heading">
+                          <h2 id="runtime-register-heading">Register a runtime</h2>
+                          <form id="runtime-register">
+                            <label for="runtime-name">Runtime name</label>
+                            <input id="runtime-name" name="name" required>
+                            <label for="runtime-command">Executable</label>
+                            <input id="runtime-command" name="command" spellcheck="false" required>
+                            <label for="runtime-args">Arguments (one per line)</label>
+                            <textarea id="runtime-args" name="args" rows="3" spellcheck="false"></textarea>
+                            <button type="submit" id="runtime-add">Add custom ACP runtime</button>
+                          </form>
+                        </section>
+                      </div>
                     </section>
                     </div>
                   </div>

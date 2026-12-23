@@ -8,7 +8,7 @@
 // know whether the Memories panel is on screen.
 (() => {
   const KEY = "control-room.settings-category.v1";
-  const CATEGORIES = ["general", "cores", "providers", "mycelium", "storage", "runtimes", "widgets"];
+  const CATEGORIES = ["general", "cores", "providers", "mycelium", "storage", "runtimes"];
   const buttons = Array.from(document.querySelectorAll(".settings-nav-item[data-settings-category]"));
   const sections = Array.from(document.querySelectorAll(".settings-section[data-settings-category]"));
   const main = document.querySelector(".settings-main");

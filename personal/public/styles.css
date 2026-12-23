@@ -54,10 +54,7 @@ button.primary:hover:not(:disabled) { background: #2c75ab; }
 }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 select { display: block; width: 100%; min-width: 0; padding: .55rem .65rem; outline-offset: 3px; border: 1px solid #626d7a; border-radius: .35rem; font: inherit; background: var(--field); color: var(--text); }
-.view-settings { margin-left: auto; background: var(--sidebar); border: 1px solid var(--border); border-radius: .35rem; padding: .45rem .6rem; }
 summary { cursor: pointer; }
-.view-settings label { display: flex; align-items: center; gap: .4rem; margin: .45rem 0 0; }
-.view-settings input { width: auto; }
 .file-list { display: grid; padding: 0; list-style: none; margin: .75rem 0 0; gap: .25rem; }
 .file-list button { width: 100%; text-align: left; overflow-wrap: anywhere; }
 #file-create { margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--border); }
@@ -89,12 +86,6 @@ summary { cursor: pointer; }
 #personal-chat-retry { margin-bottom: .5rem; }
 .ask-panel > form { margin-top: .85rem; }
 
-.view-settings fieldset { min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin: .65rem 0; padding: .45rem .6rem .6rem; border: 1px solid var(--border); border-radius: .3rem; }
-.view-settings legend { padding: 0 .25rem; font-size: .9rem; }
-.view-settings fieldset label { margin: 0; }
-.view-settings fieldset select { width: auto; padding: .2rem .35rem; }
-
-#runtime-settings { margin-top: 1rem; padding-top: .8rem; border-top: 1px solid var(--border); }
 .runtime-list { padding: 0; margin: .55rem 0; list-style: none; color: var(--muted); font-size: .85rem; }
 .runtime-list li { margin: .3rem 0; overflow-wrap: anywhere; }
 #runtime-register { display: grid; gap: .35rem; margin-top: .75rem; }
@@ -103,7 +94,6 @@ summary { cursor: pointer; }
 .native-actions #native-conversations { min-width: 8rem; flex: 1 0 8rem; width: auto; padding: .28rem .45rem; font-size: .85rem; }
 #native-history-error:not(:empty) { padding: 0 .75rem; }
 
-.scope-panel { margin-top: 1rem; padding-top: .8rem; border-top: 1px solid var(--border); }
 .scope-panel > details { margin-top: .65rem; }
 .sidebar-form { display: grid; gap: .28rem; margin-top: .55rem; }
 .sidebar-form label { margin: .22rem 0 0; }
@@ -192,8 +182,6 @@ summary { cursor: pointer; }
 #mind-settings > #settings-heading { margin: .9rem 1.3rem .35rem; }
 #mind-settings > #mind-setup-warning { margin: 0 1.3rem .35rem; }
 #mind-settings > #mind-setup-warning:empty { display: none; }
-#settings-view #runtime-settings { max-width: 36rem; }
-.view-settings { margin: 1rem 0 0; }
 #start-mind-content { width: min(100%, 34rem); }
 body[data-has-mind="false"] #main-container { padding: clamp(2rem, 10vh, 6rem) max(1.25rem, calc((100vw - 30rem) / 2)); }
 body[data-has-mind="false"] #mind-setup-heading { margin-bottom: 1.25rem; }
@@ -520,10 +508,19 @@ form.drop-target { outline: 2px dashed var(--accent); outline-offset: -3px; }
 /* The Settings surface reuses the original Workbench design system for its
    columns (original/styles.css: .settings-layout, .settings-nav,
    .settings-nav-item, .settings-main, .settings-content, .settings-section and
-   the 700px one-column query). This file only resets the nav buttons, which the
-   original stylesheet styles as plain rows, and sizes the category title. */
+   the 700px one-column query). This file resets the nav buttons, which the
+   original stylesheet styles as plain rows, sizes the category title, and gives
+   each category a fluid body that can hold two independent subsections. */
 button.settings-nav-item { width: 100%; font-family: inherit; text-align: left; }
 button.settings-nav-item:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+
+/* The original caps the body at 720px, which leaves a wide window half empty. */
+#settings-view .settings-content {
+  max-width: 87.5rem;
+  padding: 1.4rem clamp(1rem, 2.5vw, 2.5rem) 2rem;
+}
+/* original/styles.css also caps each category card at 520px. */
+#settings-view .settings-section { max-width: none; }
 
 .settings-section-title {
   margin: 0 0 .9rem;
@@ -532,9 +529,21 @@ button.settings-nav-item:focus-visible { outline: 2px solid var(--blue); outline
   border-bottom: 1px solid var(--border);
   padding-bottom: .4rem;
 }
+/* A category body may hold two independent subsections side by side. They carry
+   no separator of their own: the category title already divides the page. */
+.settings-columns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.25rem 2.25rem;
+  align-items: start;
+}
+@media (max-width: 62rem) {
+  .settings-columns { grid-template-columns: minmax(0, 1fr); }
+}
+.settings-columns .storage-location { margin-top: 0; }
 /* Per-category subsections (existing section.scope-panel blocks, group headings). */
-.settings-section h3,
-.settings-section .scope-panel h2 { font-size: .95rem; margin-top: 0; }
+.settings-section h3 { font-size: .95rem; margin-top: 0; }
+.settings-section .scope-panel > h2 { font-size: 1rem; margin-top: 0; color: var(--text); }
 .settings-section .sidebar-form { max-width: 34rem; }
 .settings-section .actions { margin-top: .7rem; }
 .settings-section .status { color: var(--muted); }
