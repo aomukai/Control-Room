@@ -240,7 +240,7 @@ class RuntimeBase(Base):
         self.runtime = Runtime(self.tmp.name, conversations=self.store)
         self.runtime._sealed_checkpoint = lambda session, workspace, read=False: "body"
         self.runtime._run = lambda *args, **kwargs: None  # start() must not spawn a process
-        self.runtime._recall_access = lambda *args: (True, None, None)
+        self.runtime._recall_enabled = lambda *args: True
         self.runtime.continuation = self.continue_turn
         with self.runtime._conversation_db() as db:
             self.runtime._initialize_db(db)
@@ -250,7 +250,7 @@ class RuntimeBase(Base):
     def session(self, turn_id, *, prose=True, **fields):
         turn = _Session(turn_id, self.scope, "ws", self.workspace_path, self.chat, None)
         turn.status, turn.rollover_enabled, turn.rollover_saved = "completed", True, True
-        turn.resume = {"runtime_id": "codex", "provider": "configured", "memory_grant": None}
+        turn.resume = {"runtime_id": "codex", "provider": "configured"}
         if prose:
             turn.remember_message("answer", "the reply")  # the agent's captured answer
         for key, value in fields.items():
@@ -285,9 +285,9 @@ class RuntimeBase(Base):
         self.finish(turn)
         return turn
 
-    def continue_turn(self, session, memory_grant=None):
+    def continue_turn(self, session):
         """Stand in for AgentRuntimes.continue_turn: a new live successor turn."""
-        self.started.append((session.id, memory_grant))
+        self.started.append(session.id)
         successor = _Session(uuid.uuid4().hex, self.scope, "ws", self.workspace_path, self.chat, None)
         successor.status, successor.predecessor = "running", session.id
         self.runtime._sessions[successor.id] = successor
@@ -367,7 +367,7 @@ class DecisionPauseTest(RuntimeBase):
         self.store.seed(self.chat, turn.id, state="running")
         self.finish(turn)
         self.assertEqual(self.settle_continuation(turn), "started")
-        self.assertEqual(self.started, [(turn.id, None)])
+        self.assertEqual(self.started, [turn.id])
         self.assertEqual(self.turn(turn.id)["continuation"]["state"], "started")
         self.assertIsNone(self.turn(turn.id)["pendingDecision"])
         self.assertIsNone(self.store.decision(self.scope, turn.id))
@@ -431,7 +431,7 @@ class RestartResolutionTest(RuntimeBase):
         runtime = Runtime(self.tmp.name, conversations=self.store)
         runtime._sealed_checkpoint = lambda session, workspace, read=False: "body"
         runtime._run = lambda *args, **kwargs: None
-        runtime._recall_access = lambda *args: (True, None, None)
+        runtime._recall_enabled = lambda *args: True
         return runtime
 
     def handler(self, runtime):
@@ -440,9 +440,8 @@ class RestartResolutionTest(RuntimeBase):
             library=self.store.library, conversations=self.store,
             agents=SimpleNamespace(
                 owns=lambda scope, session_id: None,  # no live session survives
-                answer_decision=lambda scope, session_id, decision_id, answer, memory_grant=None:
-                    runtime.answer_decision(scope, session_id, decision_id, answer,
-                                            memory_grant=memory_grant)))
+                answer_decision=lambda scope, session_id, decision_id, answer:
+                    runtime.answer_decision(scope, session_id, decision_id, answer)))
         handler.json = Mock()
         handler.command = "POST"
         handler.body = lambda *args, **kwargs: {"decisionId": decision_id(self.chat, self.paused.id),
@@ -556,7 +555,7 @@ class _InertRegistry(AgentRuntimes):
         runtime._sealed_checkpoint = (lambda session, workspace, read=False:
                                       self.verified.append((session.id, read, session.ripcord_digest))
                                       or "body")
-        runtime._recall_access = lambda *args: (True, None, None)
+        runtime._recall_enabled = lambda *args: True
         return runtime
 
     def _agent_runtime(self, config):

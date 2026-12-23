@@ -36,16 +36,13 @@ class RecallTools:
         for tool in TOOLS
     ]
 
-    def __init__(self, library, scope, on_recall, *, permitted=None, recent=None):
+    def __init__(self, library, scope, on_recall, *, recent=None):
         self.recent = recent
         self.library = library
         self.scope = scope
         self.on_recall = on_recall
-        self.permitted = permitted
 
     def call(self, name, arguments):
-        if self.permitted is not None and not self.permitted():
-            raise ValueError("Memory access has been turned off.")
         if not isinstance(arguments, dict):
             raise ValueError("Invalid memory tool arguments.")
         if name == "recall" and set(arguments) == {"query"}:
@@ -59,8 +56,6 @@ class RecallTools:
             key = clean_text(arguments["id"], label="Memory ID", max_bytes=128)
             item = self.library.inspect(self.scope, key)
             message = item.get('message')
-            if message and self.permitted is not None and not self.permitted():
-                raise ValueError('Memory access has been turned off.')
             if message:
                 # The complete message already contains the requested fragment.
                 item = {k: v for k, v in item.items() if k != 'text'}

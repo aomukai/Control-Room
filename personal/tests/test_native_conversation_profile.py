@@ -109,7 +109,7 @@ class RuntimeConversations(RuntimeBase):
         """A live conversation checkpoint that stopped for the user."""
         turn = _Session(turn_id, self.scope, workspace, self.workspace_path, chat, None)
         turn.status, turn.rollover_enabled, turn.rollover_saved = "completed", True, True
-        turn.resume = {"runtime_id": "codex", "provider": "configured", "memory_grant": None,
+        turn.resume = {"runtime_id": "codex", "provider": "configured",
                        "profile": profile, **(resume or {})}
         self.runtime._sessions[turn.id] = turn
         self.store.seed(chat, turn.id, state="running")
@@ -122,7 +122,7 @@ class RuntimeConversations(RuntimeBase):
         runtime = type(self.runtime)(self.tmp.name, conversations=self.store)
         runtime._sealed_checkpoint = lambda session, workspace, read=False: "body"
         runtime._run = lambda *args, **kwargs: None
-        runtime._recall_access = lambda *args: (True, None, None)
+        runtime._recall_enabled = lambda *args: True
         return runtime
 
 
@@ -483,7 +483,7 @@ class GrantRevalidationTest(RuntimeConversations):
         """A live host-owned checkpoint that did not stop for the user."""
         turn = _Session(turn_id, self.scope, "ws", self.workspace_path, chat, None)
         turn.status, turn.rollover_enabled, turn.rollover_saved = "completed", True, True
-        turn.resume = {"runtime_id": "codex", "provider": "configured", "memory_grant": None,
+        turn.resume = {"runtime_id": "codex", "provider": "configured",
                        "profile": CONVERSATION_PROFILE}
         self.runtime._sessions[turn.id] = turn
         self.store.seed(chat, turn.id, state="running")

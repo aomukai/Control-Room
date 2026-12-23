@@ -1014,13 +1014,10 @@ class Conversations:
                 return self.read(scope, chat)
             core, plan_model, preset = self.plan_selection(request)
             preset_id = preset["id"] if preset else None
-            permitted = lambda: self.library.memory_access.allowed(
-                "openai", request.get("memoryGrant"), card_id=preset_id
-            )
             if db.execute("SELECT 1 FROM turns WHERE chat=? AND state='running'", (chat,)).fetchone():
                 raise FileExistsError("This conversation is still answering the previous turn.")
             at = now()
-            share_memory = identity is not None and permitted()
+            share_memory = identity is not None
             db.execute("INSERT INTO turns(id,chat,created,question,core,state,capture) VALUES(?,?,?,?,?,'running',?)",
                        (key, chat, at, prompt, core, remember))
             self.record_provenance(db, scope, chat, key, "plan", identity, core=core, runtime="chatgpt-plan",
@@ -1030,12 +1027,11 @@ class Conversations:
                                    openaiRecall=share_memory if identity is not None else None)
         try:
             options = {}
-            share_memory = share_memory and permitted()
             if share_memory:
                 from recall_tools import RecallTools
 
                 options["recall"] = RecallTools(
-                    self.library, scope, permitted=permitted,
+                    self.library, scope,
                     on_recall=lambda ids, tool: self.record_recall(scope, chat, key, ids, via=tool),
                 )
             token, account = self.plan.credentials_for_model(plan_model)
@@ -1604,7 +1600,7 @@ def route(handler, target):
         result = service.create(scope, handler.body(("title",))["title"])
     elif handler.command == "POST" and action == "turns":
         result = service.send(scope, chat, handler.body(
-            ("question", "id"), ("core", "capture", "identityId", "presetId", "memoryGrant")
+            ("question", "id"), ("core", "capture", "identityId", "presetId")
         ))
     elif handler.command == "POST" and action == "retry":
         handler.body()

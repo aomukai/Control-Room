@@ -62,19 +62,8 @@ class NativeWorkbench(TestCase):
             self.assertFalse(any("[Continuation]" in row[0] or "[New session]" in row[0]
                                  for row in db.execute("SELECT body FROM outbox")))
 
-    @patch("simple_chat.chat_completion_message")
-    def test_denied_endpoint_never_receives_recalled_data(self, model):
-        model.side_effect = [{"tool_calls":[{"id":"one", "function":{"name":"recall_memories",
-                             "arguments":'{"query":""}'}}]}, {"content":"ok"}]
-        with patch.object(self.library, "memories") as lookup:
-            self.s.turn(self.scope, {"presetId": self.card["id"], "question":"hello"}, allowed=lambda card: False)
-        lookup.assert_not_called()
-        self.assertIsNone(model.call_args.kwargs["tools"])
-        self.assertIn("disabled", model.call_args.args[3][-1]["content"])
-
     def test_subscription(self):
         self.card.update(provider="chatgpt-plan",endpoint=None,cli="codex")
-        self.library.memory_access.choose(self.card["id"],"openai","allow",True)
         self.plan._request = Mock(side_effect=[stream(ANSWER),stream(tool(name="recall",arguments='{"query":""}',namespace="mind_memory")),stream(ANSWER)])
         first = self.send("remember amethyst")
         self.send("what colour?",first["conversationId"])

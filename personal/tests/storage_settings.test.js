@@ -477,32 +477,70 @@ test('an expired record never resumes and reports the failure that ended it', as
     'The destination is not writable. Restart with: systemctl --user start control-room');
 });
 
-test('selecting Memories directly releases the preceding temporary card grant', async () => {
-  const ctx = fixture();
-  const listeners = new Map();
-  ctx.document.addEventListener = (name, fn) => listeners.set(name, fn);
-  ctx.document.dispatchEvent = event => listeners.get(event.type)?.(event);
-  ctx.queueMicrotask = queueMicrotask;
-  ctx.show = (id, text) => { ctx.element(id).textContent = text; };
-  ctx.mode = 'settings-view';
-  const route = {presetId: 'sample-card'};
-  ctx.window.nativeMemoryDestination = () => route;
-  ctx.window.memorySurfaceActive = () => ctx.window.storagePanelActive('memories');
-  const dialog = ctx.element('memory-access-dialog');
-  dialog.showModal = () => queueMicrotask(() => {
-    dialog.returnValue = 'allow';
-    dialog.emit('close');
-  });
-  ctx.responses['/api/storage'] = {body: STORAGE};
-  ctx.responses['/api/memory-access/check'] = {body: {destination:'cloud'}};
-  ctx.responses['/api/memory-access/choose'] = {body: {grant:'disposable'}};
+const loadMemoryAccess = (ctx) => {
   vm.runInContext(require('node:fs').readFileSync(`${__dirname}/../public/memory-access.js`, 'utf8'), ctx);
-  ctx.window.selectStoragePanel('backups');
+};
+
+test('a non-local destination shows the informational notice with its details', async () => {
+  const ctx = fixture();
+  ctx.responses['/api/memory-access/check'] = {
+    body: { local: false, muted: false, label: 'OpenAI', endpoint: 'https://api.openai.com/v1', model: 'gpt-4o', destination: 'cloud' },
+  };
+  loadMemoryAccess(ctx);
+  const route = { presetId: 'sample-card' };
+  assert.equal(ctx.window.memoryNoticeFor(route), null);
+  ctx.window.showMemoryNotice(route);
   await flush();
-  await ctx.window.authorizeMemoryDestination(route);
-  assert.equal(ctx.window.memoryGrantFor(route), 'disposable');
-  ctx.window.selectStoragePanel('memories');
+  assert.equal(ctx.element('memory-access-notice').hidden, false);
+  assert.equal(ctx.element('memory-access-provider').textContent, 'OpenAI');
+  assert.equal(ctx.element('memory-access-model').textContent, 'gpt-4o');
+  assert.equal(ctx.element('memory-access-endpoint').textContent, 'https://api.openai.com/v1');
+  assert.match(ctx.element('memory-access-leaves').textContent, /leave this computer/i);
+  // Read back in this realm: the getter builds its object inside the vm context.
+  assert.deepEqual({ ...ctx.window.memoryNoticeFor(route) }, {
+    applies: true, local: false, muted: false, label: 'OpenAI',
+    endpoint: 'https://api.openai.com/v1', model: 'gpt-4o', destination: 'cloud', showing: true,
+  });
+});
+
+test('local lookups keep the notice hidden and are reported by the getter', async () => {
+  const ctx = fixture();
+  ctx.responses['/api/memory-access/check'] = { body: { local: true, muted: false } };
+  loadMemoryAccess(ctx);
+  const route = { presetId: 'card' };
+  ctx.window.showMemoryNotice(route);
   await flush();
-  assert.equal(ctx.window.memoryGrantFor(route), undefined);
-  assert.equal(ctx.requests.filter(call => call.url === '/api/memory-access/release').length, 1);
+  assert.equal(ctx.element('memory-access-notice').hidden, true);
+  assert.equal(ctx.window.memoryNoticeFor(route).applies, false);
+  assert.equal(ctx.window.memoryNoticeFor(route).local, true);
+});
+
+test('dismiss hides the notice without blocking the caller', async () => {
+  const ctx = fixture();
+  ctx.responses['/api/memory-access/check'] = { body: { local: false, muted: false, label: 'OpenAI' } };
+  loadMemoryAccess(ctx);
+  const route = { presetId: 'sample-card' };
+  ctx.window.showMemoryNotice(route);
+  await flush();
+  assert.equal(ctx.element('memory-access-notice').hidden, false);
+  ctx.element('memory-access-dismiss').emit('click');
+  assert.equal(ctx.element('memory-access-notice').hidden, true);
+  assert.equal(ctx.window.memoryNoticeFor(route).applies, true);
+});
+
+test('the mute checkbox posts the card preference and keeps the notice hidden', async () => {
+  const ctx = fixture();
+  ctx.responses['/api/memory-access/check'] = { body: { local: false, muted: false, label: 'OpenAI' } };
+  ctx.responses['/api/memory-access/mute'] = { body: {} };
+  loadMemoryAccess(ctx);
+  const route = { presetId: 'sample-card' };
+  ctx.window.showMemoryNotice(route);
+  await flush();
+  assert.equal(ctx.element('memory-access-mute-row').hidden, false);
+  ctx.element('memory-access-mute').emit('change', { target: { checked: true } });
+  await flush();
+  assert.equal(ctx.element('memory-access-notice').hidden, true);
+  assert.equal(ctx.window.memoryNoticeFor(route).muted, true);
+  const mute = ctx.requests.find((call) => call.url === '/api/memory-access/mute');
+  assert.equal(mute.options.body.presetId, 'sample-card');
 });

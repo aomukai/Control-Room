@@ -476,46 +476,6 @@ def _bun_script_launch(command):
 
 
 
-def _delegate_recall_denied(config, presets, access):
-    """Model selectors of delegated cards that have no memory-access allow.
-
-    A bound delegate's subagents run inside the parent's session and would
-    inherit the parent's recall tool. Only a delegate card whose own memory
-    access is explicitly allowed keeps that inherited recall; an explicit deny
-    -- or no decision at all -- turns it off for that delegate's models. An
-    unevaluable delegate stays denied.
-    """
-    from omp_catalog import delegate_provider_id
-    bindings = config.get("delegations") or {}
-    agents = getattr(presets, "agents", None)
-    parent_id = config.get("cardId")
-    denied = set()
-    for binding in bindings.values():
-        if not isinstance(binding, dict):
-            continue
-        endpoint, model = binding.get("endpoint"), binding.get("model")
-        if not isinstance(endpoint, str) or not isinstance(model, str) or not model:
-            continue
-        card_id = binding.get("delegateId")
-        if isinstance(card_id, str) and card_id == parent_id:
-            continue
-        allowed = False
-        try:
-            card = presets.lookup(card_id) if presets is not None else None
-            agent = agents.card_runtime(card, required=False) if (card and agents is not None) else None
-            destination = agent.memory_destination("configured") if agent is not None else None
-            if destination is None:
-                allowed = agent is not None  # a local-only card needs no sharing consent
-            else:
-                allowed = bool(destination[0]) and bool(access is not None
-                              and access.allowed(destination[0], None, card_id=card_id))
-        except (AttributeError, KeyError, TypeError, ValueError, RuntimeError):
-            allowed = False
-        if not allowed:
-            denied.add(f"{delegate_provider_id(endpoint, card_id)}/{model}")
-    return sorted(denied)
-
-
 class _OmpUsage:
     """ACP can emit usage only at agent_end. Sample the active root session,
     never a subagent or another conversation. Ignore incomplete JSONL writes."""
@@ -816,8 +776,7 @@ class ACPRuntime(Runtime):
         if self.config.get("subscription"):
             from plan_proxy import PlanProxy
             from omp_catalog import KEY_ENV
-            proxy = PlanProxy(session.plan_token, session.model,
-                              permitted=session.recall_permission if session.recall_enabled else None)
+            proxy = PlanProxy(session.plan_token, session.model)
             session.plan_proxy, session.plan_token = proxy, None
             env[KEY_ENV] = proxy.capability
             catalog = OmpCatalog([], session.plan_profile.name)
@@ -863,11 +822,6 @@ class ACPRuntime(Runtime):
                     settings += [(Path(__file__).with_name("ripcord_skill.md"), "/profile/.omp/agent/skills/ripcord/SKILL.md"),
                                  (Path(__file__).with_name("ripcord.py"), "/runtime/ripcord.py")]
                 env["CONTROL_ROOM_RECALL_URL"] = session.recall_server.url
-                denied = _delegate_recall_denied(
-                    self.config, getattr(self._conversations, "presets", None),
-                    getattr(self._conversations.library, "memory_access", None))
-                if denied:
-                    env["CONTROL_ROOM_RECALL_DENIED"] = json.dumps(denied)
             else:
                 settings.append((Path(__file__).with_name("recall_stdio.py"), "/runtime/recall_stdio.py"))
         bun_launch = _bun_script_launch(command)
@@ -1506,7 +1460,7 @@ class OmpWorkbenchRuntime(ACPRuntime):
         return {"_meta": {"controlRoomHistory": history}} if history else {}
 
     def _migrate(self, scope, desired, options):
-        keys = ("provider", "model", "identity", "core_preset", "effort", "memory_grant")
+        keys = ("provider", "model", "identity", "core_preset", "effort")
         selected = {key: options.get(key) for key in keys}
         selected["provider"] = selected["provider"] or "configured"
         if desired and self._database.is_file():
@@ -1521,8 +1475,8 @@ class OmpWorkbenchRuntime(ACPRuntime):
                if not row["activeSessionId"] and (desired is None or row["id"] == desired)]
         if not ids:
             return
-        _, destination, _ = self._recall_access(selected["identity"], selected["provider"],
-                                                 selected["core_preset"], selected["memory_grant"])
+        destination = self._recall_destination(selected["identity"], selected["provider"],
+                                               selected["core_preset"])
         card = selected["core_preset"]
         route = self._route_key(selected["provider"], selected["model"], identity=selected["identity"],
                                 effort=selected["effort"], recall_destination=destination,
@@ -1798,7 +1752,7 @@ class AgentRuntimes:
             return agent.memory_destination(provider)
 
     def history(self, runtime_id, scope, workspace, path, *, provider="configured", model=None,
-                identity=None, core_preset=None, effort=None, memory_grant=None):
+                identity=None, core_preset=None, effort=None):
         with self.lock:
             self._refresh()
             agent = self._workspace_agent(runtime_id, workspace, path, core_preset) or self.items.get(runtime_id)
@@ -1806,8 +1760,7 @@ class AgentRuntimes:
                 raise ValueError("Choose an available agent runtime.")
             agent = self._transport(agent, workspace, path)
             return agent.saved_chats(scope, workspace, path, provider=provider, model=model,
-                                     identity=identity, core_preset=core_preset, effort=effort,
-                                     memory_grant=memory_grant)
+                                     identity=identity, core_preset=core_preset, effort=effort)
 
     def start(self, runtime_id, scope, workspace, path, conversation, question, memories, **options):
         with self.lock:
@@ -1837,7 +1790,7 @@ class AgentRuntimes:
                 scope, workspace, path, conversation, question, memories, **options
             )
 
-    def continue_turn(self, session, memory_grant=None):
+    def continue_turn(self, session):
         """Start the host-owned continuation of a saved checkpoint.
 
         Replays the finished turn's own binding through the same entry point as
@@ -1847,8 +1800,6 @@ class AgentRuntimes:
         it owns, not a competing external one, so the single-starter guard lets
         it through."""
         options = dict(session.resume)
-        if memory_grant is not None:
-            options["memory_grant"] = memory_grant
         return self.start(options.pop("runtime_id"), session.mycelium, session.workspace, session.path,
                           session.conversation, CONTINUATION_QUESTION, [], resume_from=session.id,
                           rollover=True, own_continuation=True, **options)
@@ -1915,7 +1866,7 @@ class AgentRuntimes:
                             })
             return found
 
-    def answer_decision(self, scope, turn, decision_id, answer, *, memory_grant=None):
+    def answer_decision(self, scope, turn, decision_id, answer):
         """Answer a paused checkpoint whether or not its turn still lives.
 
         A live runtime answers from its own session. After a restart only the
@@ -1924,7 +1875,7 @@ class AgentRuntimes:
         snapshot's binding — no browser state is needed."""
         runtime = self.owns(scope, turn)
         if runtime is not None:
-            return runtime.answer_decision(scope, turn, decision_id, answer, memory_grant=memory_grant)
+            return runtime.answer_decision(scope, turn, decision_id, answer)
         decision = self.conversations.decision(scope, turn)
         if decision is None or decision["id"] != decision_id:
             raise InputError("Unknown or stale decision for this checkpoint.")
@@ -1954,7 +1905,7 @@ class AgentRuntimes:
                     raise InputError("The runtime that started this checkpoint is no longer available. "
                                      "Cancel the decision, or start a new turn.")
             runtime = agent if scopeless else self._transport(agent, workspace, path)
-        return runtime.answer_decision(scope, turn, decision_id, answer, memory_grant=memory_grant)
+        return runtime.answer_decision(scope, turn, decision_id, answer)
 
     def for_turn(self, scope, session_id):
         runtime = self.owns(scope, session_id)

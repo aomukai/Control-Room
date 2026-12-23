@@ -799,7 +799,7 @@ window.addEventListener("beforeunload", () => saveFloatingCardChat());
 
 // Click outside hides the panel without ending the session. Clicks on a card
 // (inside #agent-list) and inside modal dialogs are excluded so switching cards
-// and the memory-access prompt do not dismiss it.
+// and opening a dialog do not dismiss it.
 document.addEventListener("mousedown", (event) => {
   if (!cardChatOpen) return;
   const panel = element("card-chat-panel");

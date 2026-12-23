@@ -131,7 +131,6 @@ async function loadNativeRuntimes(body, { refresh = false } = {}) {
   try {
     const { runtimes } = await request(refresh && !body ? "/api/ide-runtimes?refresh=1" : "/api/ide-runtimes", { body });
     runtimeOptions = runtimes;
-    await window.revalidateMemoryDestinationGrants();
     renderRuntimeRegistry();
     document.dispatchEvent(new CustomEvent("core-catalog-change"));
     renderNativeProviderControls();
@@ -395,7 +394,7 @@ function adoptContinued(view, state, sessionId) {
     speaker: view.mindName, created: new Date(state.startedAt).toISOString() });
   // Arm this turn so its own checkpoint is followed the same way.
   view.rolloverJob = view.rollover && view.supportsRollover && mode === "files-view"
-    ? { controller: new AbortController(), grant: bindingBody(view).memoryGrant,
+    ? { controller: new AbortController(),
       conversationId: state.conversationId, turnId: sessionId } : null;
   storeNativeState(view.key, state);
   renderNativeScope();
@@ -411,16 +410,14 @@ element("native-resume-checkpoint").addEventListener("click", async () => {
   cancelRollover(view);
   const route = nativeMemoryRoute(view);
   const valid = () => nativeView === view && currentConversation() === state;
-  const job = { controller: new AbortController(), grant: null, checkpoint: true, resume: true,
+  const job = { controller: new AbortController(), checkpoint: true, resume: true,
     waiting: true, conversationId: state.conversationId, turnId };
   view.rolloverJob = job;
-  const choice = await window.authorizeMemoryDestination(route, valid);
-  if (!valid() || view.rolloverJob !== job || !choice.accepted) return cancelRollover(view);
-  window.activateMemoryDestination(route);
+  window.showMemoryNotice(route);
+  if (!valid() || view.rolloverJob !== job) return cancelRollover(view);
   state.error = "";
   state.sessionId = turnId;
   state.status = "completed";
-  job.grant = window.memoryGrantFor(route);
   job.waiting = false;
   finishRollover(view, state);
   refreshNativeControls(state);
@@ -443,7 +440,6 @@ function finishRollover(view, state) {
       const result = await request(`${view.base}/${encodeURIComponent(job.turnId)}/rollover`, {
         body: {
           workspaceId: view.workspaceId, resume: Boolean(job.resume),
-          memoryGrant: job.resume ? job.grant : undefined,
         },
         signal: job.controller.signal,
       });
@@ -559,8 +555,6 @@ function nativeMemoryRoute(view) {
     : { runtimeId: view.runtimeId, provider: view.model ? "chatgpt-plan" : "configured" };
 }
 
-window.nativeMemoryDestination = () => nativeMemoryRoute(nativeView);
-
 function bindingBody(view) {
   return {
     workspaceId: view.workspaceId,
@@ -571,7 +565,6 @@ function bindingBody(view) {
     ...view.cardRoute,
     presetId: view.presetId,
     identityId: view.identityId,
-    memoryGrant: window.memoryGrantFor(nativeMemoryRoute(view)),
   };
 }
 
@@ -1706,20 +1699,14 @@ async function startNativeTurn(view, previous, question, { editorContext, fresh 
     const route = nativeMemoryRoute(view);
     const valid = () => nativeView === view && currentConversation() === previous
       && (mode === "files-view" || (mode === "chat-workbench" && workbenchAgent === "codex"));
-    const choice = await window.authorizeMemoryDestination(route, valid);
-    if (!valid() || !choice.accepted) {
-      if (valid() && choice.remembered) {
-        previous.error = "Memory lookups were canceled for this card. Reset its choice in Manage core cards to change it.";
-      }
-      return;
-    }
-    window.activateMemoryDestination(route);
+    window.showMemoryNotice(route);
+    if (!valid()) return;
     if (!queued) element("native-context-kind").value = "none";
     cancelRollover(view);
     const rollover = Boolean(view.rollover && view.supportsRollover);
     const binding = bindingBody(view);
     const job = rollover && mode === "files-view"
-      ? { controller: new AbortController(), grant: binding.memoryGrant } : null;
+      ? { controller: new AbortController() } : null;
     view.rolloverJob = job;
     const { conversationId, sessionId } = await request(`${view.base}/start`, {
       body: {
@@ -1831,7 +1818,7 @@ setInterval(refreshNativeFeeds, 10000);
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) refreshNativeFeeds();
 });
-async function selectManualNativeRoute(runtimeId, model) {
+function selectManualNativeRoute(runtimeId, model) {
   if (!runtimeId) return;
   const scope = nativeView;
   const serial = ++runtimeSelection;
@@ -1841,23 +1828,18 @@ async function selectManualNativeRoute(runtimeId, model) {
   const route = { runtimeId, provider: model ? "chatgpt-plan" : "configured" };
   renderNativeProviderControls();
   show("native-error");
+  window.showMemoryNotice(route);
+  if (!stillCurrent()) return;
+  window.clearCorePreset?.(surface);
+  runtimeChoices[surface] = runtimeId;
+  modelChoices[surface] = model;
   try {
-    const choice = await window.authorizeMemoryDestination(route, stillCurrent);
-    if (!stillCurrent() || !choice.accepted) return;
-    window.clearCorePreset?.(surface);
-    runtimeChoices[surface] = runtimeId;
-    modelChoices[surface] = model;
-    try {
-      sessionStorage.setItem(`control-room.runtime.${surface}`, runtimeId);
-    } catch {
-      // Keep the selection in this page.
-    }
-    window.activateMemoryDestination(route);
-    renderNativeProviderControls();
-    changeNativeScope();
-  } catch (error) {
-    if (stillCurrent()) show("native-error", error.message);
+    sessionStorage.setItem(`control-room.runtime.${surface}`, runtimeId);
+  } catch {
+    // Keep the selection in this page.
   }
+  renderNativeProviderControls();
+  changeNativeScope();
 }
 
 element("native-runtime").addEventListener("change", (event) => {

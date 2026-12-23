@@ -882,40 +882,45 @@ class Handler(BaseHTTPRequestHandler):
                 raise InputError(str(error)) from error
         return destination
 
+    def _memory_notice_detail(self, route, card_id):
+        """Display-only endpoint and model for the memory notice, never a key."""
+        model = route.get("model") if isinstance(route.get("model"), str) else None
+        endpoint = None
+        from acp_runtime import omp_card
+        try:
+            if card_id and omp_card(route):
+                endpoint = self.server.agents.card_runtime(route, required=False).config.get("endpoint")
+            elif route.get("provider", "configured") == "openai-compatible":
+                endpoint = self.server.openai_providers.agent_snapshot(route.get("runtimeId"))[0].get("baseUrl")
+        except (InputError, ValueError, KeyError, AttributeError):
+            endpoint = None
+        return (endpoint or None), model
+
     def memory_access(self, action):
         access = self.server.library.memory_access
-        if action == "release":
-            access.release(self.body(("grant",))["grant"])
-            self.json(200, {})
-            return
         if action == "forget":
             card = self.server.presets.get(self.body(("presetId",))["presetId"])
             access.forget(card["id"])
             self.json(200, {})
             return
-        if action not in ("check", "choose"):
+        if action not in ("check", "mute"):
             raise KeyError(action)
-        data = self.body(("decision", "remember", "destination") if action == "choose" else (),
-                         ("presetId", "runtimeId", "provider"))
+        data = self.body(("presetId",) if action == "mute" else (), ("presetId", "runtimeId", "provider"))
         card_id = data.get("presetId")
-        if card_id is not None:
-            route = self.server.presets.get(card_id)
-        else:
-            route = data
+        route = self.server.presets.get(card_id) if card_id is not None else data
         destination = self._memory_destination(route, card_id)
-        if action == "choose" and (destination is None or data["destination"] != destination[0]):
-            raise InputError("The destination changed. Select this core again to review the new destination.")
+        endpoint, model = self._memory_notice_detail(route, card_id)
         if destination is None:
-            self.json(200, {"local": True, "label": None, "decision": None})
+            self.json(200, {"local": True, "label": None, "endpoint": None, "model": model,
+                            "destination": None, "muted": False})
             return
         key, label = destination
-        result = {"local": False, "label": label, "destination": key}
-        if action == "choose":
-            if self.server.library.personal_ai() is None:
-                raise InputError("Start your mind before choosing memory access.")
-            result["grant"] = access.choose(card_id, key, data["decision"], data["remember"])
-        result["decision"] = access.remembered(card_id, key)
-        self.json(200, result)
+        if action == "mute":
+            if card_id is None:
+                raise InputError("Save a core card to stop reminding you about it.")
+            access.remember(card_id, key)
+        self.json(200, {"local": False, "label": label, "endpoint": endpoint, "model": model,
+                        "destination": key, "muted": access.muted(card_id, key)})
 
     def core_reference(self, data):
         """The registry core a turn names, resolved and verified where it lives.
@@ -964,7 +969,7 @@ class Handler(BaseHTTPRequestHandler):
             elif runtime == "chatgpt-plan-omp" and provider == "chatgpt-plan":
                 agent = getattr(self.server, "agents").card_runtime(preset)
                 return agent._runtime_id, dict(provider=provider, model=model, effort=effort, identity=identity,
-                                               core_preset=preset, memory_grant=data.get("memoryGrant"))
+                                               core_preset=preset)
             elif provider == "openai-compatible":
                 agent = self.server.agents.card_runtime(preset)
                 runtime, provider, model = agent._runtime_id, "configured", None
@@ -972,8 +977,7 @@ class Handler(BaseHTTPRequestHandler):
             raise InputError("Use Workbench plan chat for this core preset.")
         if runtime != "codex" and (provider != "configured" or model is not None or effort is not None):
             raise InputError("This CLI uses the provider and model in its own configuration.")
-        return runtime, dict(provider=provider, model=model, effort=effort, identity=identity, core_preset=preset,
-                             memory_grant=data.get("memoryGrant"))
+        return runtime, dict(provider=provider, model=model, effort=effort, identity=identity, core_preset=preset)
 
     def lifecycle(self, match, target):
         mycelium_id = match[1]
@@ -1016,7 +1020,7 @@ class Handler(BaseHTTPRequestHandler):
         mycelium_id, action, session_id, operation = match.groups()
         self.server.library.require_personal(mycelium_id)
         if action in ("history", "start") and self.command == "POST":
-            options = ("runtimeId", "provider", "model", "effort", "presetId", "identityId", "memoryGrant",
+            options = ("runtimeId", "provider", "model", "effort", "presetId", "identityId",
                        "coreRegistry", "coreDigest", "coreSnapshot")
             if action == "history":
                 data = self.body(("workspaceId",), options)
@@ -1145,26 +1149,19 @@ class Handler(BaseHTTPRequestHandler):
             self.body()
             self.json(200, runtime.request_ripcord(mycelium_id, session_id))
         elif operation == "rollover" and self.command == "POST":
-            data = self.body(("workspaceId",), ("resume", "memoryGrant"))
+            data = self.body(("workspaceId",), ("resume",))
             resume = data.get("resume", False)
-            memory_grant = data.get("memoryGrant")
-            if type(resume) is not bool or (
-                    memory_grant is not None and (not isinstance(memory_grant, str) or len(memory_grant) > 128)):
+            if type(resume) is not bool:
                 raise InputError("Invalid continuation request.")
-            self.json(200, runtime.rollover_ready(mycelium_id, session_id, data["workspaceId"],
-                                                  resume=resume, memory_grant=memory_grant))
+            self.json(200, runtime.rollover_ready(mycelium_id, session_id, data["workspaceId"], resume=resume))
         elif operation == "steer" and self.command == "POST":
             data = self.body(("message",))
             self.json(200, runtime.steer(mycelium_id, session_id, data["message"]))
         elif operation == "answer" and self.command == "POST":
-            data = self.body(("decisionId", "answer"), ("memoryGrant",))
+            data = self.body(("decisionId", "answer"))
             decision_id = clean_text(data["decisionId"], label="Decision ID", max_bytes=64)
             answer = clean_text(data["answer"], label="Answer", max_bytes=MAX_MESSAGE_BYTES, strip=False)
-            memory_grant = data.get("memoryGrant")
-            if memory_grant is not None and (not isinstance(memory_grant, str) or len(memory_grant) > 128):
-                raise InputError("Invalid memory grant.")
-            self.json(200, runtime.answer_decision(mycelium_id, session_id, decision_id, answer,
-                                                   memory_grant=memory_grant))
+            self.json(200, runtime.answer_decision(mycelium_id, session_id, decision_id, answer))
         else:
             raise KeyError(target.path)
 
@@ -1190,14 +1187,11 @@ class Handler(BaseHTTPRequestHandler):
             self.json(200, {"status": "cancelled", "stopped": [], "continuation": None,
                             "decision": decision["id"]})
         elif operation == "answer" and self.command == "POST":
-            data = self.body(("decisionId", "answer"), ("memoryGrant",))
+            data = self.body(("decisionId", "answer"))
             decision_id = clean_text(data["decisionId"], label="Decision ID", max_bytes=64)
             answer = clean_text(data["answer"], label="Answer", max_bytes=MAX_MESSAGE_BYTES, strip=False)
-            memory_grant = data.get("memoryGrant")
-            if memory_grant is not None and (not isinstance(memory_grant, str) or len(memory_grant) > 128):
-                raise InputError("Invalid memory grant.")
             self.json(200, self.server.agents.answer_decision(
-                mycelium_id, session_id, decision_id, answer, memory_grant=memory_grant))
+                mycelium_id, session_id, decision_id, answer))
         else:
             raise ValueError("Unknown turn for this conversation.")
 
@@ -1228,17 +1222,13 @@ class Handler(BaseHTTPRequestHandler):
             raise InputError("Refresh Control Room to start a new conversation without erasing this one.")
         if self.command == "POST" and preset_id is None:
             data = self.body(("presetId", "question"), ("conversationId", "conversationUid", "files", "remember",
-                                                        "memoryGrant", "requestId", "coreRegistry", "coreDigest",
+                                                        "requestId", "coreRegistry", "coreDigest",
                                                         "coreSnapshot"))
             # The card is read through the same verified path as a native turn:
             # naming a registry core that changed, is archived or is untrusted
             # is refused here, before the turn is handed to the chat.
             self.core_reference(data)
-            def allowed(preset):
-                destination = self._memory_destination(preset, preset["id"])
-                return destination is None or self.server.library.memory_access.allowed(
-                    destination[0], data.get("memoryGrant"), card_id=preset["id"])
-            self.json(201, service.turn(mycelium_id, data, allowed=allowed))
+            self.json(201, service.turn(mycelium_id, data))
             return
         raise KeyError(target.path)
 

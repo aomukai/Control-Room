@@ -853,13 +853,13 @@ class SimpleChat:
             item = self._live.get((scope, key))
         return {"events": item.snapshot() if item else [], "waitingForMemory": bool(item and item.waiting)}
 
-    def turn(self, scope, data, *, allowed=None):
+    def turn(self, scope, data):
         with activity(self.library):
             scope = self._scope(scope)
             with activity(self.library, scope):
-                return self._guarded_turn(scope, data, allowed=allowed)
+                return self._guarded_turn(scope, data)
 
-    def _guarded_turn(self, scope, data, *, allowed=None):
+    def _guarded_turn(self, scope, data):
         if not isinstance(data, dict):
             raise InputError("Send a question for this card.")
         key = data.get("requestId", str(uuid4()))
@@ -879,7 +879,7 @@ class SimpleChat:
             self._live[scope, key] = activity
             self._active_threads.add(slot)
         try:
-            return self._turn(scope, data, activity, allowed)
+            return self._turn(scope, data, activity)
         finally:
             with self._live_lock:
                 self._live.pop((scope, key), None)
@@ -937,7 +937,7 @@ class SimpleChat:
         with self.library.open(scope) as store:
             return [self.library.entry(store, store.recall(key)) for key in ids]
 
-    def _turn(self, scope, data, activity, allowed):
+    def _turn(self, scope, data, activity):
         preset_id = data.get("presetId")
         preset = self._card(preset_id)
         remember = data.get("remember", True)
@@ -962,9 +962,7 @@ class SimpleChat:
             raise InputError("The message contains credential material.")
 
         web_search = preset.get("internet", not plan_card) is True
-        def can_recall():
-            return allowed is None or allowed(preset)
-        endpoint_recall = not plan_card and self.library is not None and can_recall()
+        endpoint_recall = not plan_card and self.library is not None
 
         def web_refusal(name, arguments):
             """The reason this web call never reaches the tool, or None."""
@@ -1104,14 +1102,11 @@ class SimpleChat:
                 identity = self.library.identity(scope)
                 from recall_tools import RecallTools
 
-                def permitted():
-                    return self.library.memory_access.allowed("openai", data.get("memoryGrant"), card_id=preset_id)
-
                 options: dict = {"recall": RecallTools(
                     self.library, scope,
                     on_recall=lambda ids, tool: recalled.extend(
                         {"id": key, "kind": "requested", "channel": tool} for key in ids),
-                    permitted=permitted, recent=recent_memory)} if identity and permitted() else {}
+                    recent=recent_memory)} if identity else {}
                 if native:
                     options["session_note"] = (session_note if "recall" in options or not all_turns else
                                                "[Continuation] Memory access is unavailable. Ask for missing context.")
@@ -1155,7 +1150,7 @@ class SimpleChat:
                         name = function.get("name")
                         outcome, output = self._call_tool(
                             scope, name, arguments, activity=activity, web_refusal=web_refusal,
-                            permitted=lambda: endpoint_recall and can_recall(),
+                            permitted=lambda: endpoint_recall,
                             recent=recent_memory, delivered=recalled)
                         receipts.append((outcome, name if isinstance(name, str) and name else "unknown tool", output))
                         work.append({"role": "tool", "tool_call_id": call.get("id"), "content": output})

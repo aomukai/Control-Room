@@ -169,11 +169,11 @@ class WorkspaceCards(TestCase):
         self.handler.json = Mock()
         self.handler.memory_access('check')
         key = self.handler.json.call_args.args[1]['destination']
-        self.access.choose(first['id'], key, 'allow', True)
+        self.access.remember(first['id'], key)
         agent = self.agents.card_runtime(first)
         agent._conversations = SimpleNamespace(library=self.handler.server.library)
-        for card, allowed in ((first, True), (second, False)):
-            self.assertEqual(agent._recall_access({'id': 'mind'}, 'configured', card, None)[0], allowed)
+        self.assertEqual(agent._recall_destination({'id': 'mind'}, 'configured', first), key)
+        self.assertIsNone(agent._recall_destination({'id': 'mind'}, 'configured', second))
         self.providers.configure({'id': first['endpoint'], 'name': 'Changed', 'baseUrl': 'https://other.invalid/v1'})
         self.assertNotEqual(self.agents.card_runtime(first).memory_destination('configured')[0], key)
 

@@ -15,14 +15,13 @@ async function fixture() {
   const ctx = vm.createContext({
     AbortController, element, nativeView: view, mode: 'files-view', workspaceView: { id: 'w' },
     document: element('doc'), window: Object.assign(element('win'), {
-      authorizeMemoryDestination: async () => ({ accepted: true }),
-      activateMemoryDestination() {}, memoryGrantFor: () => ctx.grant,
+      showMemoryNotice() {},
     }),
     localStorage: { getItem: k => prefs.get(k) ?? null, setItem: (k,v) => prefs.set(k,v) },
     terminalStatuses: new Set(['completed','failed']), currentConversation: () => state,
     show(id, text) { element(id).text = text; }, refreshNativeControls() {},
     setTimeout(fn, ms) { timers.set(fn, ms); return fn; }, clearTimeout(fn) { timers.delete(fn); },
-    nativeMemoryRoute() {}, bindingBody: () => ({ memoryGrant: ctx.grant }),
+    nativeMemoryRoute() {}, bindingBody: () => ({}),
     storeNativeState() {}, nativeDraftKey() {}, savedNativeDrafts: new Map(), displayAttachmentNote: () => '',
     renderNativeScope() {}, loadNativeHistory() {}, reconcileNativeTranscript() {},
     request: async (url, { body }) => {
@@ -112,7 +111,7 @@ test('ripcord retries failures and waits for normal checkpoint verification', as
   await f.finish(); await f.tick(4);
   // The browser only reports; the host owns the continuation of the checkpoint.
   assert.equal(f.starts.length, 1);
-  assert.deepEqual(polls(f)[0], { workspaceId: 'w', resume: false, memoryGrant: undefined });
+  assert.deepEqual(polls(f)[0], { workspaceId: 'w', resume: false });
 });
 
 test('cancel ignores late ripcord failures and checkpoint; queued work wins', async () => {
@@ -145,7 +144,7 @@ test('a verified checkpoint is resumed by the host and adopted once', async () =
   assert.match(f.element('native-rollover-status').text, /20 \/ 80/);
   assert.equal(f.checks.length, 0);
   await f.finish();
-  assert.deepEqual(polls(f), [{ workspaceId: 'w', resume: false, memoryGrant: undefined }]);
+  assert.deepEqual(polls(f), [{ workspaceId: 'w', resume: false }]);
   assert.equal(f.starts.length, 1);
   f.ctx.ready = true; await f.tick(1);
   assert.match(f.element('native-rollover-status').text, /resuming this task/);
@@ -181,7 +180,7 @@ test('explicit recovery after reload asks the host once; double click ignored', 
   const button = f.element('native-resume-checkpoint');
   button.click(); button.click(); await flush(); await flush();
   assert.equal(f.checks.length, 1);
-  assert.deepEqual(polls(f), [{ workspaceId: 'w', resume: true, memoryGrant: undefined }]);
+  assert.deepEqual(polls(f), [{ workspaceId: 'w', resume: true }]);
   assert.equal(f.starts.length, 1);
   f.ctx.continuation = { state: 'started', sessionId: 't2' };
   await f.tick(1);

@@ -60,7 +60,7 @@ class PlanWebTests(TestCase):
         self.assertEqual(batch[2], dict(type='function_call_output', call_id='one', output='plain evidence'))
 
     def test_recall_and_web(self):
-        recall = Mock(responses_tools=[], permitted=Mock(return_value=True))
+        recall = Mock(responses_tools=[])
         recall.call.return_value = {'memory': 'example'}
         memory = tool('mem', 'recall', '{}', namespace='mind_memory')
         _, batch, _ = self.ask(stream(memory), stream(tool()), stream(ANSWER), recall=recall,
@@ -70,7 +70,6 @@ class PlanWebTests(TestCase):
         self.assertEqual(payload['tools'][0]['name'], 'mind_memory')
         self.assertEqual(json.loads(batch[2]['output']), recall.call.return_value)
         recall.call.assert_called_once_with('recall', {})
-        self.assertEqual(recall.permitted.call_count, 3)
         self.callback.assert_called_once()
 
     def test_card_web_tools(self):

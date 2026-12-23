@@ -10,7 +10,6 @@ from conversations import SCHEMA, capture_parts
 from dream_audit import audit, _key
 from dream_recall import MAX_PLAN
 from memories import Library, PROVENANCE_SCHEMA, ensure_catalog
-from memory_access import MemoryAccess
 from recall_tools import RecallTools
 
 ACTIVE, OTHER = 'a'*32, 'b'*32
@@ -43,9 +42,6 @@ class Inspection(TestCase):
                 self.populate(scope, TEXT if scope == ACTIVE else 'private'*800)
         lib._bind_storage()
         lib.start_personal_ai('Test', source_id=ACTIVE)
-        self.access = MemoryAccess(lib.catalog)
-        self.access.choose('one', 'cloud', 'allow', True)
-        self.access.choose('two', 'cloud', 'deny', True)
         self.receipts = []
         self.plan = root/f'dream-plan-{ACTIVE}.json'
         self.ids = self.report['messageParts'][0]
@@ -74,9 +70,8 @@ class Inspection(TestCase):
             if scope == ACTIVE:
                 self.report = dict(scope=scope, shadow=True, **audit(history,self.lib,store,scope,lambda:False))
 
-    def inspect(self, key, card='one', scope=ACTIVE):
-        tools = RecallTools(self.lib, scope, lambda ids, tool: self.receipts.append(ids),
-                            permitted=lambda: self.access.allowed('cloud', card_id=card))
+    def inspect(self, key, scope=ACTIVE):
+        tools = RecallTools(self.lib, scope, lambda ids, tool: self.receipts.append(ids))
         return tools.call('inspect_memory', {'id':key})['memory']
 
     def test_upgrade_grants_and_reversible_recall(self):
@@ -96,9 +91,6 @@ class Inspection(TestCase):
         before = list(self.receipts)
         with self.assertRaises(KeyError):
             self.inspect(first, scope=OTHER)
-        self.assertEqual(self.receipts, before)
-        with self.assertRaises(ValueError):
-            self.inspect(first, card='two')
         self.assertEqual(self.receipts, before)
         self.plan.write_text('{}')
         self.assertEqual(self.inspect(last), baseline)

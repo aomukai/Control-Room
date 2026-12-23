@@ -1252,7 +1252,7 @@
     if (!preset || !window.confirm(`Archive “${preset.name}”? History stays available, but new runs are blocked.`)) return;
     try {
       await request(`/api/core-presets/${encodeURIComponent(preset.id)}`, { method: "DELETE" });
-      window.releaseCardMemoryGrant(preset.id);
+      request("/api/memory-access/forget", { body: { presetId: preset.id } }).catch(() => {});
       for (const target of ["chat-workbench", "files-view", "direct"]) {
         if (preference(target)?.id === preset.id) savePreference(target, "");
       }
@@ -1297,7 +1297,6 @@
     workbenchSurfaceChosen = true;
     const target = mode === "files-view" ? "files-view" : "chat-workbench";
     savePreference(target, preset.id);
-    window.activateMemoryDestination({ presetId: preset.id });
     if (target !== "files-view") {
       workbenchAgent = "codex";
       setMode("chat-workbench");
@@ -1319,19 +1318,13 @@
     if (!preset) {
       const target = surface();
       window.clearCorePreset(target);
-      window.activateMemoryDestination(null);
       document.dispatchEvent(new CustomEvent("core-preset-change", { detail: { surface: target, preset: null } }));
       return;
     }
     if (!available(preset)) return;
-    try {
-      const choice = await window.authorizeMemoryDestination({ presetId: preset.id }, stillCurrent);
-      if (!stillCurrent()) return;
-      if (choice.accepted) applyPreset(preset);
-      else if (choice.remembered) show("core-preset-status", "Memory lookups were canceled for this card. Reset its choice in Manage core cards to change it.");
-    } catch (error) {
-      if (stillCurrent()) show("core-preset-error", error.message);
-    }
+    window.showMemoryNotice({ presetId: preset.id });
+    if (!stillCurrent()) return;
+    applyPreset(preset);
   }
   window.refreshIdeCore = renderIdeCore;
   // The dashboard publishes the Agentic core as it changes (a header select, the
@@ -1362,7 +1355,7 @@
     button.disabled = true;
     show("core-preset-error");
     try {
-      await window.forgetCardMemoryChoice(card.id);
+      await request("/api/memory-access/forget", { body: { presetId: card.id } });
       show("core-preset-status", `Memory choice reset for ${card.name}.`);
     } catch (error) {
       show("core-preset-error", error.message);

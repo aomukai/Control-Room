@@ -93,8 +93,8 @@ class Registry:
         self.runtime._get(scope, session_id)  # ValueError for a turn it does not own
         return self.runtime
 
-    def continue_turn(self, session, memory_grant=None):
-        return self.test.continue_turn(session, memory_grant)
+    def continue_turn(self, session):
+        return self.test.continue_turn(session)
 
 
 class Base(unittest.TestCase):
@@ -128,9 +128,9 @@ class Base(unittest.TestCase):
             sleep(.02)
         return session.continuation
 
-    def continue_turn(self, session, memory_grant=None):
+    def continue_turn(self, session):
         """Stand in for AgentRuntimes.continue_turn: a new live successor turn."""
-        self.started.append((session.id, memory_grant))
+        self.started.append(session.id)
         successor = _Session(uuid.uuid4().hex, self.scope, "ws", self.workspace_path, self.chat, None)
         successor.status = "running"
         self.runtime._sessions[successor.id] = successor
@@ -155,7 +155,7 @@ class ContinuationChainTest(Base):
     def session(self, turn_id, *, prose=True, **fields):
         turn = _Session(turn_id, self.scope, "ws", self.workspace_path, self.chat, None)
         turn.status, turn.rollover_enabled, turn.rollover_saved = "completed", True, True
-        turn.resume = {"runtime_id": "codex", "provider": "configured", "memory_grant": None}
+        turn.resume = {"runtime_id": "codex", "provider": "configured"}
         if prose:
             turn.remember_message("answer", "the reply")  # the agent's captured answer
         for key, value in fields.items():
@@ -189,7 +189,7 @@ class ContinuationChainTest(Base):
         self.finish(self.turn_session)
         self.assertEqual(self.settle(self.turn_session), "started")
         successor = self.successors[0]
-        self.assertEqual(self.started, [(self.turn_session.id, None)])
+        self.assertEqual(self.started, [self.turn_session.id])
         self.assertEqual(self.turn_session.continuation_session, successor)
         recorded = self.turn(self.turn_session.id)
         self.assertEqual(recorded["state"], "complete")
@@ -272,7 +272,7 @@ class ContinuationChainTest(Base):
         self.store.seed(self.chat, turn.id)
         self.finish(turn)
         self.assertEqual(self.settle(turn), "started")
-        self.assertEqual(self.started, [(turn.id, None)])
+        self.assertEqual(self.started, [turn.id])
         recorded = self.turn(turn.id)
         self.assertEqual(recorded["state"], "complete")
         self.assertEqual(recorded["continuation"],
@@ -311,7 +311,7 @@ class ContinuationChainTest(Base):
         self.runtime.rollover_ready(self.scope, self.turn_session.id, "ws", resume=True)
         self.runtime._schedule_continuation(self.turn_session)
         sleep(.1)
-        self.assertEqual(self.started, [(self.turn_session.id, None)])
+        self.assertEqual(self.started, [self.turn_session.id])
         self.assertEqual(self.turn(self.turn_session.id)["continuation"]["state"], "started")
 
     def test_the_host_never_arms_a_caller_owned_turn(self):
@@ -339,7 +339,7 @@ class ContinuationOwnershipTest(Base):
         self.runtime._sealed_checkpoint = lambda session, workspace, read=False: "body"
         self.runtime._run = lambda *args, **kwargs: None
         # The permission gate has its own tests; here it must simply allow the turn.
-        self.runtime._recall_access = lambda *args: (True, None, None)
+        self.runtime._recall_enabled = lambda *args: True
         with self.runtime._conversation_db() as db:
             self.runtime._initialize_db(db)
             db.execute("INSERT INTO conversations(id,mycelium,workspace,path,thread_id) VALUES (?,?,?,?,NULL)",
@@ -439,7 +439,7 @@ class AcpContinuationTest(Base):
         self.store.seed(self.chat, session.id)
         self.runtime._run(session, "true", "do the thing", [])
         self.assertEqual(self.settle(session), "started")
-        self.assertEqual(self.started, [(session.id, None)])
+        self.assertEqual(self.started, [session.id])
         self.assertTrue(self.server_.closed)
         recorded = self.turn(session.id)
         self.assertEqual(recorded["state"], "complete")

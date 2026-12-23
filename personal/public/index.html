@@ -835,20 +835,22 @@
         </div>
       </form>
     </dialog>
-    <dialog id="memory-access-dialog" aria-labelledby="memory-access-title" aria-describedby="memory-access-description">
-      <form method="dialog">
-        <h2 id="memory-access-title">Allow memory lookups?</h2>
-        <p id="memory-access-description"></p>
-        <label class="memory-card-choice" id="memory-access-remember-row">
-          <input type="checkbox" id="memory-access-remember">
-          Remember my choice for this core card
-        </label>
-        <div class="dialog-actions">
-          <button type="submit" id="memory-access-cancel" value="deny" autofocus>Cancel</button>
-          <button type="submit" class="primary" id="memory-access-ok" value="allow">OK</button>
-        </div>
-      </form>
-    </dialog>
+    <section id="memory-access-notice" role="status" hidden>
+      <p id="memory-access-notice-text">This model will access your memories. Only use models and endpoints you trust.</p>
+      <dl class="memory-access-fields">
+        <dt>Provider</dt><dd id="memory-access-provider"></dd>
+        <dt>Model</dt><dd id="memory-access-model"></dd>
+        <dt>Endpoint</dt><dd id="memory-access-endpoint"></dd>
+        <dt>Memory lookups</dt><dd id="memory-access-leaves"></dd>
+      </dl>
+      <label class="memory-card-choice" id="memory-access-mute-row">
+        <input type="checkbox" id="memory-access-mute">
+        Do not remind me again for this core card
+      </label>
+      <div class="dialog-actions">
+        <button type="button" id="memory-access-dismiss">Dismiss</button>
+      </div>
+    </section>
     <dialog id="cli-browse-dialog" aria-labelledby="cli-browse-title">
       <div class="workspace-add-head">
         <h2 id="cli-browse-title">Find a CLI program</h2>

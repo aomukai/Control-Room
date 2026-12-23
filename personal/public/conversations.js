@@ -392,8 +392,6 @@
     return { runtimeId: "chatgpt-plan", provider: "chatgpt-plan" };
   }
 
-  window.directMemoryDestination = () => coreSelect.value ? memoryRoute(coreSelect.value) : null;
-
   coreSelect.addEventListener("change", async () => {
     const view = current;
     if (!view) return;
@@ -405,17 +403,12 @@
     syncCoreChoice(view);
     if (!core) return;
     const route = memoryRoute(core, null);
-    try {
-      const choice = await window.authorizeMemoryDestination(route, stillCurrent);
-      if (!stillCurrent() || !choice.accepted) return;
-      window.clearCorePreset?.("direct");
-      draft(view).core = core;
-      window.activateMemoryDestination(route);
-      syncCoreChoice(view);
-      renderControls(view);
-    } catch (error) {
-      if (stillCurrent()) show("personal-chat-error", error.message);
-    }
+    window.showMemoryNotice(route);
+    if (!stillCurrent()) return;
+    window.clearCorePreset?.("direct");
+    draft(view).core = core;
+    syncCoreChoice(view);
+    renderControls(view);
   });
 
   element("personal-chat-form").addEventListener("submit", async (event) => {
@@ -457,22 +450,10 @@
     const route = memoryRoute(core);
     confirmingSend = true;
     renderControls(view);
-    try {
-      const choice = await window.authorizeMemoryDestination(route, stillCurrent);
-      if (!stillCurrent() || !choice.accepted) {
-        if (stillCurrent() && choice.remembered) {
-          show("personal-chat-error", "Memory lookups were canceled for this card. Reset its choice in Manage core cards to change it.");
-        }
-        return;
-      }
-      window.activateMemoryDestination(route);
-    } catch (error) {
-      if (stillCurrent()) show("personal-chat-error", error.message);
-      return;
-    } finally {
-      confirmingSend = false;
-      if (current) renderControls(current);
-    }
+    window.showMemoryNotice(route);
+    confirmingSend = false;
+    if (current) renderControls(current);
+    if (!stillCurrent()) return;
     const preset = window.activeCorePreset?.("direct");
     const presetId = preset?.model && core === `chatgpt-plan:${preset.model}` ? preset.id : undefined;
     const signature = JSON.stringify([question, core, view.identityId, presetId]);
@@ -505,7 +486,6 @@
       const chat = await request(chatUrl(view, chatId, "/turns"), {
         body: {
           id, question: outgoing, core, capture: true, identityId: view.identityId, presetId,
-          memoryGrant: window.memoryGrantFor(route),
         },
       });
       const visibleView = current?.state === state && state.selected === chatId ? current : null;

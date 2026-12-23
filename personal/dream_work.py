@@ -43,7 +43,7 @@ class DreamWork:
         runtime = s.agents.card_runtime(card, required=False)
         dest = runtime.memory_destination('configured')
         if (runtime.config.get('endpoint') != endpoint['baseUrl'] or runtime.config.get('model') != card['model']
-                or not dest or not s.library.memory_access.allowed(dest[0], card_id=card_id)):
+                or not dest):
             raise InputError('Dreaming needs remembered memory access for this card and destination.')
         return endpoint['baseUrl'], key or '', card['model']
 

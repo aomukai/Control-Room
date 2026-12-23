@@ -135,8 +135,14 @@ summary { cursor: pointer; }
 #mind-migration { margin-top: .35rem; }
 
 
-#memory-access-dialog { width: min(28rem, calc(100% - 2rem)); padding: 1.25rem; color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: .6rem; }
-#memory-access-dialog::backdrop { background: rgba(0, 0, 0, .65); }
+#memory-access-notice { margin: .75rem 0; padding: .85rem 1rem; display: grid; gap: .5rem; color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: .6rem; }
+#memory-access-notice[hidden] { display: none; }
+#memory-access-notice-text { margin: 0; font-weight: 600; }
+.memory-access-fields { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: .15rem .6rem; }
+.memory-access-fields dt { color: var(--muted); font-weight: 600; }
+.memory-access-fields dd { margin: 0; overflow-wrap: anywhere; }
+#memory-access-notice .memory-card-choice { color: var(--muted); font-size: .9rem; }
+#memory-access-notice .dialog-actions { margin-top: 0; }
 .memory-card-choice { display: flex; align-items: start; gap: .4rem; }
 .memory-card-choice input { width: auto; margin-top: .3rem; }
 .dialog-actions { display: flex; justify-content: end; gap: .5rem; margin-top: 1rem; }

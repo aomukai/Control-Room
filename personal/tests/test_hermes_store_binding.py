@@ -27,8 +27,6 @@ class _FakeSession:
         self.workspace = None
         self.grant = None
         self.recall_server = None
-        self.recall_permission = None
-        self.recall_enabled = False
         self.plan_token = None
         self.plan_profile = None
         self.plan_metadata = {}

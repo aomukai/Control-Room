@@ -1,9 +1,14 @@
-"""Local memory-sharing decisions for individual core cards."""
+"""Remembered memory-notice preferences for individual core cards.
+
+The notice that a model will read this mind's memories is informational and
+never blocks a turn. A row here records only *that the user asked not to be
+reminded again* for one core card and one destination; it grants no access and
+refuses no access. A 'deny' row written by an older build is kept as history
+and behaves exactly like no row at all: the notice is shown and the turn runs.
+"""
 
 from contextlib import closing, contextmanager
-import secrets
 import sqlite3
-import threading
 
 from memories import InputError, checked_database
 
@@ -12,8 +17,6 @@ class MemoryAccess:
     def __init__(self, catalog, *, connect=None):
         self._connect = connect or (lambda: sqlite3.connect(checked_database(catalog)))
         self.catalog = catalog
-        self._lock = threading.RLock()
-        self._temporary = {}
         with self._db() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS core_memory_access(
                 card TEXT PRIMARY KEY, destination TEXT NOT NULL, decision TEXT NOT NULL
@@ -32,42 +35,18 @@ class MemoryAccess:
                              (card_id, destination)).fetchone()
         return row[0] if row else None
 
-    def allowed(self, destination, grant=None, *, card_id=None):
-        if not destination:
-            return False
-        with self._lock:
-            if isinstance(grant, str) and self._temporary.get(grant) == (card_id, destination):
-                return True
-            return self.remembered(card_id, destination) == "allow"
+    def muted(self, card_id, destination):
+        """Whether the user asked not to be reminded again for this card."""
+        return self.remembered(card_id, destination) == "allow"
 
-    def choose(self, card_id, destination, decision, remember):
-        if decision not in ("allow", "deny") or type(remember) is not bool:
-            raise InputError("Choose OK or Cancel and whether to remember your choice.")
-        if remember and not card_id:
-            raise InputError("Save a core card to remember its memory access choice.")
-        with self._lock:
-            if remember:
-                self._clear_grants(card_id)
-                with self._db() as db:
-                    db.execute("INSERT OR REPLACE INTO core_memory_access VALUES (?,?,?)",
-                               (card_id, destination, decision))
-                return None
-            if decision == "allow":
-                grant = secrets.token_urlsafe(32)
-                self._temporary[grant] = (card_id, destination)
-                return grant
-            return None
-
-    def release(self, grant):
-        if not isinstance(grant, str):
-            raise InputError("Invalid temporary memory permission.")
-        with self._lock:
-            self._temporary.pop(grant, None)
-
-    def _clear_grants(self, card_id):
-        self._temporary = {grant: pair for grant, pair in self._temporary.items() if pair[0] != card_id}
+    def remember(self, card_id, destination):
+        """Stop reminding about this core card's memory access to a destination."""
+        if not card_id:
+            raise InputError("Save a core card to stop reminding you about it.")
+        with self._db() as db:
+            db.execute("INSERT OR REPLACE INTO core_memory_access VALUES (?,?,?)",
+                       (card_id, destination, "allow"))
 
     def forget(self, card_id):
-        with self._lock, self._db() as db:
+        with self._db() as db:
             db.execute("DELETE FROM core_memory_access WHERE card=?", (card_id,))
-            self._clear_grants(card_id)

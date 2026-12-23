@@ -22,7 +22,7 @@ class HostOwnedContinuation(TestCase):
     def session(self, **fields):
         turn = _Session('turn-1', 'mind', 'ws', '/work', 'chat', None)
         turn.status, turn.rollover_enabled, turn.rollover_saved = 'completed', True, True
-        turn.resume = {'runtime_id': 'codex', 'provider': 'configured', 'memory_grant': None}
+        turn.resume = {'runtime_id': 'codex', 'provider': 'configured'}
         turn.ripcord_payload = 'body'  # a checkpoint this turn saved
         turn.remember_message('answer', 'the reply')
         for key, value in fields.items():
@@ -39,8 +39,8 @@ class HostOwnedContinuation(TestCase):
 
     def arm(self, turn):
         """The arming _finish_capture decides for this turn, then its waiter."""
-        self.runtime.continuation = lambda session, memory_grant=None: (
-            self.calls.append((session.id, memory_grant)), {'sessionId': 'next-turn'})[1]
+        self.runtime.continuation = lambda session: (
+            self.calls.append(session.id), {'sessionId': 'next-turn'})[1]
         if self.runtime._can_arm_continuation(turn):
             turn.continuation = 'waiting'
             self.runtime._schedule_continuation(turn)
@@ -56,7 +56,7 @@ class HostOwnedContinuation(TestCase):
         self.readiness(True)
         self.arm(turn)
         self.assertEqual(self.settle(turn), 'started')
-        self.assertEqual(self.calls, [(turn.id, None)])
+        self.assertEqual(self.calls, [turn.id])
         self.assertEqual(turn.continuation_session, 'next-turn')
         # A browser report after the fact never starts a second turn.
         report = self.runtime.rollover_ready('mind', turn.id, 'ws', resume=True)
@@ -82,7 +82,7 @@ class HostOwnedContinuation(TestCase):
         self.assertEqual(self.runtime.rollover_ready('mind', turn.id, 'ws', resume=True)['continuation']['state'],
                          'started')
         self.runtime.rollover_ready('mind', turn.id, 'ws', resume=True)
-        self.assertEqual(self.calls, [(turn.id, None)])
+        self.assertEqual(self.calls, [turn.id])
 
     def test_explicit_stop_halts_a_pending_continuation(self):
         turn = self.session()
@@ -115,7 +115,7 @@ class HostOwnedContinuation(TestCase):
         self.assertEqual(self.calls, [])
         self.assertEqual(self.runtime.rollover_ready('mind', legacy.id, 'ws', resume=True)['continuation']['state'],
                          'started')
-        self.assertEqual(self.calls, [(legacy.id, None)])
+        self.assertEqual(self.calls, [legacy.id])
         self.calls.clear()
         paused = self.session(ripcord_wait=True)
         paused.id = 'turn-3'
@@ -139,7 +139,7 @@ class HeadlessDispatch(TestCase):
                 return {'sessionId': 'next-turn'}
 
         turn = _Session('turn-1', 'mind', 'ws', '/work', 'chat', None)
-        turn.resume = {'runtime_id': 'codex', 'provider': 'configured', 'memory_grant': 'grant',
+        turn.resume = {'runtime_id': 'codex', 'provider': 'configured',
                        'continuation_owner': 'caller'}
         recorder = Recorder()
         self.assertEqual(recorder.continue_turn(turn), {'sessionId': 'next-turn'})
@@ -149,7 +149,5 @@ class HeadlessDispatch(TestCase):
         # The predecessor's ownership is replayed, so the new turn keeps it, and
         # the host marks this as its own start of the continuation it owns.
         self.assertEqual(kwargs, {'resume_from': 'turn-1', 'rollover': True, 'provider': 'configured',
-                                  'memory_grant': 'grant', 'continuation_owner': 'caller',
+                                  'continuation_owner': 'caller',
                                   'own_continuation': True})
-        recorder.continue_turn(turn, memory_grant='fresh')
-        self.assertEqual(recorder.called[1]['memory_grant'], 'fresh')

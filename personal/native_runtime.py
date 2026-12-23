@@ -409,7 +409,6 @@ class _Session:
     recall_server: object | None = field(default=None, repr=False)
     recall_url: str | None = field(default=None, repr=False)
     recall_enabled: bool = False
-    recall_permission: object | None = field(default=None, repr=False)
     observed: dict = field(default_factory=dict)
     plan_metadata: dict = field(default_factory=dict, repr=False)
     plan_token: str | None = field(default=None, repr=False)
@@ -740,8 +739,7 @@ class Runtime:
         if session.provider == "chatgpt-plan":
             from plan_proxy import PlanProxy
 
-            proxy = PlanProxy(session.plan_token, session.model,
-                              permitted=session.recall_permission if session.recall_enabled else None)
+            proxy = PlanProxy(session.plan_token, session.model)
             session.plan_proxy = proxy
             session.plan_token = None
             env["ACCESS_TOKEN"] = proxy.capability
@@ -849,27 +847,29 @@ class Runtime:
             return None if self._provider_settings()[0] else ("openai", "OpenAI")
         raise ValueError("Choose a supported agent provider.")
 
-    def _recall_access(self, identity, provider, core_preset, memory_grant):
+    def _recall_enabled(self, identity):
+        """Whether this turn may read the mind's memories at all.
+
+        The memory notice is informational: a saved preference never removes
+        this. What remains is that a turn can only recall with an identity and
+        a bound store.
+        """
+        return bool(identity) and self._conversations is not None
+
+    def _recall_destination(self, identity, provider, core_preset):
         if not identity or self._conversations is None:
-            return False, None, None
+            return None
         destination = self.memory_destination(provider)
         if destination is None:
-            return True, None, None
+            return None
         service = getattr(self._conversations.library, "memory_access", None)
         if service is None:
-            return False, None, None
-        key = destination[0]
+            return None
         card_id = core_preset["id"] if core_preset else None
-
-        def allowed():
-            return (self.memory_destination(provider) == destination
-                    and service.allowed(key, memory_grant, card_id=card_id))
-
-        enabled = allowed()
-        return enabled, key if enabled else None, allowed if enabled else None
+        return destination[0] if service.muted(card_id, destination[0]) else None
 
     def saved_chats(self, scope, workspace, path, *, provider, model, identity=None, core_preset=None,
-                    effort=None, memory_grant=None):
+                    effort=None):
         if not self._database.exists():
             return []
         identity_anchor(identity)
@@ -880,7 +880,7 @@ class Runtime:
             if not status.get("planUsage"):
                 return []
             account = status["account"]["id"]
-        _, destination, _ = self._recall_access(identity, provider, core_preset, memory_grant)
+        destination = self._recall_destination(identity, provider, core_preset)
         key = self._route_key(provider, model, account, identity=identity, effort=effort,
                               recall_destination=destination, recall_card=core_preset["id"] if core_preset else None)
         legacy = provider == "configured" and identity is None and effort is None
@@ -991,7 +991,7 @@ class Runtime:
 
     def start(self, mycelium_id, workspace_id, workspace_path, conversation_id, question, memories,
               *, provider="configured", model=None, editor_context=None, identity=None, core_preset=None,
-              effort=None, memory_grant=None, rollover=False, resume_from=None, continuation_owner=None,
+              effort=None, rollover=False, resume_from=None, continuation_owner=None,
               own_continuation=False, decision_id=None, profile=None, recall_ids=None, _previous=None):
         if type(rollover) is not bool or (resume_from is not None and (
                 not rollover or not conversation_id or not isinstance(resume_from, str)
@@ -1096,7 +1096,8 @@ class Runtime:
             token, account = self._plan.credentials_for_model(model)
             if effort is not None:
                 self._plan.validate_effort(model, effort, token=token, account=account)
-        recall_enabled, destination, permission = self._recall_access(identity, provider, core_preset, memory_grant)
+        recall_enabled = self._recall_enabled(identity)
+        destination = self._recall_destination(identity, provider, core_preset)
         route = self._route_key(provider, model, account, identity=identity, effort=effort,
                                 recall_destination=destination, recall_card=core_preset["id"] if core_preset else None)
         command = self._command()
@@ -1195,8 +1196,7 @@ class Runtime:
                 if ((profile == "ide" and not execution_path) or not recall_enabled
                         or previous.conversation != conversation_id
                         or previous.thread_id != thread_id
-                        or (previous.workspace, previous.path) != (execution_workspace, execution_path)
-                        or (permission is not None and not permission())):
+                        or (previous.workspace, previous.path) != (execution_workspace, execution_path)):
                     raise ValueError("Checkpoint binding or memory access changed.")
                 # A paused checkpoint has a durable decision, and answering it is
                 # what resolves that decision: the answer becomes the successor's
@@ -1233,7 +1233,7 @@ class Runtime:
                                rollover_depth=depth,
                                provider=provider, model=model, effort=effort, identity_text=identity_text,
                                identity_name=identity["name"] if identity else None,
-                               recall_enabled=recall_enabled, recall_permission=permission,
+                               recall_enabled=recall_enabled,
                                plan_token=token, editor_context=editor_context,
                                continuation_owner=continuation_owner,
                                profile=profile, grant=grant if execution_path else None,
@@ -1246,7 +1246,7 @@ class Runtime:
             # start through the registry again (permissions are re-checked there).
             session.resume = {
                 "runtime_id": self._runtime_id, "provider": provider, "model": model, "effort": effort,
-                "identity": identity, "core_preset": core_preset, "memory_grant": memory_grant,
+                "identity": identity, "core_preset": core_preset,
                 "continuation_owner": continuation_owner, "profile": profile,
             }
             session.predecessor = previous.id if previous is not None else None
@@ -1351,7 +1351,7 @@ class Runtime:
         session.resume = dict(resume)
         return session
 
-    def rollover_ready(self, scope, turn, workspace, *, resume=False, memory_grant=None):
+    def rollover_ready(self, scope, turn, workspace, *, resume=False):
         """Report checkpoint readiness, and with resume=True continue the task.
 
         Readiness is the sealed checkpoint itself — never elapsed time. The host
@@ -1359,7 +1359,7 @@ class Runtime:
         idempotent because one continuation is ever started per checkpoint. A
         caller-owned continuation is reported but never started here — the
         caller starts it through the ordinary start entry point."""
-        if type(resume) is not bool or (memory_grant is not None and not isinstance(memory_grant, str)):
+        if type(resume) is not bool:
             raise ValueError("Invalid continuation request.")
         cleared = False
         with self._lock:
@@ -1384,7 +1384,7 @@ class Runtime:
                     "continuation": self._continuation_state(session)}
         ready = bool(self._sealed_checkpoint(session, workspace, read=False))
         if ready and resume:
-            self._start_continuation(session, memory_grant=memory_grant)
+            self._start_continuation(session)
         return {"ready": ready, "continuationOwner": session.continuation_owner,
                 "continuation": self._continuation_state(session)}
 
@@ -1528,7 +1528,7 @@ class Runtime:
                 return
             time.sleep(1)
 
-    def _start_continuation(self, session, *, memory_grant=None):
+    def _start_continuation(self, session):
         """Start the single continuation turn for a verified checkpoint."""
         with self._lock:
             if session.continuation in ("starting", "started"):
@@ -1537,7 +1537,7 @@ class Runtime:
                 return None
             session.continuation = "starting"
         try:
-            result = self.continuation(session, memory_grant)
+            result = self.continuation(session)
         except (OSError, RuntimeError, sqlite3.Error, ValueError, TypeError, KeyError) as error:
             with self._lock:
                 session.continuation, session.continuation_error = "failed", str(error)
@@ -1716,8 +1716,6 @@ class Runtime:
             return "An approval is pending; answer it before pulling ripcord."
         if closing:
             return "The runtime is closing."
-        if s.recall_permission and not s.recall_permission():
-            return "Recall permission was withdrawn for this turn."
         return None
 
     @staticmethod
@@ -1810,7 +1808,7 @@ class Runtime:
         self._record_lifecycle(s, "checkpoint.accepted", detail={"waitingForUser": waiting})
         return "Handover accepted. Stop now; Control Room handles persistence and continuation."
 
-    def answer_decision(self, mycelium_id, session_id, decision_id, answer, *, memory_grant=None):
+    def answer_decision(self, mycelium_id, session_id, decision_id, answer):
         """Answer a paused checkpoint, starting its single successor turn.
 
         The answer becomes the successor's own question: the pause is resolved by
@@ -1821,8 +1819,6 @@ class Runtime:
         answerable as long as the sealed checkpoint still verifies."""
         if not isinstance(decision_id, str) or not re.fullmatch(r"[a-f0-9]{32}", decision_id):
             raise ValueError("Unknown or stale decision for this checkpoint.")
-        if memory_grant is not None and not isinstance(memory_grant, str):
-            raise ValueError("Invalid memory grant.")
         if self._conversations is None:
             raise ValueError("Unknown turn for this conversation.")
         answer = clean_text(answer, label="Answer", max_bytes=MAX_MESSAGE_BYTES, strip=False)
@@ -1875,7 +1871,6 @@ class Runtime:
                 provider=resume.get("provider", "configured"), model=resume.get("model"),
                 effort=resume.get("effort"), identity=resume.get("identity"),
                 core_preset=resume.get("core_preset"),
-                memory_grant=memory_grant if memory_grant is not None else resume.get("memory_grant"),
                 rollover=True, decision_id=decision_id,
                 profile=profile if profile == CONVERSATION_PROFILE else None,
                 _previous=session if recovered else None,
@@ -2234,15 +2229,11 @@ class Runtime:
             from skills import SkillCatalog
 
             conversations = self._conversations
-            permission = session.recall_permission
-            if permission is not None and not permission():
-                raise RuntimeError("Memory access for this provider was disabled before the turn.")
             tools = RecallTools(
                 conversations.library, session.mycelium,
                 on_recall=lambda ids, tool: conversations.record_recall(
                     session.mycelium, session.conversation, session.id, ids, via=tool,
                 ),
-                **({"permitted": permission} if permission else {}),
             )
             skills = SkillCatalog.builtin(rollover=session.rollover_enabled)
             if session.rollover_enabled:
@@ -2256,7 +2247,6 @@ class Runtime:
 
     @staticmethod
     def _close_recall(session):
-        session.recall_permission = None
         if session.recall_server is not None:
             try:
                 session.recall_server.close()

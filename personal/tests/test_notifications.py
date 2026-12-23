@@ -125,9 +125,9 @@ class Base(unittest.TestCase):
             sleep(.02)
         return session.continuation
 
-    def continue_turn(self, session, memory_grant=None):
+    def continue_turn(self, session):
         """Stand in for AgentRuntimes.continue_turn: a new live successor turn."""
-        self.started.append((session.id, memory_grant))
+        self.started.append(session.id)
         successor = _Session(uuid.uuid4().hex, self.scope, "ws", self.workspace_path, self.chat, None)
         successor.status, successor.predecessor = "running", session.id
         self.runtime._sessions[successor.id] = successor
@@ -229,7 +229,7 @@ class RuntimeNotificationTest(Base):
     def session(self, turn_id, *, prose=True, **fields):
         turn = _Session(turn_id, self.scope, "ws", self.workspace_path, self.chat, None)
         turn.status, turn.rollover_enabled, turn.rollover_saved = "completed", True, True
-        turn.resume = {"runtime_id": "codex", "provider": "configured", "memory_grant": None}
+        turn.resume = {"runtime_id": "codex", "provider": "configured"}
         if prose:
             turn.remember_message("answer", "the reply")  # the agent's captured answer
         for key, value in fields.items():

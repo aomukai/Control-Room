@@ -294,8 +294,6 @@ class ChatGPTPlan:
         visible = []
         try:
             for _ in range(MAX_RECALL_CALLS + 1):
-                if recall is not None and not recall.permitted():
-                    raise RuntimeError("Memory access for OpenAI was disabled during this turn.")
                 # Keep a tool call and its result together even if compaction
                 # occurs within this turn. Later turns can prune the prefix.
                 active = [{key: value for key, value in item.items() if key != "created_by"} for item in batch]
