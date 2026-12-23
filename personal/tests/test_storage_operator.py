@@ -39,8 +39,12 @@ class OperatorStorage(unittest.TestCase):
         self.addCleanup(self.server.shutdown)
 
     def api(self, path, data=None, *, method=None, expected=200, authenticated=True):
+        # A raw HTTP client carries no Sec-Fetch-* header, so it is a
+        # non-browser external client and marks itself as one: writes are then
+        # accepted without a build stamp (host.dispatch).
         with closing(HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)) as client:
-            headers = {"Content-Type": "application/json"}
+            headers = {"Content-Type": "application/json",
+                       "X-Control-Room-Client": "control-room-external-client"}
             if authenticated:
                 headers["Cookie"] = f"{self.pair.cookie_name}={self.pair.session}"
             client.request(method or ("GET" if data is None else "POST"), "/api/" + path,

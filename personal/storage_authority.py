@@ -141,12 +141,28 @@ def reading(function):
 
 
 def reserve_mounts(data_root, mounts):
-    """Check additional agent grants against the same live host registry."""
+    """Check additional agent grants against the same live host registry.
+
+    The owner is found by the data directory's real `(st_dev, st_ino)` identity
+    and the caller's path must canonicalise to the owner's own root, so a
+    symlinked or aliased data root can no longer slip past the overlap guard by
+    spelling its path differently (A1). A data root this process never opened is
+    refused rather than silently skipping the guard.
+    """
     if data_root is None or not mounts:
         return
+    candidate = Path(data_root).expanduser()
+    try:
+        key = identity(candidate)
+        canonical = candidate.resolve()
+    except (OSError, RuntimeError, ValueError) as error:
+        raise ValueError("The agent mount owner's data directory is not a real, stable path.") from error
     with _mutex:
-        owner = _owners.get(Path(data_root))
-    if owner is not None and owner.workspaces is not None:
+        owner = next((item for item in _owners.values() if item.directory == key), None)
+        matches = owner is not None and canonical == owner.root
+    if not matches:
+        raise ValueError("Control Room cannot verify the agent mount owner; open the installation first.")
+    if owner.workspaces is not None:
         owner.check()
         owner.workspaces.reserve_mounts(source for source, _, _ in mounts)
 

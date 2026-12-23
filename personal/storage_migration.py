@@ -16,10 +16,76 @@ from uuid import uuid4
 from memories import ID, InputError, MIGRATION_WRITERS, checked_database, checked_path, file_digest
 from storage_authority import identity
 
+# Durable retirement evidence. The `migrate` done journal row is the primary
+# record of a retirement; this catalog table is written in the same transaction
+# so that deleting the journal row cannot make a retired source look clean
+# (audit MA-4). It is also backfilled in place for migrations an older release
+# completed (audit MA-2).
+RETIREMENT = """CREATE TABLE IF NOT EXISTS storage_retirement (
+    scope TEXT PRIMARY KEY, source TEXT NOT NULL, source_id TEXT NOT NULL,
+    archive TEXT NOT NULL, archive_hash TEXT NOT NULL, generation TEXT NOT NULL,
+    retired TEXT NOT NULL, detail TEXT NOT NULL)"""
+
 
 def require(condition, message="Inconsistent migration evidence. Manual recovery required."):
     if not condition:
         raise InputError(message)
+
+
+def record_retirement(catalog, scope, detail, retired):
+    """Write the durable retirement evidence for one migrated mind.
+
+    Called inside the transaction that also records the `done` journal row and
+    the migration-archive index row, so the three cannot diverge."""
+    catalog.execute(RETIREMENT)
+    catalog.execute("INSERT OR REPLACE INTO storage_retirement VALUES (?,?,?,?,?,?,?,?)",
+                    (scope, detail["source"], json.dumps(detail["sourceId"]), detail["archive"],
+                     detail["archiveHash"], detail["generation"]["sha256"], retired,
+                     json.dumps(detail, sort_keys=True)))
+
+
+def retired_detail(db, scope):
+    """The durable retirement evidence for a mind, or None when it is absent."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_retirement'").fetchone():
+        return None
+    row = db.execute("SELECT detail FROM storage_retirement WHERE scope=?", (scope,)).fetchone()
+    if not row or not row[0]:
+        return None
+    try:
+        detail = json.loads(row[0])
+    except ValueError:
+        return None
+    return detail if isinstance(detail, dict) else None
+
+
+def backfill_retirements(db):
+    """Enrol the durable retirement evidence for already-completed migrations.
+
+    An older release wrote only the `migrate` done journal row; this first
+    upgrade copies that evidence into the catalog table in place, touching no
+    store byte, so deleting the journal row cannot unfence the retired source.
+    Returns the number of rows written."""
+    db.execute(RETIREMENT)
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_journal'").fetchone():
+        return 0
+    written = 0
+    for scope, raw, updated in db.execute("""SELECT mind, detail, updated FROM storage_journal
+                                          WHERE operation='migrate' AND state='done'""").fetchall():
+        if db.execute("SELECT 1 FROM storage_retirement WHERE scope=?", (scope,)).fetchone():
+            continue
+        try:
+            detail = json.loads(raw) if raw else None
+        except ValueError:
+            detail = None
+        if not (isinstance(detail, dict) and detail.get("version") == 2
+                and isinstance(detail.get("source"), str) and isinstance(detail.get("sourceId"), list)
+                and isinstance(detail.get("archive"), str) and isinstance(detail.get("archiveHash"), str)
+                and isinstance(detail.get("generation"), dict)
+                and isinstance(detail["generation"].get("sha256"), str)):
+            continue
+        record_retirement(db, scope, detail, updated or "")
+        written += 1
+    return written
 
 
 def pin(path):
@@ -115,26 +181,53 @@ def continuity(lib, scope, stack, origin):
 
 
 def check_retired(lib, db, scope):
-    """An old writer must not silently create a second history after handover."""
+    """An old writer must not silently create a second history after handover.
+
+    The `migrate` done journal row is the primary retirement record; the durable
+    catalog row written in the same transaction is consulted when that journal
+    row is gone, so deleting it cannot unfence the retired source (audit MA-4)."""
     row = db.execute("SELECT detail FROM storage_journal WHERE mind=? AND operation='migrate' AND state='done'",
                      (scope,)).fetchone()
-    if not row:
+    if row and row[0]:
+        detail = json.loads(row[0])
+    else:
+        detail = retired_detail(db, scope)
+    if detail is None:
         return
-    detail = json.loads(row[0])
     require(isinstance(detail, dict) and detail.get("version") == 2 and lib.layout(scope) == "manifest")
-    require(db.execute("""SELECT 1 FROM backup_index WHERE mind=? AND path=? AND kind='migration-archive'
-                       AND verified IS NOT NULL AND sha256=?""",
-                       (scope, detail.get("archive"), detail.get("archiveHash"))).fetchone())
+    archive = db.execute("""SELECT bytes FROM backup_index WHERE mind=? AND path=? AND kind='migration-archive'
+                         AND verified IS NOT NULL AND sha256=?""",
+                         (scope, detail.get("archive"), detail.get("archiveHash"))).fetchone()
+    require(archive, "Inconsistent migration evidence. Manual recovery required.")
+    archive_path = checked_database(Path(detail["archive"]))
+    try:
+        archive_info = archive_path.stat()
+    except (OSError, ValueError):
+        raise InputError("The retired source's archive is missing. Manual recovery required.") from None
+    # The archive's own bytes are checked, not only the index row, so a vanished,
+    # truncated or substituted archive freezes the retired source instead of
+    # passing silently (audit MA-1).
+    require(archive_info.st_size == archive[0],
+            "The retired source's archive diverged. Manual recovery required.")
     path = checked_database(lib.root / f"{scope}.sqlite3")
-    require(pin(path) == detail.get("sourceId") and isinstance(detail.get("generation"), dict)
-            and isinstance(detail["generation"].get("sha256"), str))
+    try:
+        source_id = pin(path)
+    except (OSError, ValueError):
+        raise InputError("The retired source is missing. Manual recovery required.") from None
+    require(source_id == detail.get("sourceId") and isinstance(detail.get("generation"), dict)
+            and isinstance(detail["generation"].get("sha256"), str),
+            "The retired source changed. Manual recovery required.")
     stamp = []
     for candidate in (path, Path(str(path) + "-wal"), Path(str(path) + "-journal")):
         if candidate.exists():
             info = candidate.stat()
             stamp.append((candidate.name, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns))
-    key = (scope, detail["generation"]["sha256"], stamp)
+    archive_stamp = (archive_info.st_ino, archive_info.st_size,
+                     archive_info.st_mtime_ns, archive_info.st_ctime_ns)
+    key = (scope, detail["generation"]["sha256"], stamp, archive_stamp)
     if getattr(lib, "_retired_checked", None) != key:
+        require(file_digest(archive_path) == detail["archiveHash"],
+                "The retired source's archive diverged. Manual recovery required.")
         with connection(path) as source:
             require(generation(source) == detail["generation"], "Retired source diverged. Writes frozen.")
         lib._retired_checked = key
@@ -351,12 +444,16 @@ def migrate(lib, scope):
                     with connection(path) as db:
                         require(generation(db) == history[kind])
         now = datetime.now(timezone.utc).isoformat()
+        done = dict(detail, archive=str(archive))
         with transaction(lib, scope, "switched", detail) as catalog:
             catalog.execute("INSERT INTO backup_index VALUES (?,?,?,?,?,?,?)",
                             (scope, str(archive), "migration-archive", now, archive.stat().st_size,
                              now, detail["archiveHash"]))
             lib._migration_checkpoint("index")
-            lib._journal_step(catalog, scope, "migrate", "done", dict(detail, archive=str(archive)))
+            # Durable retirement evidence, in the same transaction as the index
+            # row and the done journal row (audit MA-4).
+            record_retirement(catalog, scope, done, now)
+            lib._journal_step(catalog, scope, "migrate", "done", done)
     return {**info, "dryRun": False, "layout": "manifest", "journal": lib._journal_row(scope, "migrate")}
 
 

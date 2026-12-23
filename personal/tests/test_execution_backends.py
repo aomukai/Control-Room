@@ -16,6 +16,7 @@ from host import Handler
 from memories import InputError
 from memory_models import MemoryModels
 from native_runtime import CONTINUATION_QUESTION, Runtime, _AppServer, _Session
+from tests.support import own_data_root
 from tests.test_pending_decisions import RuntimeBase
 from yolo import read_settings, write_settings
 
@@ -126,6 +127,7 @@ config.write_text('private')
 p('../outside').write_text(json.dumps([str(p.cwd()), str(home), os.environ['TMPDIR']]))
 """)
         self.mounts.return_value = ([(str(package), "/sdk", "ro")], {"SDK_HOME": "/sdk"})
+        self.owner = own_data_root(self.data)
         self.config.update(args=["/runtime/pkg/agent.py", "/runtime/omp", "/sdk"],
                            settings=[(source, "/profile/.config/settings")],
                            mounts=[(package, "/runtime/pkg"), (script, "/runtime/omp")],
@@ -289,6 +291,7 @@ for line in sys.stdin:
 
     def test_read_grant_closes_aliases_in_both_adapters(self):
         self.mounts.return_value = ([(str(self.root), "/alias", "rw")], {})
+        self.owner = own_data_root(self.data)
         self.session.native = False
         self.session.profile = "conversation"
         self.session.grant = {"mode": "read"}

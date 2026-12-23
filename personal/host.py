@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import threading
 import traceback
 import uuid
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -395,6 +396,39 @@ class Handler(BaseHTTPRequestHandler):
                                                   "intervalHours", "retention")},
                     automaticScheduling=False, pruning=False, minds=minds)
 
+    DISCOVER_DEADLINE = 5.0
+
+    def discover_storage(self, library, path, *, verify=False):
+        """Run the bounded storage preview off the request thread (S1).
+
+        The scan holds the storage read barrier, so it may wait behind a writer;
+        the request thread waits at most `DISCOVER_DEADLINE` seconds and reports
+        `incomplete` with the explicit limits when the deadline passes. The
+        worker keeps winding down in the background rather than stalling the
+        response."""
+        box = {}
+
+        def worker():
+            try:
+                box["report"] = library.discover_report(path, verify=verify)
+            except BaseException as error:  # Delivered on the request thread.
+                box["error"] = error
+
+        thread = threading.Thread(target=worker, name="storage-discover", daemon=True)
+        thread.start()
+        thread.join(self.DISCOVER_DEADLINE)
+        if thread.is_alive():
+            return {"candidates": [], "incomplete": True, "verify": verify,
+                    "deadlineSeconds": self.DISCOVER_DEADLINE, "limits": library.discover_limits()}
+        error = box.get("error")
+        if error is not None:
+            raise error
+        report = box.get("report")
+        if report is None:
+            return {"candidates": [], "incomplete": True, "verify": verify,
+                    "deadlineSeconds": self.DISCOVER_DEADLINE, "limits": library.discover_limits()}
+        return report
+
     def runtime_scope(self):
         """(live, resumable, blocked): the state behind the runtime-file panel.
 
@@ -600,8 +634,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/storage/discover":
             if self.command != "POST":
                 raise KeyError(path)
-            data = self.body(optional=("path",))
-            self.json(200, {"candidates": library.discover_minds(data.get("path"))})
+            data = self.body(optional=("path", "verify"))
+            verify = data.get("verify", False)
+            if not isinstance(verify, bool):
+                raise InputError("verify must be true or false.")
+            self.json(200, self.discover_storage(library, data.get("path"), verify=verify))
             return True
         if path == "/api/storage":
             if self.command != "GET":

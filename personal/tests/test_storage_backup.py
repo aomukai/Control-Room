@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import tarfile
@@ -17,6 +18,7 @@ import unittest
 
 from backup_scheduler import BackupScheduler
 from memories import InputError, Library
+from storage_backup import adopt, archive_state
 
 SOURCE = Path(os.environ.get("CONTROL_ROOM_MYCELIUM_SOURCE", Path.home() / "Ninereeds/Mycelium"))
 
@@ -162,6 +164,63 @@ class StorageBackupTest(unittest.TestCase):
             scheduler.close()
         self.assertTrue((self.root / "backup_scheduler.json").is_file())
         self.assertEqual(len(self.library.backup_index(self.scope)), 1)
+
+    def test_adoption_enrols_a_legacy_destination_and_keeps_its_archives(self):
+        # MV-2/MV-3: an update over a destination written by an earlier build
+        # left it unowned and its archives unrecognisable. Adoption repairs both.
+        row = self.library.backup_mind(self.scope)
+        folder = self._destination()
+        legacy = folder / re.sub(r"-[a-f0-9]{32}\.tar\.gz$", "-d62f2b.tar.gz", Path(row["path"]).name)
+        Path(row["path"]).rename(legacy)
+        with closing(sqlite3.connect(self.library.catalog)) as db, db:
+            db.execute("DELETE FROM backup_index")
+            db.execute("DELETE FROM backup_directories")
+        os.chmod(folder, 0o775)
+        os.chmod(self.library.backup_root(), 0o775)
+
+        policy = self.library.backup_status()["policy"]
+        self.assertFalse(policy["available"])
+        self.assertFalse(policy["verified"])
+        self.assertTrue(policy["adoptable"])
+
+        # Without repair the non-private folder is refused; the UI asks for repair.
+        with self.assertRaises(InputError):
+            adopt(self.library)
+
+        result = self.library.adopt_backup_destination(repair=True)
+        self.assertTrue(result["adopted"])
+        self.assertEqual(result["indexed"], 1)
+        self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.library.backup_root().stat().st_mode & 0o777, 0o700)
+
+        self.assertEqual([item["path"] for item in self.library.backup_index(self.scope)], [str(legacy)])
+        self.assertTrue(self.library.backup_status()["policy"]["verified"])
+        self.assertEqual([item["state"] for item in self.library.backup_status()["minds"][0]["archives"]],
+                         ["verified"])
+        # The legacy archive is now usable and the destination accepts new ones.
+        self.assertEqual(self.library.preview_restore(self.scope, str(legacy))["id"], self.scope)
+        self.assertTrue(Path(self.library.backup_mind(self.scope)["path"]).is_file())
+
+    def test_adoption_refuses_a_folder_that_is_not_only_archives(self):
+        self.library.backup_mind(self.scope)
+        with closing(sqlite3.connect(self.library.catalog)) as db, db:
+            db.execute("DELETE FROM backup_directories")
+        (self.library.backup_root() / "notes.txt").write_text("not an archive")
+        self.assertFalse(self.library.backup_status()["policy"]["adoptable"])
+        with self.assertRaises(InputError):
+            adopt(self.library, repair=True)
+
+    def test_archive_state_reads_the_file_not_the_index(self):
+        row = self.library.backup_mind(self.scope)
+        index = self.library.backup_index(self.scope)[0]
+        self.assertEqual(archive_state(self.library, self.scope, index), "verified")
+        Path(row["path"]).write_bytes(b"short")
+        self.assertEqual(archive_state(self.library, self.scope, index), "unavailable")
+        Path(row["path"]).unlink()
+        self.assertEqual(archive_state(self.library, self.scope, index), "unavailable")
+        foreign = Path(row["path"]).with_name("mycelium-20260101T000000Z-nothex.tar.gz")
+        foreign.write_bytes(b"x" * index["bytes"])
+        self.assertEqual(archive_state(self.library, self.scope, dict(index, path=str(foreign))), "incompatible")
 
     def test_restored_archive_opens_and_recalls(self):
         first = self.library.backup_mind(self.scope)

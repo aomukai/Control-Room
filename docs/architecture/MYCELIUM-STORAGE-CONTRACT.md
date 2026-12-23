@@ -334,6 +334,12 @@ On mismatch or on a missing manifest where one is recorded: refuse, mark every a
 `unavailable`, and never initialise a catalog or store. The anomaly scanner gains a `volume` kind so
 the existing 409 lease check (`personal/host.py:518-523`) covers it too.
 
+The binding proves *which* directory a recorded path resolves to; it does not prove its contents. A
+writer with access to `M` can rewrite a store file in place, keeping device and inode, and that
+rewrite is not detected here (the manifest member bytes are compared on a gated access, so a
+consistent re-write is the documented blind spot, A7). Detection therefore covers naive replacement,
+a substituted volume and an empty mountpoint — not an adversary who can already write inside `M`.
+
 ---
 
 ## 6. Migration contract (store-only)
@@ -408,12 +414,14 @@ advisory.
 
 Backup transaction:
 
-1. Snapshot the store with the SQLite backup API into a temp file on the destination filesystem.
+1. Snapshot the store with the SQLite backup API into a temp file in the staging directory under
+   the data root (`D`, §3.1).
 2. Write the archive as `<name>.partial` (`tarfile` `w:gz`), record member checksums.
-3. Verify by extracting to a temporary directory on the destination, running
+3. Verify by extracting into a scratch directory under the data root (`D`), running
    `PRAGMA integrity_check`, comparing memory/edge counts with the live store's read-only counts
    (the pattern already used in `minds()`, `personal/memories.py:389-410`), then removing the
-   temporary extraction.
+   scratch extraction. Verification never stages on the destination medium, which only ever sees the
+   `.partial` file and the final archive (B-3).
 4. `rename` `.partial` → final name; insert into `backup_index` with `verified`.
 5. Prune only rows recognised in `backup_index`, oldest `verified` first, never the last one, never
    `migration-archive`, never `pre-restore`.
@@ -425,9 +433,15 @@ process (a durable next-due cursor, like `dream_scheduler.json`), with a missed-
 never overlaps and never wakes a model.
 
 Restore: quiesce (same inventory as §6.2), pre-restore safety snapshot into `B` (kind
-`pre-restore`), extract to a staging directory under `M`, validate, then switch via the same
-manifest/registry steps as §6.6-6.7. A restore **replaces** the mind's state; it never merges and
-never attaches to a different mind.
+`pre-restore`), extract to a staging directory under the data root (`D`), validate, then switch via
+the same manifest/registry steps as §6.6-6.7. A restore **replaces** the mind's state; it never
+merges and never attaches to a different mind.
+
+**Trust anchor (B-5).** Verification compares an archive against the digest recorded in the catalog's
+`backup_index`, and the archive's own `meta.json` digest and proof are recomputed from those same
+bytes. There is no second anchor: an archive *and* its index row replaced together are
+indistinguishable to the host, and a fresh recovery therefore requires an externally supplied digest.
+The UI displays the digest so the operator can keep it off the backup medium.
 
 ---
 

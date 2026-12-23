@@ -14,7 +14,7 @@ import unittest
 from agent_sandbox import (
     load_extra_mounts, resolve_mounts, sandbox_command, workspace_id_for,
 )
-from tests.support import symlinks_available
+from tests.support import own_data_root, symlinks_available
 
 
 class ExtraMountsConfigTest(unittest.TestCase):
@@ -192,6 +192,7 @@ class PerWorkspaceMountsTest(unittest.TestCase):
             "default": {"mounts": [{"source": "/default/sdk", "destination": "/default/sdk"}]},
             "abc123": {"mounts": [{"source": "/rust/registry", "destination": "/rust", "mode": "ro"}]},
         }))
+        self.owner = own_data_root(data_root)
         os.environ.pop("CONTROL_ROOM_WORKSPACE_MOUNTS", None)
         argv = sandbox_command(self.root / "profile", None, "/bin/true", "/agent",
                                workspace_id="abc123", data_root=data_root)
@@ -221,6 +222,7 @@ class PerWorkspaceMountsTest(unittest.TestCase):
             "default": {"mounts": []},
             workspace_id_for(workspace): {"mounts": [{"source": "/java/jdk", "destination": "/jdk"}]},
         }))
+        self.owner = own_data_root(data_root)
         os.environ.pop("CONTROL_ROOM_WORKSPACE_MOUNTS", None)
         argv = sandbox_command(self.root / "profile", str(workspace), "/bin/true", "/agent",
                                data_root=data_root)
@@ -256,6 +258,7 @@ class ReadOnlyWorkspaceTest(unittest.TestCase):
         from unittest.mock import patch
         from yolo import write_settings
         write_settings(self.root, sandbox=False, nativeAcknowledged=True)
+        self.owner = own_data_root(self.root)
         mounts = [(str(self.workspace), "/alias", "rw")]
         with patch("agent_sandbox.resolve_mounts", return_value=(mounts, {})):
             cmd = sandbox_command(self.root / "profile", str(self.workspace), "/bin/sh", "/agent",

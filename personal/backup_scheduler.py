@@ -10,10 +10,16 @@ import threading
 from memories import checked_database
 
 RETRY_SECONDS = 900
+CURSOR_STATES = ("idle", "running", "interrupted", "complete", "error")
 
 
 def _now():
     return datetime.now(timezone.utc)
+
+
+def _empty_status():
+    return dict(state="idle", detail="", lastRun=None, lastError=None,
+                nextDue=None, lastAttempt=None, retryAt=None, interval=None)
 
 
 class BackupScheduler:
@@ -29,13 +35,7 @@ class BackupScheduler:
             self._closed = self._pending = self._running = False
             self._worker = None
             self._path = checked_database(library.root / "backup_scheduler.json")
-            self._status = dict(state="idle", detail="", lastRun=None, lastError=None,
-                                nextDue=None, lastAttempt=None, retryAt=None, interval=None)
-            if self._path.exists():
-                saved = json.loads(self._path.read_text("utf8"))
-                self._status.update({k: saved[k] for k in self._status if k in saved})
-                if self._status["state"] == "running":
-                    self._status.update(state="interrupted", detail="Interrupted before completion")
+            self._status = self._load_cursor()
             self._due(_now())
             self._save()
             if autostart:
@@ -44,6 +44,66 @@ class BackupScheduler:
         except BaseException:
             self._owner.scheduler.release()
             raise
+
+    def _load_cursor(self):
+        """Restore the persisted cursor, quarantining an unreadable one.
+
+        A corrupt or unreadable cursor never leaves the scheduler unconstructible:
+        the evidence is renamed beside the live file and a safe default cursor is
+        rebuilt. The rebuild triggers nothing destructive and, because it carries
+        no `lastRun`, `_due` seeds `nextDue` one policy interval from now — so a
+        rebuilt cursor never fires a sweep by itself; only the policy genuinely
+        elapsing (or an explicit `request_run`) does."""
+        if not self._path.exists():
+            return _empty_status()
+        try:
+            saved = json.loads(self._path.read_text("utf8"))
+            status = self._check_cursor(saved)
+        except (OSError, ValueError) as error:
+            self._quarantine(error)
+            return _empty_status()
+        if status["state"] == "running":
+            status.update(state="interrupted", detail="Interrupted before completion")
+        return status
+
+    @staticmethod
+    def _check_cursor(saved):
+        """Validate a persisted cursor; anything unexpected is treated as corrupt."""
+        if not isinstance(saved, dict):
+            raise ValueError("Backup schedule cursor is not a JSON object.")
+        status = _empty_status()
+        status.update({key: saved[key] for key in status if key in saved})
+        if status["state"] not in CURSOR_STATES:
+            raise ValueError("Backup schedule cursor has an unknown state.")
+        for key in ("detail", "lastError"):
+            if status[key] is not None and not isinstance(status[key], str):
+                raise ValueError(f"Backup schedule cursor has an invalid {key}.")
+        for key in ("lastRun", "nextDue", "lastAttempt", "retryAt"):
+            value = status[key]
+            if value is not None:
+                if not isinstance(value, str):
+                    raise ValueError(f"Backup schedule cursor has an invalid {key}.")
+                BackupScheduler._parse(value)
+        interval = status["interval"]
+        if interval is not None and (isinstance(interval, bool) or not isinstance(interval, int)):
+            raise ValueError("Backup schedule cursor has an invalid interval.")
+        return status
+
+    def _quarantine(self, error):
+        """Keep the unreadable cursor as evidence beside the live file; never delete it."""
+        stamp = _now().strftime("%Y%m%dT%H%M%S%f")
+        target = self._path.with_name(f"{self._path.name}.corrupt-{stamp}")
+        suffix = 0
+        while target.exists():
+            suffix += 1
+            target = self._path.with_name(f"{self._path.name}.corrupt-{stamp}-{suffix}")
+        try:
+            os.replace(self._path, target)
+        except OSError:
+            logging.exception("Could not quarantine the unreadable backup schedule cursor %s", self._path)
+            return
+        logging.warning("Quarantined the unreadable backup schedule cursor %s as %s (%s)",
+                        self._path, target, error)
 
     def _save(self):
         self._owner.check()
@@ -100,12 +160,21 @@ class BackupScheduler:
             due = origin + timedelta(hours=hours) if hours else None
             status.update(nextDue=due.isoformat() if due else None, interval=hours, retryAt=None)
             self._save()
-        return bool(hours and now >= self._next())
+        target = self._next()
+        return bool(target and now >= target)
 
     def _next(self):
-        due = self._parse(self._status["nextDue"])
-        retry = self._parse(self._status["retryAt"])
-        return max(due, retry) if due and retry else due
+        """The earliest pending deadline.
+
+        A failed sweep's `retryAt` is a bound on overdue work: it must never be
+        masked by a later interval `nextDue`, and it applies even when the
+        policy interval is disabled (`intervalHours=0`), so an explicit run that
+        failed is still retried within `RETRY_SECONDS` rather than never.
+        Nothing is pending when both are absent, so a disabled policy with no
+        failed attempt never wakes on its own."""
+        pending = [value for value in (self._parse(self._status["nextDue"]),
+                                       self._parse(self._status["retryAt"])) if value]
+        return min(pending) if pending else None
 
     def _loop(self):
         while True:
@@ -139,8 +208,14 @@ class BackupScheduler:
             results = self._library.backup_all(kind="scheduled")
             failed = [r.get("error") or "No verified snapshot" for r in results
                       if r.get("error") or not r.get("verified")]
-            detail = f"{len(results) - len(failed)} of {len(results)} minds archived."
-            error = "; ".join(failed) or (None if results else "No registered minds.")
+            if results:
+                detail = f"{len(results) - len(failed)} of {len(results)} minds archived."
+            else:
+                # An empty sweep is a success: nothing was registered to archive,
+                # so nothing failed. It advances the success cursor and clears any
+                # retry instead of recording an error and retrying every 15 min.
+                detail = "No registered minds to archive."
+            error = "; ".join(failed) or None
         except Exception as exc:
             error = detail = str(exc) or type(exc).__name__
         with self._lock:

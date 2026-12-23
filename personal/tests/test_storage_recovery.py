@@ -235,10 +235,11 @@ class Recovery(unittest.TestCase):
         try:
             self.assertEqual(initial, scheduler.status()["nextDue"])
             with patch.object(lib, "backup_all", return_value=[]):
-                self.assertFalse(scheduler.run_once())
-            self.assertIsNone(scheduler.status()["lastRun"])
-            self.assertEqual(initial, scheduler.status()["nextDue"])
-            self.assertTrue(scheduler.status()["retryAt"])
+                self.assertTrue(scheduler.run_once())
+            self.assertEqual(scheduler.status()["state"], "complete")
+            self.assertIsNotNone(scheduler.status()["lastRun"])
+            self.assertNotEqual(initial, scheduler.status()["nextDue"])
+            self.assertIsNone(scheduler.status()["retryAt"])
         finally:
             scheduler.close()
         lib.set_backup_policy(interval_hours=4)

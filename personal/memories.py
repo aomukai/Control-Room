@@ -36,6 +36,12 @@ EXCERPT_PROVENANCE = {
 }
 MANIFEST_KIND = "control-room.mycelium"
 MANIFEST_VERSION = 1
+# The preview scan is capped so a large volume cannot stall it: it examines at
+# most this many candidates and this many bytes of store data, and reports
+# `incomplete` when a limit stopped it early (S1). Deeper verification is an
+# explicit, unbounded step.
+DISCOVER_CANDIDATE_LIMIT = 256
+DISCOVER_BYTE_LIMIT = 256 * 1024 * 1024
 STORE_FORMAT = "control-room.mycelium.store"
 BACKUP_INTERVAL_HOURS = 24 * 7
 BACKUP_RETENTION = 3
@@ -315,24 +321,42 @@ class Library:
             if _WINDOWS:
                 raise InputError("Independent live storage on Windows requires ACL and directory sync qualification.")
             check_folder(self.mycelium_root if self.mycelium_root.exists() else self.mycelium_root.parent)
-        self._mount_mycelium_root(stored)
+        info = self._mount_mycelium_root(stored)
         if not self.volume_error and self.mycelium_root != self.root:
             try:
                 self._claim(self.mycelium_root, upgrade=stored is not None)
             except (OSError, ValueError) as error:
                 self.volume_error = str(error)
+            else:
+                if info is not None:
+                    self._record_volume(self.mycelium_root, info)
         # First upgrade of a trusted catalog. Never re-pin a missing or
-        # replaced registration on a subsequent startup.
+        # replaced registration on a subsequent startup. A catalog predating the
+        # enrollment marker is enrolled here, in place and without data loss,
+        # and the durable retirement evidence an older release never wrote is
+        # backfilled from its own journal in the same transaction (MA-4).
+        #
+        # A refused first configuration is transactional (A4): when it named a
+        # fresh `M` and the ownership claim failed, no volume identity was
+        # recorded above, and neither the enrollment marker nor the retirement
+        # backfill may be written, so the installation is untouched.
+        refused_first_configuration = (
+            stored is None and self.mycelium_root != self.root and self.volume_error is not None)
         with closing(self._catalog_db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='storage_enrolled'").fetchone():
-                for scope, in db.execute("SELECT id FROM mycelia"):
-                    try:
-                        self._pin(db, scope)
-                    except (OSError, ValueError, sqlite3.DatabaseError):
-                        continue  # Remain unavailable until explicit recovery.
-                db.execute("CREATE TABLE storage_enrolled (version INTEGER)")
-                db.execute("INSERT INTO storage_enrolled VALUES (1)")
+            enrolled = db.execute("SELECT 1 FROM sqlite_master WHERE name='storage_enrolled'").fetchone()
+            retired = db.execute("SELECT 1 FROM sqlite_master WHERE name='storage_retirement'").fetchone()
+            if (not enrolled or not retired) and not refused_first_configuration:
+                if not enrolled:
+                    for scope, in db.execute("SELECT id FROM mycelia"):
+                        try:
+                            self._pin(db, scope)
+                        except (OSError, ValueError, sqlite3.DatabaseError):
+                            continue  # Remain unavailable until explicit recovery.
+                    db.execute("CREATE TABLE storage_enrolled (version INTEGER)")
+                    db.execute("INSERT INTO storage_enrolled VALUES (1)")
+                from storage_migration import backfill_retirements
+                backfill_retirements(db)
 
     def _attach_snapshots(self, attachments, source, memory):
         used_names = {name_key(item["name"]) for item in self.list()}
@@ -476,14 +500,25 @@ class Library:
         try:
             if stored is None or stored[0] != self.mycelium_root:
                 raise InputError("The configured Mycelium root changed. Reopen the installation.")
-            root = checked_path(stored[0])
-            check_folder(root)
-            self._check_private(root.stat())
+            try:
+                root = checked_path(stored[0])
+                check_folder(root)
+                self._check_private(root.stat())
+            except (OSError, ValueError):
+                # A missing, unmounted or substituted `M` reports the designed
+                # action, never a raw errno (A2).
+                raise InputError("The Mycelium directory is not available. Reconnect the volume "
+                                 "that holds the minds before writing memory.") from None
             if authority.identity(root) != stored[1:]:
                 raise InputError("The Mycelium volume changed. Reconnect the original.")
             claim = checked_database(root / ".control-room-owner")
-            if claim.read_text(encoding="utf-8") != json.dumps([self._token, stored[1:]]):
-                raise InputError("The Mycelium ownership record does not match.")
+            try:
+                recorded = claim.read_text(encoding="utf-8")
+            except OSError:
+                recorded = None
+            if recorded != json.dumps([self._token, stored[1:]]):
+                raise InputError("The Mycelium ownership record is missing or does not match. "
+                                 "Reconnect the original volume; recovery is required.")
         except (OSError, ValueError) as error:
             self.volume_error = str(error)
             raise InputError(self.volume_error) from error
@@ -593,36 +628,39 @@ class Library:
                 (str(path), info.st_dev, info.st_ino, now))
 
     def _mount_mycelium_root(self, stored):
-        """Create or verify `M` and persist its volume identity.
+        """Create or verify `M`; return its `stat` for a first configuration.
 
         A root this installation already recorded is never recreated: a missing
         or substituted directory sets `volume_error` so every write refuses
-        (contract §5.4, decision D9)."""
+        (contract §5.4, decision D9). A first configuration returns the new
+        directory's `stat` and records nothing itself: the caller persists the
+        volume identity only after the ownership claim succeeds, so a refused
+        first configuration leaves no partial record (A4)."""
         if self.volume_error or self.mycelium_root == self.root:
-            return
+            return None
         if stored is not None and stored[0] == self.mycelium_root:
             recorded_dev, recorded_ino = stored[1], stored[2]
             info = self._directory_info(self.mycelium_root)
             if info is None:
                 self.volume_error = ("The Mycelium directory is not available. Reconnect the volume "
                                      "that holds the minds before writing memory.")
-                return
+                return None
             if (info.st_dev, info.st_ino) != (recorded_dev, recorded_ino):
                 self.volume_error = ("The Mycelium directory is not the volume this installation "
                                      "recorded. Reconnect the original volume before writing memory.")
-                return
+                return None
             try:
                 self._check_private(info)
                 check_folder(self.mycelium_root)
             except ValueError as error:
                 self.volume_error = str(error)
-            return
+            return None
         info = self._directory_info(self.mycelium_root)
         if info is None:
             self.mycelium_root.mkdir(mode=0o700)
             info = self.mycelium_root.stat()
         self._check_private(info)
-        self._record_volume(self.mycelium_root, info)
+        return info
 
     def require_volume(self, scope=None):
         if scope is None:
@@ -640,6 +678,9 @@ class Library:
                 if not pinned or pinned[0] != self._binding(db, scope):
                     raise InputError("The registered store or identity changed. Recovery required.")
                 if not pending:
+                    # Consults the durable retirement evidence as well as the
+                    # journal, so a deleted `migrate` done row cannot make a
+                    # retired source look clean (MA-5).
                     from storage_migration import check_retired
                     check_retired(self, db, scope)
         except (OSError, ValueError, sqlite3.DatabaseError) as error:
@@ -681,6 +722,15 @@ class Library:
                 FROM mycelia LEFT JOIN identity_bindings ON identity_bindings.scope=mycelia.id
                 LEFT JOIN identities ON identities.id=identity_bindings.identity
                 ORDER BY mycelia.normalized_name, mycelia.id""").fetchall()
+            # The archived copy of a mind's retired legacy store, so a deleted or
+            # substituted archive is visible instead of silent (audit MA-1).
+            archived = {mind: (path, size, digest) for mind, path, size, digest in db.execute(
+                "SELECT mind, path, bytes, sha256 FROM backup_index WHERE kind='migration-archive'")}
+            retirements = {}
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='storage_retirement'").fetchone():
+                from storage_migration import retired_detail
+                for scope, in db.execute("SELECT scope FROM storage_retirement"):
+                    retirements[scope] = retired_detail(db, scope)
         unavailable = {item["id"]: item for item in self.scan_anomalies()}
         active = self.personal_ai()
         result = []
@@ -691,7 +741,35 @@ class Library:
             exists = not issue and path.is_file() and bool(identity)
             legacy = self.root / f"{scope}.sqlite3"
             migration = self._journal_row(scope, "migrate") if layout == "manifest" else None
-            retired = migration and migration["state"] == "done" and exists
+            retirement = retirements.get(scope)
+            retired = retirement or (migration and migration["state"] == "done")
+            retirement = retirement or (migration["detail"] if retired and migration else None)
+            recorded = archived.get(scope)
+            archive_state = archive_available = archive_problem = None
+            if recorded:
+                # Digest, not size alone: a same-size substitution must read as
+                # diverged rather than as a healthy archive (audit MA-1).
+                from storage_backup import migration_archive_state
+                archive_state = migration_archive_state(self, scope, {
+                    "path": recorded[0], "bytes": recorded[1], "sha256": recorded[2]})
+                archive_available = archive_state == "verified"
+                archive_problem = None if archive_available else (
+                    "missing" if archive_state == "unavailable" else "diverged")
+            elif retirement and retirement.get("archive"):
+                archive_state = archive_problem = "unindexed"
+            archive = str(recorded[0]) if recorded else (
+                retirement.get("archive") if retirement else None)
+            retired_source = str(legacy) if retired else None
+            retired_state = None
+            if retirement:
+                recorded = retirement.get("sourceId")
+                try:
+                    retired_state = "verified" if (
+                        isinstance(recorded, (list, tuple))
+                        and authority.identity(Path(retirement["source"])) == tuple(recorded)
+                    ) else "diverged"
+                except (OSError, ValueError, TypeError):
+                    retired_state = "missing"
             result.append({
                 "id": scope, "name": identity_name or store_name, "layout": self.layout(scope),
                 "identity": identity, "problem": issue.get("error") or issue.get("kind"),
@@ -701,7 +779,11 @@ class Library:
                 "manifest": exists and self.manifest_path(scope) is not None,
                 # A migrated mind whose legacy file was not yet archived (§6.8).
                 "leftover": str(legacy) if layout == "manifest" and legacy.is_file() and not retired else None,
-                "retiredSource": str(legacy) if retired else None,
+                "retiredSource": retired_source, "retiredSourceState": retired_state,
+                # The published archive of that retired source, and whether its
+                # bytes are still there: "missing" or "diverged" when not (MA-1).
+                "archive": archive, "archiveAvailable": archive_available,
+                "archiveState": archive_state, "archiveProblem": archive_problem,
             })
         return result
 
@@ -947,6 +1029,12 @@ class Library:
         return status(self)
 
     @coordinated
+    def adopt_backup_destination(self, *, repair=False):
+        """Enrol a destination left unowned by an earlier build (MV-2, MV-3)."""
+        from storage_backup import adopt
+        return adopt(self, repair=repair)
+
+    @coordinated
     def preview_restore(self, scope, archive, *, digest=None):
         from storage_backup import preview
         return preview(self, scope, archive, digest)
@@ -1026,6 +1114,17 @@ class Library:
         if confirm is not True:
             raise InputError("Confirm the migration before it moves the mind's memory store.")
         return migrate(self, scope)
+
+    @coordinated
+    def recover_migration(self, scope, *, action=None):
+        """Resume or discard one interrupted migration (audit MA-2, MA-3).
+
+        Resuming finishes a migration whose manifest or switch was already
+        published; abandoning is allowed only while the attempt is still
+        disposable, and is refused with the missing evidence named otherwise.
+        """
+        from storage_recovery import recover
+        return recover(self, scope, action=action)
 
     def _migration_checkpoint(self, step):
         """Fault injection boundary for disposable recovery tests."""
@@ -1113,9 +1212,25 @@ class Library:
         self._fsync_directory(directory)
         return sha256(payload.encode("utf-8")).hexdigest()
 
-    @reading
+    @staticmethod
+    def discover_limits():
+        """The explicit preview limits, so callers can show what was skipped (S1)."""
+        return {"candidates": DISCOVER_CANDIDATE_LIMIT, "bytes": DISCOVER_BYTE_LIMIT}
+
     def discover_minds(self, path=None):
         """Preview immediate candidates only. Never register, activate or repair."""
+        return self.discover_report(path)["candidates"]
+
+    @reading
+    def discover_report(self, path=None, *, verify=False):
+        """Preview immediate candidates, bounded and optionally verified.
+
+        A capped `quick_check` (bounded candidate count and total bytes) runs by
+        default; `verify=True` adds the deeper, unbounded `integrity_check` as an
+        explicit step. Never registers, activates or repairs. `incomplete`
+        reports when a limit stopped the scan early, with the limits named (S1).
+        """
+        limits = self.discover_limits()
         root = self.mycelium_root
         if path is not None:
             if not isinstance(path, str) or not Path(path).expanduser().is_absolute():
@@ -1124,18 +1239,31 @@ class Library:
             if not root.is_dir() or root == root.parent:
                 raise InputError("Choose an existing application folder, not a disk root.")
         if not root.is_dir() or root.resolve() != root:
-            return []
+            return {"candidates": [], "incomplete": False, "verify": verify, "limits": limits}
         stored = self._stored_mycelium_root()
         if stored and root == self.mycelium_root and (stored[0] != root or authority.identity(root) != stored[1:]):
-            return []
+            return {"candidates": [], "incomplete": False, "verify": verify, "limits": limits}
         with closing(self._catalog_db()) as db:
             known = dict(db.execute("SELECT id,slug FROM mycelia"))
             identities = {row[0] for row in db.execute("SELECT id FROM identities")}
         found = []
+        examined = 0
+        incomplete = False
         for directory in sorted(root.iterdir()):
+            if len(found) >= limits["candidates"]:
+                incomplete = True
+                break
             if directory.is_symlink():
                 continue
             if directory.is_file() and re.fullmatch(r"[a-f0-9]{32}\.sqlite3", directory.name):
+                try:
+                    size = directory.stat().st_size
+                except OSError:
+                    size = 0
+                if examined + size > limits["bytes"]:
+                    incomplete = True
+                    break
+                examined += size
                 if root != self.root or directory.stem not in known:
                     found.append(dict(path=str(directory), status="unbound legacy file", available=False))
                 continue
@@ -1147,6 +1275,14 @@ class Library:
                 continue
             item = {"path": str(directory), "available": False}
             try:
+                try:
+                    size = path.stat().st_size
+                except OSError:
+                    size = 0
+                if examined + size > limits["bytes"]:
+                    incomplete = True
+                    break
+                examined += size
                 if checked_database(manifest).stat().st_size > 65536:
                     raise InputError("Oversized manifest.")
                 data = self._parse_manifest(manifest.read_bytes())
@@ -1158,8 +1294,9 @@ class Library:
                 with self.open_snapshot(path, self.fingerprint(path)) as store:
                     self.validate_snapshot(store, {self.base_reader, self.cell_reader})
                     if (store.db.execute("PRAGMA application_id").fetchone()[0] or
-                            store.db.execute("PRAGMA user_version").fetchone()[0] or
-                            store.db.execute("PRAGMA integrity_check").fetchone()[0] != "ok"):
+                            store.db.execute("PRAGMA user_version").fetchone()[0]):
+                        raise InputError("Unsupported or damaged SQLite store.")
+                    if verify and store.db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                         raise InputError("Unsupported or damaged SQLite store.")
                 if data["id"] in known or data["identity"]["id"] in identities:
                     item["status"] = "conflict"
@@ -1171,7 +1308,7 @@ class Library:
                     (other["id"] == item["id"] or other["identity"]["id"] == item["identity"]["id"])
                     for other in found):
                 item["status"] = "conflict"
-        return found
+        return {"candidates": found, "incomplete": incomplete, "verify": verify, "limits": limits}
 
     def _new_store(self, db, scope, name):
         """Reserve a store location for a new mind under the current root policy."""
@@ -1528,14 +1665,26 @@ class Library:
 
     @reading
     def scan_anomalies(self):
-        """Report unregistered, missing, invalid, orphaned or unavailable stores."""
+        """Report unregistered, missing, invalid, orphaned or unavailable stores.
+
+        A pending storage operation is reported under its own `migration` kind,
+        not mislabelled `volume` (MA-3). A manifest directory copied under `M`,
+        or an unregistered manifest directory, is reported too (A3); nothing
+        here deletes or adopts one."""
         with closing(self._catalog_db()) as db:
             rows = db.execute("""SELECT mycelia.id, mycelia.name, mycelia.layout, mycelia.slug,
                     mycelia.manifest_fingerprint,
                     CASE WHEN identity_bindings.scope IS NULL THEN 0 ELSE 1 END
                 FROM mycelia LEFT JOIN identity_bindings ON identity_bindings.scope=mycelia.id
                 ORDER BY mycelia.normalized_name, mycelia.id""").fetchall()
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_journal'").fetchone():
+                pending = {scope for scope, in db.execute(
+                    "SELECT DISTINCT mind FROM storage_journal WHERE state!='done'")}
+            else:
+                pending = set()
         known = {row[0] for row in rows}
+        registered_manifests = {self.mycelium_root / row[3]: row[0]
+                                for row in rows if row[2] == "manifest" and row[3]}
         anomalies = []
         for scope, name, layout, slug, fingerprint, bound in rows:
             path = self._registered_path(scope)
@@ -1543,7 +1692,8 @@ class Library:
                 self.require_volume(scope)
                 exists = path.is_file()
             except (OSError, ValueError) as error:
-                anomalies.append({"id": scope, "name": name, "kind": "volume",
+                anomalies.append({"id": scope, "name": name,
+                                  "kind": "migration" if scope in pending else "volume",
                                   "hasStore": False, "bytes": 0, "error": str(error)})
                 continue
             if not bound and exists and self._valid_store(path):
@@ -1555,12 +1705,15 @@ class Library:
                                   "hasStore": exists, "bytes": path.stat().st_size if exists else 0})
         seen = set()
         directories = [self.root]
-        # Orphan reporting is a bounded read-only preview on the recorded
-        # volume. A foreign claim still forbids all registration and writes.
+        # Orphan and manifest-directory reporting is a bounded read-only preview
+        # on the recorded volume. A foreign claim still forbids all registration
+        # and writes.
         stored = self._stored_mycelium_root()
-        if (stored and self.mycelium_root == stored[0] and stored[0].is_dir()
-                and stored[0].resolve() == stored[0] and authority.identity(stored[0]) == stored[1:]):
-            directories.append(stored[0])
+        if (self.mycelium_root != self.root and self.mycelium_root.is_dir()
+                and self.mycelium_root.resolve() == self.mycelium_root
+                and (stored is None or (self.mycelium_root == stored[0]
+                                        and authority.identity(self.mycelium_root) == stored[1:]))):
+            directories.append(self.mycelium_root)
         for directory in directories:
             if not directory.is_dir():
                 continue
@@ -1570,6 +1723,32 @@ class Library:
                     seen.add(path)
                     anomalies.append({"id": match[1], "name": "", "kind": "orphan", "path": str(path),
                                       "hasStore": True, "bytes": path.stat().st_size})
+                    continue
+                if not path.is_dir() or path.is_symlink() or path.resolve() != path:
+                    continue
+                manifest = path / "manifest.json"
+                if not manifest.is_file():
+                    continue
+                data = self.read_manifest(manifest)
+                store = path / "store.sqlite3"
+                exists = store.is_file()
+                bytes_ = store.stat().st_size if exists else 0
+                expected = registered_manifests.get(path)
+                manifest_id = data.get("id") if isinstance(data, dict) and isinstance(data.get("id"), str) else ""
+                if expected is not None and manifest_id == expected:
+                    continue
+                name = path.name
+                if isinstance(data, dict):
+                    name = (data.get("identity") or {}).get("name") or name
+                if manifest_id in known:
+                    # A duplicate copy of a registered mind: report it without
+                    # shadowing the registered store's availability.
+                    manifest_id = ""
+                anomalies.append({
+                    "id": manifest_id, "name": name, "kind": "manifest", "path": str(path),
+                    "hasStore": exists, "bytes": bytes_,
+                    "error": "Manifest directory is not registered in the catalog.",
+                })
         return anomalies
 
     @coordinated

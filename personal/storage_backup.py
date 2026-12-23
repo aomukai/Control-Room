@@ -14,11 +14,25 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from memories import (APP_VERSION, ID, InputError, MANIFEST_KIND, MANIFEST_VERSION, STORE_FORMAT,
-                      checked_database, checked_path, clean_name, file_digest)
+                      _WINDOWS, checked_database, checked_path, clean_name, file_digest)
 from storage_platform import check_folder, capacity
-from storage_migration import connection, generation, pin, require, snapshot, verify
+from storage_migration import connection, generation, pin, require as _require, snapshot, verify
+
+
+def require(condition, message="Inconsistent backup or restore evidence. Manual recovery required."):
+    """A backup or restore refusal, not a migration one (audit B-1).
+
+    Every message-less `require` in this module used to report the migration
+    subsystem's default text, which misdirected the operator."""
+    return _require(condition, message)
+
 
 ROUTINE = ("manual", "scheduled")
+# The pre-`c09f571` writer named archives with 6 hex chars; the current writer
+# uses the full 32. Both shapes are recognised so an update never orphans an
+# archive the operator already holds (MV-3).
+ARCHIVE_NAME = re.compile(r"mycelium-(\d{8}T\d{6}Z)-[a-f0-9]{6,32}\.tar\.gz")
+MARKER_NAME = re.compile(r"\.control-room-backup-[a-f0-9]{32}")
 CHAT = ("chats", "turns", "chat_kinds", "native_details", "chat_identities", "turn_provenance",
         "outbox", "memory_events", "lifecycle_events", "pending_decisions", "processing_jobs",
         "memory_derivations")
@@ -32,8 +46,18 @@ PLAN_FIELDS = {"scope", "created", "shadow", "verifiedMessages", "messageIssues"
 LIMIT = 8 * 1024**3 - 1  # USTAR length field
 
 
+def _private(info):
+    """Owner-private mode, the same rule the live store enforces."""
+    return _WINDOWS or not (info.st_mode & 0o077) and info.st_uid == os.geteuid()
+
+
 def directory(lib, path, *, create=False):
-    """A previously enrolled directory must never be recreated or silently rebound."""
+    """A previously enrolled directory must never be recreated or silently rebound.
+
+    A pre-existing, non-empty folder that is not already an archive-only
+    destination (per-mind archive folders, archives and ownership markers only)
+    is never enrolled silently: it needs explicit informed adoption, and the
+    refusal names the folder and the reason (S2)."""
     checked_path(path)
     check_folder(path if path.exists() else path.parent, backup=True)
     with closing(lib._catalog_db()) as db, db:
@@ -43,12 +67,15 @@ def directory(lib, path, *, create=False):
             path.mkdir(mode=0o700)
             lib._fsync_directory(path.parent)
         require(path.is_dir(), "Expected a backup directory.")
-        try:
-            lib._check_private(path.stat())
-        except ValueError as error:
-            raise InputError("Use a private backup folder (0700 or private exFAT mount masks).") from error
+        if not _private(path.stat()):
+            raise InputError("Use a private backup folder (0700 or private exFAT mount masks).")
         current = tuple(pin(path))
         if row is None and create:
+            strays = _strays(path)
+            if strays:
+                raise InputError(
+                    f"The pre-existing destination '{path}' is not empty and holds files that are "
+                    f"not backup archives (first: {strays[0]}). Adopt it explicitly to enrol it.")
             marker = uuid4().hex
             with (path / (".control-room-backup-" + marker)).open("xb") as out:
                 out.write(marker.encode())
@@ -63,6 +90,124 @@ def directory(lib, path, *, create=False):
             require(marker.is_file() and marker.stat().st_size == 32 and marker.read_bytes() == row[2].encode(),
                     "Missing backup directory marker.")
     return current
+
+
+def _strays(path):
+    """Entries under a destination folder that are neither archives, per-mind
+    archive folders, nor ownership markers (S2).
+
+    Unlike `_destination_contents`, this accepts a per-mind folder that holds
+    archives directly as well as a destination root of per-mind folders, so a
+    folder is rejected only when it truly is not an archive-only destination."""
+    stray = []
+    for entry in sorted(path.iterdir()):
+        if entry.is_file() and (MARKER_NAME.fullmatch(entry.name) or ARCHIVE_NAME.fullmatch(entry.name)):
+            continue
+        if entry.is_dir() and not entry.is_symlink() and ID.fullmatch(entry.name):
+            for item in sorted(entry.iterdir()):
+                if item.is_file() and (MARKER_NAME.fullmatch(item.name) or ARCHIVE_NAME.fullmatch(item.name)):
+                    continue
+                stray.append(f"{entry.name}/{item.name}")
+            continue
+        stray.append(entry.name)
+    return stray
+
+
+def _destination_contents(root):
+    """Classify a destination root's entries: `{mind: [archive names]}` and strays.
+
+    A destination holds per-mind folders of archives, plus optional ownership
+    markers. Anything else means the folder is not a Control Room destination
+    and must never be adopted or enrolled."""
+    archives, others = {}, []
+    for entry in sorted(root.iterdir()):
+        if entry.is_file() and MARKER_NAME.fullmatch(entry.name):
+            continue
+        if entry.is_dir() and ID.fullmatch(entry.name):
+            names, stray = [], []
+            for item in sorted(entry.iterdir()):
+                if item.is_file() and ARCHIVE_NAME.fullmatch(item.name):
+                    names.append(item.name)
+                elif not (item.is_file() and MARKER_NAME.fullmatch(item.name)):
+                    stray.append(item.name)
+            if stray:
+                others.extend(f"{entry.name}/{name}" for name in stray)
+            if names:
+                archives[entry.name] = names
+            continue
+        others.append(entry.name)
+    return archives, others
+
+
+def destination_archives(lib, root=None):
+    """Archives under a destination, grouped by mind folder, whatever the index says."""
+    root = Path(root) if root is not None else lib.backup_root()
+    if not root.is_dir():
+        return {}
+    return _destination_contents(root)[0]
+
+
+def _archive_created(path):
+    """The archive's own timestamp when its name carries one, else its mtime."""
+    match = ARCHIVE_NAME.fullmatch(path.name)
+    if match:
+        try:
+            return datetime.strptime(match.group(1), "%Y%m%dT%H%M%SZ").replace(
+                tzinfo=timezone.utc).isoformat()
+        except ValueError:
+            pass
+    return datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
+
+
+def adopt(lib, *, repair=False):
+    """Enrol the recorded backup destination when it holds only archives.
+
+    The pre-`c09f571` writer left the folder with the process umask and no
+    ownership record, so an update reported the destination "unowned" and
+    disabled backups (MV-2). Adoption is explicit; `repair` tightens the mode to
+    0700, which the live paths require. Archives found on disk are indexed with
+    their digest so they are listed and restorable (MV-3)."""
+    root = lib.backup_root()
+    if not root.exists():
+        return {"adopted": False, "reason": "The backup destination does not exist yet."}
+    require(root.is_dir(), "Expected a backup directory.")
+    with closing(lib._catalog_db()) as db:
+        if db.execute("SELECT 1 FROM backup_directories WHERE path=?", (str(root),)).fetchone():
+            return {"adopted": False, "reason": "The backup destination is already enrolled."}
+    archives, others = _destination_contents(root)
+    if others:
+        raise InputError(f"The folder '{root}' holds files that are not backup archives "
+                         f"(first: {others[0]}). Choose an empty or archive-only folder to adopt.")
+    require(archives, f"The folder '{root}' holds no backup archives to adopt.")
+    lib._check_root()
+    lib._protect(root)
+    registered = set(lib.registered_ids())
+    indexed = 0
+    for scope in sorted(archives):
+        folder = root / scope
+        if not _private(folder.stat()):
+            require(repair, "The backup folder is not private. Adopt with repair to tighten it to 0700.")
+        if scope in registered:
+            known = {row["path"] for row in lib.backup_index(scope)}
+            for name in archives[scope]:
+                path = folder / name
+                if str(path) in known:
+                    continue
+                with closing(lib._catalog_db()) as db, db:
+                    db.execute("INSERT OR IGNORE INTO backup_index VALUES (?,?,?,?,?,?,?)",
+                               (scope, str(path), "manual", _archive_created(path), path.stat().st_size,
+                                datetime.now(timezone.utc).isoformat(), file_digest(path)))
+                indexed += 1
+    if not _private(root.stat()):
+        require(repair, "The backup folder is not private. Adopt with repair to tighten it to 0700.")
+        os.chmod(root, 0o700)
+    directory(lib, root, create=True)
+    for scope in sorted(archives):
+        folder = root / scope
+        if not _private(folder.stat()):
+            os.chmod(folder, 0o700)
+        directory(lib, folder, create=True)
+    return {"adopted": True, "root": str(root), "minds": sorted(archives), "indexed": indexed}
 
 
 def destination(lib, scope, *, create=False):
@@ -353,14 +498,68 @@ def publish(lib, scope, kind, *, before=None):
     return row
 
 
+def migration_archive_state(lib, scope, row):
+    """Availability of the archived copy of a mind's retired legacy store.
+
+    A migration archive is a plain SQLite file beside the mind, not a portable
+    tarball, so it is judged by its recorded size and digest alone (MA-1). The
+    state names why the archive is not usable: `unavailable` when it is gone or
+    unreadable, `diverged` when its bytes no longer match the record."""
+    path = Path(row["path"])
+    try:
+        if checked_database(path).stat().st_size != row["bytes"]:
+            return "diverged"
+        if file_digest(path) != row["sha256"]:
+            return "diverged"
+    except (OSError, ValueError):
+        return "unavailable"
+    return "verified"
+
+
+def archive_state(lib, scope, row):
+    """`verified`, `unavailable` or `incompatible` for one indexed archive.
+
+    Computed from the file, not from the index claim: a missing, resized or
+    digest-mismatched archive is `unavailable`, and a name this build cannot
+    recognise is `incompatible` (MV-3)."""
+    path = Path(row["path"])
+    try:
+        info = checked_database(path).stat()
+    except (OSError, ValueError):
+        return "unavailable"
+    if info.st_size != row["bytes"]:
+        return "unavailable"
+    if not ARCHIVE_NAME.fullmatch(path.name):
+        return "incompatible"
+    try:
+        if file_digest(path) != row["sha256"]:
+            return "unavailable"
+    except OSError:
+        return "unavailable"
+    return "verified"
+
+
 def indexed(lib, scope, archive):
     path = checked_database(Path(archive))
-    require(path.parent == destination(lib, scope) and re.fullmatch(
-        r"mycelium-\d{8}T\d{6}Z-[a-f0-9]{32}\.tar\.gz", path.name), "Unrecognized archive location.")
+    require(path.parent == destination(lib, scope) and ARCHIVE_NAME.fullmatch(path.name),
+            "Unrecognized archive location.")
     row = next((r for r in lib.backup_index(scope) if r["path"] == str(path)), None)
     require(row and row["kind"] in (*ROUTINE, "pre-restore") and row["verified"]
             and path.stat().st_size == row["bytes"], "Unavailable backup.")
     return row
+
+
+def _same_moment(first, second):
+    """Two ISO timestamps naming the same instant to the second.
+
+    An adopted archive's index row is derived from its filename, which carries
+    only whole seconds; the archive's own `created` has microseconds. The digest
+    binds the bytes, so the timestamp is a cross-check, not the identity."""
+    try:
+        return (datetime.fromisoformat(first).replace(microsecond=0)
+                == datetime.fromisoformat(second).replace(microsecond=0))
+    except (TypeError, ValueError):
+        return False
 
 
 def preview(lib, scope, archive, digest=None):
@@ -374,7 +573,8 @@ def preview(lib, scope, archive, digest=None):
     with TemporaryDirectory(dir=lib.root) as work:
         meta = validate(lib, scope, Path(archive), Path(work), digest, mind)
         if mind:
-            require(meta["kind"] == row["kind"] and meta["created"] == row["created"])
+            require(meta["kind"] == row["kind"] and _same_moment(meta["created"], row["created"]),
+                    "Archive does not match its index record.")
         return {**meta, "archiveDigest": digest}
 
 
@@ -408,9 +608,9 @@ def prune(lib, scope):
 def status(lib, *, registered=None):
     policy = lib.backup_policy()
     minds = []
-    policy.update(available=True, verified=False, error=None)
+    policy.update(available=True, verified=False, adoptable=False, error=None)
+    root = lib.backup_root()
     try:
-        root = lib.backup_root()
         if not policy["external"]:
             lib._check_root()
         with closing(lib._catalog_db()) as db:
@@ -424,6 +624,12 @@ def status(lib, *, registered=None):
             check_folder(root.parent, backup=True)
     except (ValueError, OSError) as error:
         policy.update(available=False, error=str(error))
+    try:
+        if not policy["verified"] and root.is_dir():
+            archives, others = _destination_contents(root)
+            policy["adoptable"] = not others and bool(archives)
+    except (ValueError, OSError):
+        policy["adoptable"] = False
     with closing(lib._catalog_db()) as db:
         attempts = {scope: dict(kind=kind, started=started, state=state)
                     for scope, kind, started, state in db.execute("SELECT mind,kind,started,state FROM backup_attempt")}
@@ -431,13 +637,15 @@ def status(lib, *, registered=None):
         scope = mind["id"]
         rows = []
         for row in lib.backup_index(scope):
+            # The archived copy of the mind's retired legacy source is not a
+            # portable tarball, but its availability is surfaced too (MA-1).
             if row["kind"] == "migration-archive":
-                continue
-            try:
-                indexed(lib, scope, row["path"])
-                row["available"] = file_digest(Path(row["path"])) == row["sha256"]
-            except (ValueError, OSError):
-                row["available"] = False
+                row["state"] = migration_archive_state(lib, scope, row)
+                row["retiredSource"] = mind.get("retiredSource")
+            else:
+                row["state"] = archive_state(lib, scope, row)
+            row["available"] = row["state"] == "verified"
+            row["reason"] = None if row["available"] else row["state"]
             rows.append(row)
         error_message = policy["error"]
         try:

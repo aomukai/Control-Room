@@ -266,7 +266,8 @@
       const state = archive.available ? "Digest checked" : "Unavailable or digest mismatch";
       item.append(line(`${stamp(archive.created)} · ${archive.kind} · ${state} · ${archive.path}`));
     }
-    const archives = (mind.archives || []).filter((archive) => archive.verified && archive.available && archive.kind !== "pre-restore");
+    const archives = (mind.archives || []).filter((archive) => archive.verified && archive.available
+      && archive.kind !== "pre-restore" && archive.kind !== "migration-archive");
     const actions = document.createElement("div");
     actions.className = "actions";
     if (archives.length) {
@@ -483,7 +484,14 @@
     select("minds", { focus: true });
   }
   const upgrade = element("storage-upgrade");
-  element("storage-review").addEventListener("click", () => { upgrade.close(); manage(); });
+  const noticeKey = "control-room.storage-notice.v1";
+  // The notice is acknowledged when the operator opens the destination
+  // settings, and only then: dismissing it leaves it due again.
+  element("storage-review").addEventListener("click", () => {
+    try { localStorage.setItem(noticeKey, "acknowledged"); } catch { /* optional */ }
+    upgrade.close();
+    manage();
+  });
   element("storage-later").addEventListener("click", () => upgrade.close());
   window.addEventListener("hashchange", () => {
     if (window.location.hash === "#storage-settings" && !dialog.open) {
@@ -495,12 +503,10 @@
     if (window.location.hash === "#storage-settings") return mind ? manage() : openSetup();
     if (!mind) return;
     try {
-      const key = "control-room.storage-notice.v1";
-      if (localStorage.getItem(key)) return;
+      if (localStorage.getItem(noticeKey)) return;
       const data = await request("/api/storage");
       if (data.readOnly || !data.minds.some(m => m.layout === "legacy")) return;
       upgrade.showModal();
-      localStorage.setItem(key, "shown");
     } catch { /* Setup remains available through Settings. */ }
   };
   element("storage-discover").addEventListener("click", () => void discover());

@@ -323,3 +323,87 @@ All new disposable fixtures, scripts, profiles, caches and logs were under `/tmp
 - Earlier runs exposed routing fixtures with placeholder tables. Those tests now construct the required read schema. A run that loaded the earlier catalog initializer and later backup code failed on the new attempt table. Results above are from fresh processes after both changes. An initial browser run found a disconnected response being translated to a second HTTP error. After preserving the existing broken-connection handler, Firefox and all 13 operator/Settings Python tests passed again without host tracebacks. The broad run preceded this last exception-routing adjustment.
 
 **Production remains NO-GO.** Keep earlier safety gates in place. Independent deployment review, supervised ownership transfer and recovery, environmental qualification and Mercury consumer integration remain outstanding. Stop here for separate approval before Phase 6. No reasoning-effort configuration changes.
+
+## Integration candidate — the storage work ported onto the stable release
+
+The Option A integration candidate lives on `rehearsal/storage` in the `/tmp/cr-rehearsal` worktree.
+It is the stable release commit `e45a942` plus the twelve storage commits `66fd015..09c2fd0`, with the
+storage work that landed on `main` after that series ported on top as a single change. `main` is at
+`e945fa3`, 25 commits ahead of `origin/main` (`9446389`).
+
+Ported from `main`: `personal/storage_backup.py` verbatim from `a2d68ee`, `personal/memories.py`,
+`personal/storage_migration.py`, `personal/storage_authority.py`, `personal/backup_scheduler.py`,
+`personal/storage_recovery.py`, the new `personal/recover_storage.py`, the new
+`personal/tests/test_storage_lifecycle_e2e.py`, the storage test updates,
+`Library.adopt_backup_destination` (`personal/memories.py:1031-1035`, verbatim from `main`), the three
+adoption tests in `personal/tests/test_storage_backup.py` (now byte-identical to `main`'s copy), and
+`host.py`'s S1 bounded discovery (`discover_storage`, `DISCOVER_DEADLINE = 5.0`, the `verify` field on
+`POST /api/storage/discover`). Adoption stays a library surface: no route, no button.
+
+Excluded, each verified with `git merge-base --is-ancestor <commit> e45a942` reporting a non-ancestor
+(so `main`-only):
+
+- `695efc9` release installation, build handshake and activation, with its `adopt` HTTP route, its
+  **Adopt this folder** button, contract §5.5 and the Phase 7 register. The candidate is
+  handshake-free: no `X-Control-Room-Build`, no `GET /api/version`, no `/api/activation/*`.
+- `599de8f` provider-aware reasoning effort.
+- `f21ad58` task-scratch turn-ownership binding.
+
+Consequence for this document: the Phase 7 register and `MV-1`–`MV-6` describe release and handshake
+work that is **not** in the candidate, and Phase 8's handshake prose does not apply either. Phase 8's
+storage findings do, because their code is ported; the reconciliation is:
+
+| Finding | Disposition in the candidate | Evidence |
+|---|---|---|
+| MA-1 | Resolved — the migration archive is stat'ed, not trusted from the index row | `storage_migration.migration_archive_state`; `test_storage_recovery` |
+| MA-2 | Resolved for the library path; HTTP activation still gated | `storage_recovery.recover`/`discard` through `Library.recover_migration`; `POST /api/storage/migrate` still refuses |
+| MA-3 | Resolved — `scan_anomalies` reports a `migration` kind, so the 409 lease check covers it | |
+| MA-4 | Resolved — the durable `storage_retirement` row shares the migrate-`done` transaction | |
+| MA-5 | Resolved — a substituted or unmounted root produces the designed refusal | `_check_root` / `_mount_mycelium_root` |
+| A1 | Resolved, fail-closed — `reserve_mounts` keys on the canonical `(st_dev, st_ino)` identity | shared `own_data_root` helper in `personal/tests/support.py` |
+| A2 | Resolved — `_check_root` preserves the claim's message | |
+| A3 | Resolved — a `manifest` kind reports unregistered manifest directories | |
+| A4 | Resolved — `_initialize` records the identity after the claim | |
+| A5, A6 | Deferred, documented — unchanged | |
+| A7 | Deferred, documented — the blind spot is now stated in contract §5.4 | the manifest member bytes are hashed and compared with the catalog fingerprint on a gated access, `personal/memories.py` ~544-549 |
+| S1 | Resolved — bounded discovery, `quick_check` preview, 5 s deadline off the request thread | `POST /api/storage/discover` |
+| S2 | Resolved — `_strays` classifies the folder; adoption proceeds on archives alone or refuses naming what it found | `test_adoption_refuses_a_folder_that_is_not_only_archives` |
+| S3, S5 | Deferred, documented — unchanged | `POST /api/storage/backups` answers `Unknown backup action.`; retention only through `Library.prune_backups(confirm=True)` |
+| S4 | Resolved — the notice is acknowledged on the storage-review click, not when the dialog opens | `personal/public/storage.js` |
+| S6 | Open — external; no Mercury consumer exists in that checkout | |
+| B-1 | Resolved — `storage_backup.require` gives backup and restore their own refusal message | |
+| B-2 | Resolved — an unreadable cursor is quarantined and the scheduler starts empty | |
+| B-3 | Contained, documented; reconciled in contract §7 | publish verifies under `TemporaryDirectory(dir=lib.root)` (`storage_backup.py:443,478`), preview at `:573`, `storage_restore.prepare` at `storage_restore.py:77` |
+| B-4 | Resolved — an empty sweep records success; the due time is `min(nextDue, retryAt)` | |
+| B-5 | Deferred, documented; reconciled in contract §7 | the digest comes from the `backup_index` row, validation recomputes `meta.json` from the same bytes, a fresh recovery needs an externally supplied digest, and `public/storage.js:284` tells the operator to keep it separately |
+| B-6 | Deferred, documented — `backup_status()` still hashes every archive under the barrier | |
+| R1 | Resolved — a fenced partial removal is its own inventory item with a guarded offline retry | `test_runtime_recovery.py:100` |
+| R2 | Resolved — the lost duplicate-successor race reports a distinct, stable diagnostic | `test_runtime_recovery.py:135` |
+| R3, R4 | Contained and deferred, unchanged | `DELETE /api/storage/runtime` untouched, `cleanupEnabled: False` |
+
+Contract corrections made while porting, each checked against the candidate code rather than `main`'s
+text:
+
+- §5.4 gains the A7 paragraph: the binding proves *which* directory a path resolves to, not its
+  contents, and a consistent in-place rewrite of a store file is the documented blind spot.
+- §7 backup step 1 stages the snapshot under the data root `D` rather than on the destination
+  filesystem, and step 3 verifies in a scratch directory under `D`. `lib.root` is the data root `D`,
+  constructed at `personal/host.py:1503`.
+- §7's restore sentence staged under `M` and claimed a staging space check. It now stages under `D`
+  and drops the claim: no restore path performs a capacity check. `capacity()` is used only at
+  `memories.py:843` (relocation probe), `storage_backup.py:441-442` (backup staging) and
+  `storage_migration.py:283`.
+
+Evidence, all from `/tmp/cr-rehearsal` with
+`CONTROL_ROOM_MYCELIUM_SOURCE=/home/aomukai/Ninereeds/Mycelium`, `PYTHONPATH=personal` and the
+development Mycelium interpreter. No live service, no production store or data root, no push.
+
+- `python -B -m unittest discover -s personal/tests -p test_storage_backup.py` — 11 tests OK (8 before
+  the port).
+- Green earlier on this branch: `node --test personal/tests/*.test.js` 60 pass,
+  `test_storage_lifecycle_e2e.py` 9 OK, `test_storage_operator.py` 8 OK 1 skipped,
+  `test_storage_recovery.py` 10 OK, `test_backup_scheduler.py` 13 OK. The port's last edits touched no
+  JavaScript.
+
+Production remains **NO-GO** for this candidate until the development-instance proof against a copy of
+the authoritative store and the operator's approval.
