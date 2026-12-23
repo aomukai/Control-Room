@@ -37,13 +37,12 @@ class Outline(HTMLParser):
 
     def handle_starttag(self, tag, attributes):
         attributes = dict(attributes)
-        if tag in VOID:
-            return
-        self.open.append((tag, attributes.get("id")))
         element_id = attributes.get("id")
         if element_id and element_id not in self.attrs:
             self.attrs[element_id] = attributes
-            self.parents[element_id] = [name for _, name in self.open[:-1] if name]
+            self.parents[element_id] = [name for _, name in self.open if name]
+        if tag not in VOID:
+            self.open.append((tag, element_id))
 
     def handle_endtag(self, tag):
         for position in range(len(self.open) - 1, -1, -1):
@@ -114,6 +113,43 @@ class StorageSurfaceTest(unittest.TestCase):
             self.assertIn("storage-panel-memories", lineage)
             self.assertIn("storage-settings", lineage)
             self.assertIn("settings-view", lineage)
+
+    def test_the_location_block_and_the_move_dialogs_replace_the_legacy_form(self):
+        """The destination settings, the browse/move dialogs and the progress record."""
+        outline = Outline()
+        outline.feed(INDEX.read_text(encoding="utf-8"))
+        for element_id in ("storage-location", "storage-location-status", "storage-root-form",
+                           "storage-root-path", "storage-root-browse", "storage-root-status",
+                           "storage-root-error", "storage-root-check", "storage-migrate",
+                           "storage-discover", "storage-discovery"):
+            self.assertIn(element_id, outline.attrs)
+            self.assertIn("storage-panel-minds", outline.parents[element_id])
+        # One relocation at a time: the move is offered only after a destination
+        # has been checked, so it starts disabled.
+        self.assertIn("disabled", outline.attrs["storage-migrate"])
+        for dialog, ids in (
+            ("storage-browse-dialog", ("storage-browse-title", "storage-browse-path", "storage-browse-list",
+                                       "storage-browse-error", "storage-browse-up", "storage-browse-home",
+                                       "storage-browse-choose", "storage-browse-cancel")),
+            ("storage-migrate-dialog", ("storage-migrate-title", "storage-migrate-target", "storage-migrate-notes",
+                                        "storage-migrate-error", "storage-migrate-move", "storage-migrate-backup",
+                                        "storage-migrate-connect", "storage-migrate-cancel")),
+            ("storage-progress", ("storage-progress-title", "storage-progress-summary", "storage-progress-steps",
+                                  "storage-progress-error", "storage-progress-reload", "storage-progress-close")),
+        ):
+            self.assertIn(dialog, outline.attrs)
+            for element_id in ids:
+                self.assertIn(dialog, outline.parents[element_id])
+        self.assertEqual(outline.parents["storage-progress-steps"], ["storage-progress"])
+        self.assertIn("hidden", outline.attrs["storage-progress-reload"])
+        self.assertIn("hidden", outline.attrs["storage-progress-close"])
+        # The onboarding dialog hands the operator to the destination settings.
+        for element_id in ("storage-upgrade-title", "storage-review", "storage-later"):
+            self.assertIn("storage-upgrade", outline.parents[element_id])
+        # The qualified, dry-run-only form and its wording are gone.
+        self.assertNotIn("storage-root-save", outline.attrs)
+        self.assertNotIn("migration-plan", outline.attrs)
+        self.assertNotIn("Migration is disabled pending qualification", INDEX.read_text(encoding="utf-8"))
 
     def test_the_storage_panel_tabs_bind_their_panels(self):
         outline = Outline()

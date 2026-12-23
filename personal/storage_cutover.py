@@ -181,12 +181,19 @@ def detach(argv, *, data_root):
     Prefers a transient systemd user unit, so the operator can see and stop it;
     without `systemd-run` or a user bus it falls back to a detached child with
     its own session and a log file the report names. `--detach` becomes `--run`
-    so the child performs the work instead of detaching again."""
+    so the child performs the work instead of detaching again.
+
+    The transient unit starts with the manager's environment and working
+    directory, not the caller's, so the module directory is passed explicitly:
+    without it the unit cannot import `storage_cutover` and the cutover would
+    silently never run."""
     argv = ["--run" if item == "--detach" else item for item in argv]
     runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
     if shutil.which("systemd-run") and Path(runtime, "bus").is_socket():
-        result = subprocess.run(["systemd-run", "--user", "--unit", DETACHED_UNIT,
-                                 "--collect", *argv], capture_output=True, text=True)
+        result = subprocess.run(["systemd-run", "--user", "--unit", DETACHED_UNIT, "--collect",
+                                 f"--working-directory={MODULE_DIRECTORY}",
+                                 f"--setenv=PYTHONPATH={MODULE_DIRECTORY}", *argv],
+                                capture_output=True, text=True)
         if result.returncode == 0:
             return {"started": True, "unit": DETACHED_UNIT, "dataRoot": str(data_root),
                     "argv": argv}

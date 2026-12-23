@@ -3,6 +3,8 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const src = require('node:fs').readFileSync(`${__dirname}/../public/storage.js`, 'utf8');
 
+const PENDING_KEY = 'control-room.storage-operation.v1';
+
 // The storage module binds the Settings markup to the host routes, so the
 // fixture records every element it touches and every request it makes.
 function node(id = '') {
@@ -12,7 +14,7 @@ function node(id = '') {
   const classes = new Set();
   return {
     id, value: '', textContent: '', className: '', type: '', checked: false,
-    hidden: false, disabled: false, dataset: {}, attrs: attributes, children: kids,
+    hidden: false, disabled: false, open: false, dataset: {}, attrs: attributes, children: kids,
     classList: {
       toggle(name, force) {
         const on = force === undefined ? !classes.has(name) : Boolean(force);
@@ -33,6 +35,19 @@ function node(id = '') {
     },
     append(...items) { kids.push(...items); },
     replaceChildren(...items) { kids.length = 0; kids.push(...items); },
+    insertBefore(...items) { kids.push(...items); },
+    querySelector(selector) {
+      const match = /^\[data-([\w-]+)="(.*)"\]$/.exec(selector);
+      const walk = (item) => {
+        for (const child of item.children || []) {
+          if (match && child.dataset[match[1]] === match[2]) return child;
+          const found = walk(child);
+          if (found) return found;
+        }
+        return null;
+      };
+      return walk(this);
+    },
     querySelectorAll(selector) {
       const found = [];
       const walk = (item) => {
@@ -44,6 +59,9 @@ function node(id = '') {
       walk(this);
       return found;
     },
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+    click() { this.emit('click'); },
     focus() {},
   };
 }
@@ -52,7 +70,7 @@ class CustomEvent {
   constructor(type, options = {}) { this.type = type; this.detail = options.detail; }
 }
 
-function fixture() {
+function fixture(setup = {}) {
   const nodes = new Map();
   const get = (id) => {
     if (!nodes.has(id)) nodes.set(id, node(id));
@@ -64,10 +82,13 @@ function fixture() {
     tab.dataset.storageTab = name;
     return tab;
   });
+  const store = new Map(Object.entries(setup.stored || {}));
+  if (setup.pending) store.set(PENDING_KEY, JSON.stringify(setup.pending));
   const ctx = {
     console, CustomEvent,
     document: {
       body: node('body'),
+      activeElement: null,
       getElementById: get,
       createElement: (tag) => node(tag),
       createTextNode: (text) => ({ text }),
@@ -76,16 +97,36 @@ function fixture() {
       querySelectorAll: (selector) => (selector === '[data-storage-tab]' ? tabs : []),
     },
     events: [],
-    responses: {},
+    responses: setup.responses || {},
     requests: [],
+    reloads: [],
+    store,
+    timers: [],
+    windowListeners: {},
+    localStorage: {
+      getItem: (key) => (store.has(key) ? store.get(key) : null),
+      setItem: (key, value) => store.set(key, String(value)),
+      removeItem: (key) => store.delete(key),
+    },
+    // The polling loop reschedules itself; the test decides when time passes.
+    setTimeout: (handler) => ctx.timers.push(handler),
+    tick() { for (const handler of ctx.timers.splice(0)) handler(); },
     navigator: { clipboard: { writeText: async () => {} } },
-    window: { confirm: () => true, addEventListener() {} },
+    window: {
+      confirm: () => true,
+      location: { hash: '', reload: () => ctx.reloads.push(Date.now()) },
+      addEventListener: (type, handler) => {
+        if (!ctx.windowListeners[type]) ctx.windowListeners[type] = [];
+        ctx.windowListeners[type].push(handler);
+      },
+    },
   };
   ctx.request = async (url, options = {}) => {
     ctx.requests.push({ url, options });
     const spec = ctx.responses[`${options.method || 'GET'} ${url}`] ?? ctx.responses[url];
     if (!spec) return {};
-    if (spec.error) throw new Error(spec.error);
+    if (typeof spec === 'function') return spec({ url, options });
+    if (spec.error) throw Object.assign(new Error(spec.error), { serverMessage: spec.serverMessage });
     return spec.body;
   };
   ctx.element = get;
@@ -107,7 +148,54 @@ const STORAGE = {
     policy: { root: '/backups', intervalHours: 24, retention: 3, external: true },
     minds: [{ id: 'a', name: 'Alpha', destination: '/backups/a', lastBackup: '2026-12-20T10:00:00+00:00', verified: 2, archives: [] }],
   },
+  service: 'control-room.service',
+  readOnly: false,
 };
+
+const body = (overrides = {}) => ({ ...STORAGE, ...overrides });
+
+// The destination the module is about to be told to move to.
+const PLAN = {
+  myceliumRoot: '/new/mycelium', previous: '/mycelium', exists: false, legacy: false,
+  freeBytes: 2 ** 40, filesystem: 'ext4', mindsToRelocate: ['a'], mindsToMigrate: [],
+};
+const TARGET = PLAN.myceliumRoot;
+const STARTED = new Date(Date.now() - 60_000).toISOString();
+
+const operation = (steps, extra = {}) => ({
+  operation: 'cutover', scope: null, target: TARGET, state: 'running',
+  started: STARTED, updated: new Date().toISOString(), error: null, restart: null, steps, ...extra,
+});
+const FINISHED = [{ name: 'stop', state: 'done' }, { name: 'relocate', state: 'done' },
+                  { name: 'migrate', state: 'done' }, { name: 'start', state: 'done' }];
+
+const handlers = (overrides = {}) => ({
+  '/api/storage': { body: body() },
+  '/api/storage/root': { body: PLAN },
+  '/api/storage/adopt': { body: { candidates: [] } },
+  ...overrides,
+});
+
+// Check the destination, then ask for the move, the way an operator would.
+async function moveOnce(ctx) {
+  await ctx.window.selectStoragePanel('minds');
+  await flush();
+  ctx.element('storage-root-path').value = TARGET;
+  ctx.element('storage-root-check').emit('click');
+  await flush();
+  ctx.element('storage-migrate').emit('click');
+  ctx.element('storage-migrate-move').emit('click');
+  await flush();
+}
+
+const phases = (ctx) => ctx.element('storage-progress-steps').children
+  .map((item) => [item.dataset.phase, item.className]);
+
+// A request body built inside the module's own realm, read back in this one.
+const sent = (call) => JSON.parse(JSON.stringify(call.options.body));
+
+const resumed = { kind: 'cutover', target: TARGET, migrate: true, priorStarted: null, started: null,
+                  launched: new Date(Date.now() - 30_000).toISOString() };
 
 test('the tab list swaps the visible panel and announces the change', async () => {
   const ctx = fixture();
@@ -122,15 +210,18 @@ test('the tab list swaps the visible panel and announces the change', async () =
   assert.equal(tab.classList.contains('is-active'), true);
   assert.equal(ctx.document.getElementById('storage-tab-minds').getAttribute('aria-selected'), 'false');
   assert.deepEqual(ctx.events.map((event) => [event.type, event.detail.name]), [['storage-panel-change', 'backups']]);
-  assert.deepEqual(ctx.requests.map((request) => request.url), ['/api/storage']);
+  const probes = () => ctx.requests.map((request) => request.url);
+  assert.deepEqual(probes(), ['/api/storage/operation', '/api/storage']);
 });
 
-test('the minds panel summarises the roots, the minds and the backup policy', async () => {
+test('the minds panel summarises the location, the minds and the backup policy', async () => {
   const ctx = fixture();
   ctx.responses['/api/storage'] = { body: STORAGE };
   await ctx.window.selectStoragePanel('minds');
   await flush();
   assert.match(ctx.document.getElementById('storage-roots').textContent, /Mycelium: \/mycelium/);
+  assert.match(ctx.document.getElementById('storage-roots').textContent, /available, volume identity checked/);
+  assert.match(ctx.document.getElementById('storage-location-status').textContent, /lives in its own folder/);
   assert.match(ctx.document.getElementById('storage-summary').textContent, /1 registered mind · 1 active/);
   const minds = ctx.document.getElementById('storage-minds');
   assert.equal(minds.children.length, 1);
@@ -170,21 +261,33 @@ test('runtime deletion stays disabled even for obsolete server eligibility', asy
   box.checked = true;
   box.emit('change');
   assert.equal(ctx.document.getElementById('runtime-delete').disabled, true);
-  assert.equal(ctx.requests.length, 1);
+  assert.deepEqual(ctx.requests.map((request) => request.url), ['/api/storage/operation', '/api/storage/runtime']);
+  assert.equal(ctx.requests.filter((request) => request.options.body).length, 0);
 });
 
-test('migration is a dry run only and renders the backend target', async () => {
-  const ctx = fixture();
-  ctx.responses['/api/storage'] = {body: {...STORAGE, minds:[{...STORAGE.minds[0], layout:'legacy'}]}};
-  ctx.responses['/api/storage/migrate'] = {body:{source:'/old',target:'/new',requiredBytes:10,freeBytes:99,sufficient:true}};
-  ctx.window.selectStoragePanel('minds');
+test('the move dialog names the legacy minds it converts, and the panel has one entry point', async () => {
+  const ctx = fixture({ responses: handlers({
+    '/api/storage': { body: body({ minds: [{ ...STORAGE.minds[0], layout: 'legacy' }] }) },
+    // A plain root switch would strand this mind, so the host names it; a move
+    // relocates it and converts the legacy mind the registered list knows.
+    '/api/storage/root': { body: { ...PLAN, mindsToRelocate: [], mindsToMigrate: ['Alpha'] } },
+  }) });
+  await ctx.window.selectStoragePanel('minds');
   await flush();
-  const row = ctx.element('storage-minds').children[0];
-  row.children[3].children.find(child => child.textContent === 'Preview migration').emit('click');
+  const actions = ctx.element('storage-minds').children[0].children[3];
+  assert.equal(actions.children.some((child) => child.textContent === 'Preview migration'), false);
+  ctx.element('storage-root-path').value = TARGET;
+  ctx.element('storage-root-check').emit('click');
   await flush();
-  assert.match(ctx.element('migration-plan').textContent, /Execution disabled.*old.*new/);
-  assert.equal(ctx.requests.at(-1).options.body.dryRun, true);
-  assert.equal(ctx.requests.length, 2);
+  const shown = ctx.element('storage-root-status').textContent;
+  assert.match(shown, /\/new\/mycelium will be created/);
+  assert.doesNotMatch(shown, /legacy/i);
+  assert.deepEqual(ctx.requests.map((request) => request.url),
+    ['/api/storage/operation', '/api/storage', '/api/storage/root', '/api/storage/adopt']);
+  ctx.element('storage-migrate').emit('click');
+  assert.match(ctx.element('storage-migrate-notes').textContent,
+    /Legacy mind converted on the way: Alpha\./);
+  assert.equal(ctx.requests.filter((request) => request.url === '/api/storage/cutover').length, 0);
 });
 
 test('a failed refresh removes stale healthy status and controls', async () => {
@@ -196,6 +299,182 @@ test('a failed refresh removes stale healthy status and controls', async () => {
   assert.equal(ctx.element('storage-minds').children.length, 0);
   assert.equal(ctx.element('backup-policy-form').hidden, true);
   assert.equal(ctx.element('backup-error').textContent, 'Disconnected');
+});
+
+test('checking a destination offers the move, the backup and the connection', async () => {
+  const ctx = fixture({ responses: handlers({
+    '/api/storage/adopt': { body: { candidates: [{ path: '/new/mycelium/a', id: 'a', valid: true }] } },
+  }) });
+  await ctx.window.selectStoragePanel('minds');
+  await flush();
+  assert.equal(ctx.element('storage-migrate').disabled, true);
+  ctx.element('storage-root-path').value = TARGET;
+  ctx.element('storage-root-check').emit('click');
+  await flush();
+  assert.equal(ctx.element('storage-migrate').disabled, false);
+  const shown = ctx.element('storage-root-status').textContent;
+  assert.match(shown, /Free space: 1.0 TiB/);
+  assert.match(shown, /1 independent mind move with the folder/);
+  assert.match(shown, /1 existing Mycelium mind found here/);
+  const check = ctx.requests.find((request) => request.url === '/api/storage/root');
+  assert.deepEqual(sent(check), { path: TARGET, dryRun: true });
+  ctx.element('storage-migrate').emit('click');
+  assert.equal(ctx.element('storage-migrate-dialog').open, true);
+  assert.equal(ctx.element('storage-migrate-move').hidden, false);
+  assert.equal(ctx.element('storage-migrate-connect').hidden, false);
+  assert.equal(ctx.element('storage-migrate-backup').disabled, false);
+  assert.match(ctx.element('storage-migrate-notes').textContent,
+    /Moving stops and restarts Control Room \(control-room\.service\)/);
+  assert.equal(ctx.requests.filter((request) => request.url === '/api/storage/cutover').length, 0);
+  ctx.element('storage-migrate-connect').emit('click');
+  await flush();
+  const adopted = ctx.requests.filter((request) => request.url === '/api/storage/adopt').at(-1);
+  assert.deepEqual(sent(adopted), { path: TARGET, confirm: true });
+  assert.equal(ctx.element('storage-root-status').textContent, `Connected the existing Mycelium at ${TARGET}.`);
+  assert.equal(ctx.store.has(PENDING_KEY), false);
+});
+
+test('a move follows the backend through all seven phases and reloads only on its word', async () => {
+  let root = '/mycelium';
+  let current = null;
+  let submissions = 0;
+  const ctx = fixture({ responses: handlers({
+    '/api/storage': () => body({ roots: { ...STORAGE.roots, mycelium: root } }),
+    '/api/storage/operation': () => current || { state: 'idle' },
+    '/api/storage/cutover': () => { submissions += 1; current = operation([{ name: 'stop', state: 'done' }]); return { started: true }; },
+  }) });
+  await moveOnce(ctx);
+  assert.equal(submissions, 1);
+  assert.equal(ctx.element('storage-migrate-dialog').open, false);
+  assert.equal(ctx.element('storage-progress').open, true);
+  assert.deepEqual(phases(ctx), [['validate', 'is-done'], ['stop', 'is-done'], ['transfer', 'is-active'],
+                                 ['verify', ''], ['activate', ''], ['restart', ''], ['reconnect', '']]);
+  assert.equal(ctx.element('storage-progress-summary').textContent, 'Transferring Mycelium… (3 of 7)');
+  // The operation identity is written down before the host is stopped, and the
+  // backend's own start stamp replaces the guess as soon as it answers.
+  const stored = JSON.parse(ctx.store.get(PENDING_KEY));
+  assert.equal(stored.target, TARGET);
+  assert.equal(stored.started, STARTED);
+  // While the move runs every submission is refused, in the dialog and behind it.
+  assert.equal(ctx.element('storage-migrate-move').disabled, true);
+  ctx.element('storage-migrate-move').emit('click');
+  ctx.element('storage-migrate').emit('click');
+  await flush();
+  assert.equal(submissions, 1);
+  // Success is the backend's word: the phases close only with its finished record.
+  root = TARGET;
+  current = operation(FINISHED, { state: 'done' });
+  ctx.tick();
+  await flush();
+  assert.equal(ctx.element('storage-progress-steps').querySelector('[data-phase="reconnect"]').className, 'is-done');
+  assert.deepEqual(phases(ctx).slice(0, 2), [['validate', 'is-done'], ['stop', 'is-done']]);
+  assert.equal(ctx.element('storage-progress-summary').textContent, 'Reloading…');
+  assert.equal(ctx.reloads.length, 1);
+  assert.equal(ctx.store.has(PENDING_KEY), false);
+});
+
+test('a finished operation still waits for the host to report the new location', async () => {
+  let root = '/mycelium';
+  let current = null;
+  const ctx = fixture({ responses: handlers({
+    '/api/storage': () => body({ roots: { ...STORAGE.roots, mycelium: root } }),
+    '/api/storage/operation': () => current || { state: 'idle' },
+    '/api/storage/cutover': () => { current = operation([{ name: 'stop', state: 'done' }]); return { started: true }; },
+  }) });
+  await moveOnce(ctx);
+  current = operation(FINISHED, { state: 'done' });
+  ctx.tick();
+  await flush();
+  assert.equal(ctx.reloads.length, 0);
+  assert.equal(ctx.element('storage-progress-summary').textContent, 'Waiting for the backend to confirm the new location…');
+  assert.equal(ctx.element('storage-progress-error').textContent, '');
+  root = TARGET;
+  ctx.tick();
+  await flush();
+  assert.equal(ctx.reloads.length, 1);
+  assert.equal(ctx.element('storage-progress-summary').textContent, 'Reloading…');
+});
+
+test('a reload resumes the recorded cutover without submitting a second one', async () => {
+  let current = operation([{ name: 'stop', state: 'done' }]);
+  let submissions = 0;
+  const ctx = fixture({ pending: resumed, responses: handlers({
+    '/api/storage/operation': () => current,
+    '/api/storage/cutover': () => { submissions += 1; return { started: true }; },
+  }) });
+  await flush();
+  assert.equal(submissions, 0);
+  assert.equal(ctx.element('storage-progress').open, true);
+  assert.equal(ctx.element('storage-migrate-move').disabled, true);
+  assert.equal(ctx.element('storage-progress-summary').textContent, 'Transferring Mycelium… (3 of 7)');
+  assert.equal(JSON.parse(ctx.store.get(PENDING_KEY)).started, STARTED);
+  current = operation(FINISHED, { state: 'done' });
+  ctx.responses['/api/storage'] = { body: body({ roots: { ...STORAGE.roots, mycelium: TARGET } }) };
+  ctx.tick();
+  await flush();
+  assert.equal(ctx.reloads.length, 1);
+  assert.equal(ctx.store.has(PENDING_KEY), false);
+});
+
+test('a host already running a cutover is adopted instead of restarted', async () => {
+  let submissions = 0;
+  const ctx = fixture({ responses: handlers({
+    '/api/storage/operation': () => operation([{ name: 'stop', state: 'done' }]),
+    '/api/storage/cutover': () => { submissions += 1; return { started: true }; },
+  }) });
+  await flush();
+  assert.equal(submissions, 0);
+  assert.equal(ctx.element('storage-progress').open, true);
+  const stored = JSON.parse(ctx.store.get(PENDING_KEY));
+  assert.equal(stored.target, TARGET);
+  assert.equal(stored.started, STARTED);
+});
+
+test('a temporary disconnection keeps observing the recorded operation', async () => {
+  let current = operation([{ name: 'stop', state: 'done' }]);
+  let submissions = 0;
+  let reachable = true;
+  const ctx = fixture({ pending: resumed, responses: handlers({
+    '/api/storage/operation': () => {
+      if (!reachable) throw new Error('Failed to fetch');
+      return current;
+    },
+    '/api/storage/cutover': () => { submissions += 1; return { started: true }; },
+  }) });
+  await flush();
+  reachable = false;
+  ctx.tick();
+  await flush();
+  assert.equal(submissions, 0);
+  assert.equal(ctx.reloads.length, 0);
+  assert.equal(ctx.element('storage-progress').open, true);
+  assert.equal(ctx.element('storage-progress-error').textContent, '');
+  reachable = true;
+  current = operation(FINISHED, { state: 'done' });
+  ctx.responses['/api/storage'] = { body: body({ roots: { ...STORAGE.roots, mycelium: TARGET } }) };
+  ctx.tick();
+  await flush();
+  assert.equal(ctx.reloads.length, 1);
+});
+
+test('an expired record never resumes and reports the failure that ended it', async () => {
+  let submissions = 0;
+  const ctx = fixture({
+    pending: { kind: 'cutover', target: TARGET, migrate: true, priorStarted: null, started: null,
+               launched: new Date(Date.now() - 40 * 60 * 1000).toISOString() },
+    responses: handlers({
+      '/api/storage/operation': () => ({ operation: 'cutover', target: TARGET, state: 'failed', steps: [],
+        error: 'The destination is not writable.',
+        restart: { reason: 'The destination is not writable.', unit: 'control-room',
+                   argv: ['systemctl', '--user', 'start', 'control-room'] } }),
+      '/api/storage/cutover': () => { submissions += 1; return { started: true }; },
+    }),
+  });
+  await flush();
+  assert.equal(ctx.element('storage-progress').open, false);
+  assert.equal(submissions, 0);
+  assert.equal(ctx.element('storage-error').textContent,
+    'The destination is not writable. Restart with: systemctl --user start control-room');
 });
 
 test('selecting Memories directly releases the preceding temporary card grant', async () => {

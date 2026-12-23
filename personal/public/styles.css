@@ -124,6 +124,15 @@ summary { cursor: pointer; }
 .storage-check { display: flex; align-items: center; gap: .4rem; }
 .storage-check input { width: auto; }
 .storage-retained { opacity: .75; }
+/* Storage location, folder browse and the relocation progress phases. */
+.storage-location { margin-top: .8rem; }
+.storage-location h3 { margin: 0 0 .35rem; font-size: .95rem; }
+.storage-root-row { display: flex; align-items: center; gap: .4rem; }
+.storage-root-row input { flex: 1 1 auto; min-width: 0; }
+.storage-progress-steps { margin: .5rem 0; padding-left: 1.3rem; display: flex; flex-direction: column; gap: .25rem; }
+.storage-progress-steps li { color: var(--muted); }
+.storage-progress-steps li.is-done { color: var(--text); }
+.storage-progress-steps li.is-active { color: var(--text); font-weight: 600; }
 .provenance-details { color: var(--muted); margin-top: .6rem; font-size: .85rem; }
 .provenance-details dl { margin: .4rem 0 0; }
 .provenance-details dt { font-weight: 600; }

@@ -558,23 +558,32 @@
                   <p class="status" id="storage-summary" role="status"></p>
                   <p class="error" id="storage-error" role="alert"></p>
                   <p id="storage-journal" role="status"></p>
-                  <p id="migration-plan" role="status"></p>
                   <ul id="storage-minds" class="runtime-list"></ul>
-                  <details>
-                    <summary>Choose a folder or discover existing minds</summary>
-                    <p>Save an empty private folder for new minds. Existing legacy stores stay in place. Moving registered manifest minds, transferring ownership and detaching are disabled. Keep the original data folder when reinstalling.</p>
+                  <div id="storage-location" class="storage-location">
+                    <h3>Storage location</h3>
+                    <p class="status" id="storage-location-status" role="status"></p>
                     <form id="storage-root-form" class="sidebar-form">
                       <label for="storage-root-path">Mycelium folder</label>
-                      <input id="storage-root-path" spellcheck="false" autocomplete="off" placeholder="/home/me/Mycelium">
+                      <div class="storage-root-row">
+                        <input id="storage-root-path" spellcheck="false" autocomplete="off" placeholder="/home/me/Mycelium">
+                        <button type="button" id="storage-root-browse">Browse…</button>
+                      </div>
+                      <p class="status" id="storage-root-status" role="status"></p>
+                      <p class="error" id="storage-root-error" role="alert"></p>
                       <div class="actions">
-                        <button type="button" id="storage-discover">Preview existing minds</button>
-                        <button type="button" id="storage-root-check">Check new location</button>
-                        <button type="submit" id="storage-root-save">Save</button>
+                        <button type="button" id="storage-root-check">Check this location</button>
+                        <button type="button" id="storage-migrate" disabled>Migrate…</button>
                       </div>
                     </form>
-                    <p class="status" id="storage-root-status" role="status"></p>
-                    <ul id="storage-discovery" class="runtime-list"></ul>
-                  </details>
+                    <details>
+                      <summary>Preview existing minds in a folder</summary>
+                      <p>Point at a folder that already holds a Mycelium to see the minds inside it before connecting them.</p>
+                      <div class="actions">
+                        <button type="button" id="storage-discover">Preview existing minds</button>
+                      </div>
+                      <ul id="storage-discovery" class="runtime-list"></ul>
+                    </details>
+                  </div>
                   <div class="actions">
                     <button type="button" id="storage-manage-minds">Manage minds</button>
                     <button type="button" id="storage-reload">Reload</button>
@@ -879,11 +888,50 @@
         </div>
       </form>
     </dialog>
-    <dialog id="storage-upgrade">
-      <h2>Keep mind storage separate</h2>
-      <p>Updates and application removal leave your minds in place. Keep the original data folder for identity and history. Review storage, backup policy and migration estimates now or later in Settings. Migration is disabled pending qualification.</p>
-      <button type="button" id="storage-review">Review storage</button>
-      <button type="button" id="storage-later">Later</button>
+    <dialog id="storage-upgrade" aria-labelledby="storage-upgrade-title">
+      <h2 id="storage-upgrade-title">Give your Mycelium an independent home</h2>
+      <p>Your minds currently live inside the application data folder. An independent folder keeps them across updates and reinstallations, and lets a move be verified before it is used.</p>
+      <p>Choose where your Mycelium should live now, or keep the current location and choose later in Settings.</p>
+      <div class="dialog-actions">
+        <button type="button" id="storage-review" class="primary">Choose storage location</button>
+        <button type="button" id="storage-later">Later</button>
+      </div>
+    </dialog>
+    <dialog id="storage-browse-dialog" aria-labelledby="storage-browse-title">
+      <div class="workspace-add-head">
+        <h2 id="storage-browse-title">Choose the Mycelium folder</h2>
+        <p class="status" id="storage-browse-path"></p>
+      </div>
+      <ul id="storage-browse-list" class="file-list"></ul>
+      <p class="error" id="storage-browse-error" role="alert"></p>
+      <div class="workspace-add-actions">
+        <button type="button" id="storage-browse-up">Up</button>
+        <button type="button" id="storage-browse-home">Home</button>
+        <button type="button" id="storage-browse-choose" class="primary">Use this folder</button>
+        <button type="button" id="storage-browse-cancel">Cancel</button>
+      </div>
+    </dialog>
+    <dialog id="storage-migrate-dialog" aria-labelledby="storage-migrate-title">
+      <h2 id="storage-migrate-title">Move or back up your Mycelium?</h2>
+      <p class="status" id="storage-migrate-target"></p>
+      <p class="status" id="storage-migrate-notes"></p>
+      <p class="error" id="storage-migrate-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" id="storage-migrate-move" class="primary">Move Mycelium</button>
+        <button type="button" id="storage-migrate-backup">Create backup</button>
+        <button type="button" id="storage-migrate-connect">Connect existing Mycelium</button>
+        <button type="button" id="storage-migrate-cancel">Cancel</button>
+      </div>
+    </dialog>
+    <dialog id="storage-progress" aria-labelledby="storage-progress-title">
+      <h2 id="storage-progress-title">Relocating your Mycelium</h2>
+      <p class="status" id="storage-progress-summary" role="status"></p>
+      <ol id="storage-progress-steps" class="storage-progress-steps"></ol>
+      <p class="error" id="storage-progress-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" id="storage-progress-reload" hidden>Reload</button>
+        <button type="button" id="storage-progress-close" hidden>Continue</button>
+      </div>
     </dialog>
     <dialog id="mind-anomalies-dialog" aria-labelledby="mind-anomalies-title">
       <h2 id="mind-anomalies-title">Leftover memory stores found</h2>

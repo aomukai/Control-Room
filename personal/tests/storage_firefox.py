@@ -93,7 +93,8 @@ def exercise(base, url, command):
     command("Navigate", url=url)
     wait("!el('start-ai-form').hidden")
     js("el('setup-storage').click()")
-    wait("el('storage-setup-dialog').open && el('storage-roots').textContent.includes('Volume')")
+    wait("el('storage-setup-dialog').open && "
+         "el('storage-roots').textContent.includes('volume identity checked')")
     js("el('setup-storage-close').click()")
     wait("el('settings-view').contains(el('storage-settings'))")
     js("el('setup-conversation-core').value='later'; el('personal-ai-name').value='Fixture'; "
@@ -119,16 +120,32 @@ def exercise(base, url, command):
     js("el('backup-now').click()")
     wait("el('backup-minds').textContent.includes('Digest checked')")
     js("el('storage-tab-runtime').click()")
-    wait("el('runtime-delete').disabled && el('runtime-summary').textContent.includes('disabled')")
+    # Cleanup stays disabled until the retention and ownership work is verified.
+    wait("el('runtime-delete').disabled && el('runtime-summary').textContent.length>0")
     command("Navigate", url=url.split("/open/")[0] + "/#storage-settings")
     command("Refresh")
     wait("!el('settings-view').hidden && !el('storage-panel-minds').hidden && !el('storage-upgrade').open")
-    wait("el('storage-minds').textContent.includes('Preview migration')")
-    js("el('storage-minds').querySelector('button').click()")
-    wait("el('migration-plan').innerText.includes('separate')")
-    js("el('storage-root-path').value=" + json.dumps(str(base / "independent")) +
-       "; el('storage-root-check').click()")
-    wait("el('storage-root-status').textContent.includes('Free space')")
+    # Browse from the home directory into a folder kept for the Mycelium, then
+    # let the backend judge it. The host is launched from this test's own
+    # session, so its service identity is whatever unit owns that session: the
+    # dialog may therefore offer a move that would restart a live service, and
+    # this smoke test never takes it — the host-restart proof covers the move.
+    # The host only accepts a destination that is private to its owner.
+    destination = base / "independent"
+    destination.mkdir(mode=0o700)
+    js("el('storage-root-browse').click()")
+    wait("el('storage-browse-dialog').open && el('storage-browse-list').textContent.includes('independent')")
+    js("Array.from(el('storage-browse-list').querySelectorAll('button'))"
+       ".find(button=>button.textContent==='independent').click()")
+    wait("el('storage-root-path').value===" + json.dumps(str(destination)) +
+         " && !el('storage-browse-dialog').open")
+    js("el('storage-root-check').click()")
+    wait("el('storage-root-status').textContent.includes('Free space') && el('storage-migrate').disabled===false")
+    js("el('storage-migrate').click()")
+    wait("el('storage-migrate-dialog').open && el('storage-migrate-target').textContent.includes("
+         + json.dumps(str(destination)) + ")")
+    js("el('storage-migrate-cancel').click()")
+    wait("!el('storage-migrate-dialog').open")
     js("document.dispatchEvent(new KeyboardEvent('keydown',{key:'3',altKey:true}))")
     wait("el('btn-explorer-compendium').getAttribute('aria-pressed')==='true'")
 

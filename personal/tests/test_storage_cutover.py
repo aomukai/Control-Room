@@ -208,6 +208,37 @@ class StorageCutover(unittest.TestCase):
         self.addCleanup(os.unlink, report["log"])
         self.assertTrue(Path(report["log"]).is_file())
 
+    def test_the_transient_unit_carries_the_module_directory(self):
+        """systemd-run starts the unit with the manager's env and cwd, so the
+        module directory must be passed or the unit cannot import the module."""
+        argv = [sys.executable, "-B", "-m", "storage_cutover", "--data-root", str(self.root),
+                "--mycelium-source", str(SOURCE), "--target", str(self.base / "new"), "--detach"]
+        recorded = {}
+
+        class _Completed:
+            returncode = 0
+            stdout = "Running as unit: cr-mycelium-cutover.service; invocation ID: deadbeef"
+            stderr = ""
+
+        def fake_run(command, **kwargs):
+            recorded["command"] = command
+            recorded["kwargs"] = kwargs
+            return _Completed()
+
+        with mock.patch.object(cutover.shutil, "which", return_value="/usr/bin/systemd-run"), \
+                mock.patch.object(cutover.Path, "is_socket", return_value=True), \
+                mock.patch.object(cutover.subprocess, "run", fake_run):
+            report = cutover.detach(argv, data_root=str(self.root))
+        self.assertTrue(report["started"])
+        self.assertEqual(report["unit"], cutover.DETACHED_UNIT)
+        command = recorded["command"]
+        self.assertIn("--user", command)
+        self.assertIn("--collect", command)
+        self.assertIn(f"--working-directory={cutover.MODULE_DIRECTORY}", command)
+        self.assertIn(f"--setenv=PYTHONPATH={cutover.MODULE_DIRECTORY}", command)
+        self.assertNotIn("--detach", command)
+        self.assertEqual(command.count("--run"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
