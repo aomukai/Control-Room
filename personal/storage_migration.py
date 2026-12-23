@@ -10,10 +10,11 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 from uuid import uuid4
 
-from memories import ID, InputError, MIGRATION_WRITERS, checked_database, checked_path, file_digest
+from memories import ID, InputError, Library, MIGRATION_WRITERS, checked_database, checked_path, file_digest
 from storage_authority import identity
 
 # Durable retirement evidence. The `migrate` done journal row is the primary
@@ -491,3 +492,261 @@ def check_archive(lib, scope, path, detail):
     require(not any(Path(str(path) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")))
     with connection(path) as db:
         require(verify(lib, scope, db) == detail["generation"])
+
+
+# --- relocating a manifest mind into a new Mycelium root (contract §3.1) -----
+#
+# Relocation *copies*: the source directory is never rewritten, renamed or
+# deleted, so an interrupted cutover is discarded rather than rolled back and a
+# failed one costs nothing but bytes. The copy is staged under the new root,
+# verified against the mind's own store, published in place, and then the
+# settings root and every mind's binding move together in one catalog
+# transaction. Until that transaction commits, every mind still resolves at the
+# old root, and a non-done `relocate` journal blocks all writes.
+
+RELOCATION_ROOM = 1024 * 1024
+
+
+def directory_bytes(directory):
+    """The bytes a mind directory occupies, without following any symlink."""
+    total = 0
+    for base, _directories, files in os.walk(directory):
+        for name in files:
+            path = Path(base) / name
+            if path.is_symlink():
+                continue
+            try:
+                total += path.stat().st_size
+            except OSError:
+                continue
+    return total
+
+
+def relocation_source(lib, scope):
+    """The recorded location, identity and pinned binding of one manifest mind."""
+    require(isinstance(scope, str) and ID.fullmatch(scope), "Choose a mind to relocate.")
+    with closing(lib._catalog_db()) as db:
+        row = db.execute("""SELECT mycelia.layout, mycelia.slug, mycelia.manifest_fingerprint,
+                identity_bindings.identity FROM mycelia
+            LEFT JOIN identity_bindings ON identity_bindings.scope=mycelia.id WHERE mycelia.id=?""",
+            (scope,)).fetchone()
+        require(row is not None, "Unknown mind.")
+        layout, slug, fingerprint, mind = row
+        require(layout == "manifest" and isinstance(slug, str) and re.fullmatch("[a-z0-9-]+", slug)
+                and isinstance(fingerprint, str) and isinstance(mind, str) and ID.fullmatch(mind),
+                "Only a manifest mind can be relocated.")
+        require(lib.mycelium_root != lib.root, "Manifest minds require a separate Mycelium directory.")
+        # A completed relocation leaves a `done` row behind; only an interrupted
+        # one blocks the next move of the same mind.
+        relocation = lib._journal_row(scope, "relocate")
+        require(relocation is None or relocation["state"] == "done",
+                "An interrupted relocation requires recovery.")
+        binding = lib._binding(db, scope)
+        require(db.execute("SELECT binding FROM store_bindings WHERE scope=?", (scope,)).fetchone() == (binding,),
+                "The registered store or identity changed. Recovery required.")
+        identity = lib._identity(db, scope)
+    directory = checked_path(lib.mycelium_root / slug)
+    manifest = checked_database(directory / "manifest.json")
+    require(file_digest(manifest) == fingerprint, "The manifest does not match the catalog binding.")
+    return {"scope": scope, "slug": slug, "identity": identity, "directory": directory,
+            "manifestId": pin(manifest), "manifest": fingerprint, "binding": binding}
+
+
+def relocation_plan(lib, scope, target):
+    """Preview relocating one manifest mind into a new root; never writes."""
+    target = checked_path(target)
+    source = relocation_source(lib, scope)
+    require(target != lib.mycelium_root, "Choose a different Mycelium directory.")
+    directory = target / source["slug"]
+    size = directory_bytes(source["directory"])
+    from storage_platform import capacity
+    free = capacity(target if target.is_dir() else target.parent)
+    required = size + RELOCATION_ROOM
+    return {"dryRun": True, "mind": scope, "slug": source["slug"],
+            "source": str(source["directory"]), "target": str(directory),
+            "bytes": size, "freeBytes": free, "requiredBytes": required, "sufficient": free >= required,
+            "conflict": os.path.lexists(directory), "journal": lib._journal_row(scope, "relocate")}
+
+
+def _copy_store(source, target, checkpoint):
+    """A consistent snapshot of the mind's store via the SQLite backup API."""
+    with checked_database(target).open("xb"):
+        pass
+    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as origin, \
+            closing(sqlite3.connect(target.as_uri() + "?mode=rw", uri=True)) as copy:
+        copy.execute("PRAGMA synchronous=FULL")
+        origin.backup(copy, pages=16, progress=lambda *_: checkpoint("relocation-copy"))
+        require(copy.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete",
+                "The relocated store copy could not be made durable.")
+    with target.open("rb") as handle:
+        os.fsync(handle.fileno())
+
+
+def _copy_verbatim(source, target):
+    """Copy one file byte for byte, without following a symlink."""
+    require(source.is_file() and not source.is_symlink(), "Unsupported file in the mind directory.")
+    shutil.copyfile(source, target, follow_symlinks=False)
+    with target.open("rb") as handle:
+        os.fsync(handle.fileno())
+
+
+def copy_mind(source, stage, checkpoint):
+    """Copy one mind directory into a fresh staging directory.
+
+    The store is copied through the backup API; the manifest and the archive
+    sidecars are copied verbatim, so the copy's manifest keeps the exact
+    fingerprint the catalog pinned. Returns the copy's evidence."""
+    _copy_store(source / "store.sqlite3", stage / "store.sqlite3", checkpoint)
+    _copy_verbatim(source / "manifest.json", stage / "manifest.json")
+    archives = {}
+    archive = source / "archive"
+    if archive.is_dir():
+        (stage / "archive").mkdir(mode=0o700)
+        for entry in sorted(archive.iterdir()):
+            _copy_verbatim(entry, stage / "archive" / entry.name)
+            archives[entry.name] = {"pin": pin(stage / "archive" / entry.name),
+                                    "hash": file_digest(stage / "archive" / entry.name)}
+    return archives
+
+
+def relocation_evidence(lib, scope, directory, detail):
+    """Verify that a copied mind directory is exactly the mind it claims to be."""
+    require(directory.is_dir() and not directory.is_symlink())
+    lib._check_private(directory.stat())
+    manifest = checked_database(directory / "manifest.json")
+    require(pin(manifest) == detail["manifestId"] and file_digest(manifest) == detail["manifest"],
+            "The relocated manifest diverged. Writes frozen.")
+    data = lib.read_manifest(manifest)
+    require(data and data["id"] == scope and data["identity"] == detail["identity"],
+            "The relocated manifest does not match the mind.")
+    store = checked_database(directory / "store.sqlite3")
+    require(not any(Path(str(store) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")),
+            "The relocated store carries a write-ahead log. Writes frozen.")
+    with connection(store) as db:
+        require(verify(lib, scope, db) == detail["store"],
+                "The relocated store diverged. Writes frozen.")
+    for name, record in detail["archives"].items():
+        path = checked_database(directory / "archive" / name)
+        require(pin(path) == record["pin"] and file_digest(path) == record["hash"],
+                "A relocated archive diverged. Writes frozen.")
+
+
+def relocate(lib, scope, target):
+    """Copy one manifest mind into a verified staging directory under `target`.
+
+    Called while `M` is still the old root: the journal records a copy that
+    nothing has been switched to yet, and the source directory is left exactly
+    where it is."""
+    target = checked_path(target)
+    require(target.is_dir(), "The new Mycelium directory is not available.")
+    require(target != lib.mycelium_root, "The Mycelium directory is already configured.")
+    source = relocation_source(lib, scope)
+    directory = target / source["slug"]
+    require(not os.path.lexists(directory), "The relocation destination is occupied.")
+    size = directory_bytes(source["directory"])
+    from storage_platform import capacity
+    require(capacity(target) >= size + RELOCATION_ROOM,
+            "Insufficient space to relocate the mind into the new Mycelium directory.")
+    with connection(source["directory"] / "store.sqlite3") as origin:
+        proof = verify(lib, scope, origin)
+    attempt = uuid4().hex
+    stage = target / (".relocation-" + attempt)
+    detail = {"version": 1, "attempt": attempt, "slug": source["slug"], "identity": source["identity"],
+              "source": str(source["directory"]), "sourceId": source["manifestId"],
+              "sourceBinding": source["binding"], "target": str(target), "directory": str(directory)}
+    lib._journal_write(scope, "relocate", "copy", detail)
+    try:
+        stage.mkdir(mode=0o700)
+        lib._fsync_directory(target)
+        archives = copy_mind(source["directory"], stage, lib._migration_checkpoint)
+        lib._fsync_directory(stage)
+        with connection(stage / "store.sqlite3") as db:
+            require(verify(lib, scope, db) == proof,
+                    "The relocated copy does not match the mind's store.")
+        detail.update(stage=pin(stage), store=proof, manifest=file_digest(stage / "manifest.json"),
+                      manifestId=pin(stage / "manifest.json"), archives=archives)
+        lib._journal_write(scope, "relocate", "ready", detail)
+    except Exception:
+        lib._journal_write(scope, "relocate", "invalid", detail)
+        raise
+    lib._migration_checkpoint("relocation-ready")
+    return {"dryRun": False, "mind": scope, "slug": source["slug"], "source": str(source["directory"]),
+            "target": str(directory), "staged": str(stage), "journal": lib._journal_row(scope, "relocate")}
+
+
+def relocate_finish(lib, scope, target):
+    """Publish a staged relocation: rename the verified copy into place.
+
+    Runs before the root switch, so it touches no catalog row and no binding: a
+    crash here leaves every mind resolvable at the old root and the copy
+    discardable."""
+    target = checked_path(target)
+    journal = lib._journal_row(scope, "relocate")
+    require(journal is not None and journal["state"] in ("ready", "published"),
+            "No staged relocation to publish.")
+    detail = journal["detail"]
+    require(isinstance(detail, dict) and detail.get("version") == 1 and detail.get("target") == str(target)
+            and isinstance(detail.get("attempt"), str) and ID.fullmatch(detail["attempt"])
+            and isinstance(detail.get("slug"), str) and re.fullmatch("[a-z0-9-]+", detail["slug"]),
+            "Inconsistent relocation evidence. Manual recovery required.")
+    directory = checked_path(target / detail["slug"])
+    if journal["state"] == "ready":
+        stage = checked_path(target / (".relocation-" + detail["attempt"]))
+        require(pin(stage) == detail.get("stage"), "The staging directory changed. Retry the relocation.")
+        relocation_evidence(lib, scope, stage, detail)
+        require(not os.path.lexists(directory), "The relocation destination is occupied.")
+        stage.rename(directory)
+        lib._fsync_directory(target)
+        lib._journal_write(scope, "relocate", "published", detail)
+        lib._migration_checkpoint("relocation-published")
+    relocation_evidence(lib, scope, directory, detail)
+    return {"mind": scope, "directory": str(directory), "journal": lib._journal_row(scope, "relocate")}
+
+
+def relocation_switch(lib, target, info, scopes):
+    """Publish the new root and every relocated binding in one transaction.
+
+    The recorded root, its volume identity and each mind's binding move
+    together, so no mind is ever read under the new root before its copy is
+    published, and none still records the old root afterwards."""
+    target = checked_path(target)
+    scopes = list(scopes)
+    require(scopes, "No relocation to switch.")
+    with closing(lib._catalog_db()) as db, db:
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute("BEGIN IMMEDIATE")
+        rows = db.execute("""SELECT id, mind, state, detail FROM storage_journal
+                             WHERE operation='relocate' AND state!='done'""").fetchall()
+        require(sorted(row[1] for row in rows) == sorted(scopes),
+                "Inconsistent relocation evidence. Manual recovery required.")
+        bindings = {}
+        for _id, scope, state, raw in rows:
+            require(state == "published", "A relocation is not published. Recovery required.")
+            try:
+                detail = json.loads(raw)
+            except ValueError:
+                detail = None
+            require(isinstance(detail, dict) and detail.get("version") == 1 and detail.get("target") == str(target)
+                    and isinstance(detail.get("slug"), str) and re.fullmatch("[a-z0-9-]+", detail["slug"]),
+                    "Inconsistent relocation evidence. Manual recovery required.")
+            identity = detail.get("identity") or {}
+            require(isinstance(identity, dict) and isinstance(identity.get("id"), str)
+                    and ID.fullmatch(identity["id"]),
+                    "Inconsistent relocation evidence. Manual recovery required.")
+            directory = checked_path(target / detail["slug"])
+            require(lib.read_manifest(directory / "manifest.json") is not None
+                    and db.execute("SELECT binding FROM store_bindings WHERE scope=?", (scope,)).fetchone()
+                    == (detail["sourceBinding"],),
+                    "The relocated mind does not match its registration.")
+            # The binding records the identity's permanent ID, not the manifest's
+            # `{id, name}` pair, so the relocated row matches `Library._binding`.
+            bindings[scope] = Library._store_binding("manifest", detail["slug"], identity["id"],
+                                                     directory, directory / "store.sqlite3")
+        db.execute("""INSERT INTO storage_settings (singleton, mycelium_root, volume_dev, volume_ino, updated)
+            VALUES (1,?,?,?,?) ON CONFLICT(singleton) DO UPDATE SET mycelium_root=excluded.mycelium_root,
+            volume_dev=excluded.volume_dev, volume_ino=excluded.volume_ino, updated=excluded.updated""",
+            (str(target), info.st_dev, info.st_ino, datetime.now(timezone.utc).isoformat()))
+        for _id, scope, _state, raw in rows:
+            db.execute("INSERT OR REPLACE INTO store_bindings VALUES (?,?)", (scope, bindings[scope]))
+            lib._journal_step(db, scope, "relocate", "done", json.loads(raw))
+    return {"myceliumRoot": str(target), "relocated": sorted(bindings)}

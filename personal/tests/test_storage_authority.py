@@ -291,12 +291,24 @@ else:
     def test_runtime_endpoint_cannot_remove_files(self):
         from host import Handler
         from types import SimpleNamespace
-        folder = self.data / "scratch" / self.scope / "task"
+        folder = self.data / "scratch" / self.scope / "task" / "nested"
         folder.mkdir(parents=True)
+        outside = self.data / "not-managed"
+        outside.mkdir()
         handler = Handler.__new__(Handler)
         handler.server = SimpleNamespace(library=self.lib)
         handler.command = "DELETE"
-        handler.body = lambda *args: {"items": [str(folder.relative_to(self.data))], "confirm": True}
-        with self.assertRaisesRegex(InputError, "disabled"):
+        handler.runtime_scope = lambda: (set(), set(), None)
+        # An id is resolved through the inventory the host builds itself, so a
+        # caller can never name a path — at the wrong depth or outside it.
+        for victim in (folder, outside):
+            handler.body = lambda *args, victim=victim, **kwargs: {
+                "ids": [str(victim.relative_to(self.data))], "confirm": True}
+            with self.assertRaisesRegex(ValueError, "managed runtime store"):
+                handler.configuration("/api/storage/runtime")
+            self.assertTrue(victim.exists())
+        # Naming no item at all is refused as well, so nothing is deleted by default.
+        handler.body = lambda *args, **kwargs: {"confirm": True}
+        with self.assertRaisesRegex(InputError, "Name the runtime items"):
             handler.configuration("/api/storage/runtime")
         self.assertTrue(folder.exists())

@@ -82,6 +82,7 @@ DASHBOARD_WRITES = (
     ("DELETE", re.compile(r"/api/provider-templates/[a-f0-9]{32}")),
     ("POST", re.compile(r"/api/storage/(?:root|discover)")),
     ("POST", re.compile(r"/api/storage/(?:backups|restore|migrate)")),
+    ("POST", re.compile(r"/api/storage/(?:adopt|cutover)")),
     ("DELETE", re.compile(r"/api/storage/runtime")),
 )
 DASHBOARD_WRITE_ERROR = "This is a personal dashboard. Manage cores and providers in Control Room."
@@ -645,11 +646,37 @@ class Handler(BaseHTTPRequestHandler):
                 raise KeyError(path)
             self.json(200, self.storage_payload(library.storage_status()))
             return True
+        if path == "/api/storage/operation":
+            if self.command != "GET":
+                raise KeyError(path)
+            self.json(200, library.storage_operation())
+            return True
         if path == "/api/storage/root":
             if self.command != "POST":
                 raise KeyError(path)
             data = self.body(("path",), ("dryRun",))
             self.json(200, library.set_mycelium_root(data["path"], dry_run=bool(data.get("dryRun"))))
+            return True
+        if path == "/api/storage/adopt":
+            if self.command != "POST":
+                raise KeyError(path)
+            data = self.body(("path",), ("scopes", "confirm"))
+            if data.get("confirm") is True:
+                self.json(200, library.adopt_mycelium_root(
+                    data["path"], scopes=data.get("scopes"), confirm=True))
+            else:
+                self.json(200, library.preview_adoption(data["path"]))
+            return True
+        if path == "/api/storage/cutover":
+            if self.command != "POST":
+                raise KeyError(path)
+            data = self.body(("target",), ("scope", "scopes", "service", "timeout"))
+            scopes = data.get("scopes")
+            if scopes is None and data.get("scope") is not None:
+                scopes = [data["scope"]]
+            self.json(200, library.launch_cutover(
+                data["target"], scopes=scopes, service=data.get("service"),
+                timeout=data.get("timeout")))
             return True
         if path == "/api/storage/backups":
             if self.command == "GET":
@@ -675,10 +702,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/storage/restore":
             if self.command != "POST":
                 raise KeyError(path)
-            data = self.body(("mind", "archive", "confirm"))
+            data = self.body(("mind", "archive", "confirm"), ("digest",))
             if data["confirm"] is not True:
                 raise InputError("Confirm the restore before it replaces the mind's memory store.")
-            raise InputError("Production restore is disabled pending recovery qualification.")
+            self.json(200, library.restore_backup(
+                data["mind"], data["archive"], confirm=True, digest=data.get("digest")))
+            return True
         if path == "/api/storage/migrate":
             if self.command != "POST":
                 raise KeyError(path)
@@ -686,7 +715,7 @@ class Handler(BaseHTTPRequestHandler):
             if data.get("dryRun"):
                 self.json(200, library.migration_plan(data["mind"]))
             elif data.get("confirm") is True:
-                raise InputError("Production migration is disabled pending recovery and deployment approval.")
+                self.json(200, library.migrate_mind(data["mind"], confirm=True))
             else:
                 raise InputError("Confirm the migration before it moves the mind's memory store.")
             return True
@@ -696,7 +725,19 @@ class Handler(BaseHTTPRequestHandler):
                 return True
             if self.command != "DELETE":
                 raise KeyError(path)
-            raise InputError("Runtime deletion disabled pending storage safety phase 4.")
+            data = self.body(optional=("ids", "confirm"))
+            if data.get("confirm") is not True:
+                raise InputError("Confirm the runtime files to delete.")
+            ids = data.get("ids")
+            if (not isinstance(ids, list) or not ids
+                    or not all(isinstance(item, str) and item for item in ids)):
+                raise InputError("Name the runtime items to delete.")
+            live, resumable, blocked = self.runtime_scope()
+            if blocked:
+                raise InputError(blocked)
+            self.json(200, {"removed": cleanup.delete_runtime_items(
+                library.root, ids, live=live, resumable=resumable)})
+            return True
         presets = self.server.presets
         processing = PROCESSING_ROUTE.fullmatch(path)
         if processing:

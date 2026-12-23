@@ -630,13 +630,14 @@ class Lifecycle(unittest.TestCase):
         for path in ("/api/storage/recover", "/api/storage/abandon", "/api/storage/discard",
                      "/api/storage/restore-source", "/api/recover"):
             self.assertEqual(api(path, {}, expected=404)["error"], "Resource not found.")
-        # Every production mutation gate remains closed over HTTP.
+        # The temporary qualification gates are gone: every production mutation
+        # reaches its real implementation and fails on its own evidence.
         restore = api("/api/storage/restore", {"mind": scope, "archive": "/tmp/x", "confirm": True}, expected=400)
-        self.assertIn("disabled", restore["error"])
+        self.assertNotIn("disabled", restore["error"])
         migrate = api("/api/storage/migrate", {"mind": scope, "confirm": True}, expected=400)
-        self.assertIn("disabled", migrate["error"])
-        runtime = api("/api/storage/runtime", method="DELETE", expected=400)
-        self.assertIn("disabled", runtime["error"])
+        self.assertEqual(migrate["error"], "Already migrated or unknown journal.")
+        runtime = api("/api/storage/runtime", {"confirm": True}, method="DELETE", expected=400)
+        self.assertIn("runtime items", runtime["error"])
         self.assertEqual(api("/api/storage/summary")["minds"][0]["id"], scope)
 
 

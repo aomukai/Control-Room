@@ -11,6 +11,7 @@ import re
 import threading
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import storage_authority as authority
@@ -524,6 +525,15 @@ class Library:
             raise InputError(self.volume_error) from error
         self.volume_error = None
 
+    @staticmethod
+    def _store_binding(layout, slug, identity, directory, path):
+        """The recorded location of one mind's store, exactly as the catalog stores it.
+
+        A pure function of the layout, the mind and the paths, so a relocation can
+        compute the destination binding before the settings root has moved."""
+        return json.dumps([layout, slug, identity,
+                           authority.identity(directory), authority.identity(path)])
+
     def _binding(self, db, scope):
         row = db.execute("""SELECT m.layout,m.slug,m.manifest_fingerprint,b.identity
             FROM mycelia m LEFT JOIN identity_bindings b ON m.id=b.scope WHERE m.id=?""", (scope,)).fetchone()
@@ -556,7 +566,7 @@ class Library:
         checked_database(path)
         if not path.is_file() or path.stat().st_dev != directory.stat().st_dev:
             raise InputError("The registered memory store is missing or on another volume.")
-        return json.dumps([layout, slug, identity, authority.identity(directory), authority.identity(path)])
+        return self._store_binding(layout, slug, identity, directory, path)
 
     def _pin(self, db, scope):
         binding = self._binding(db, scope)
@@ -828,7 +838,9 @@ class Library:
         if target != self.root and _WINDOWS:
             raise InputError("Independent live storage on Windows requires ACL and directory sync qualification.")
         self._protect(target, dry_run=True)
-        stranded = [row["name"] for row in self.storage_minds() if row["layout"] == "manifest"]
+        manifest_minds = [row for row in self.storage_minds() if row["layout"] == "manifest"]
+        stranded = [row["name"] for row in manifest_minds]
+        relocating = [row["id"] for row in manifest_minds]
         probe = target if target.is_dir() else target.parent
         filesystem = check_folder(probe)
         if target.exists():
@@ -844,14 +856,15 @@ class Library:
         plan = {
             "filesystem": filesystem, "dryRun": bool(dry_run), "myceliumRoot": str(target), "previous": str(self.mycelium_root),
             "legacy": target == self.root, "exists": target.is_dir(), "freeBytes": free_bytes,
-            "mindsToMigrate": stranded,
+            "mindsToMigrate": stranded, "mindsToRelocate": relocating,
         }
         if target == self.mycelium_root:
             return {**plan, "changed": False}
         if dry_run:
             return {**plan, "changed": False}
-        if stranded:
-            raise InputError("Relocation of registered manifest minds is unsupported. Keep the original directory mounted.")
+        if relocating and target == self.root:
+            raise InputError("Manifest minds cannot be relocated into the data directory. "
+                             "Choose a separate Mycelium directory.")
         if any(row["state"] != "done" for row in self.journal()):
             raise InputError("Recover incomplete storage operations first.")
         configured = self.storage_settings()["backupRoot"]
@@ -865,15 +878,71 @@ class Library:
                 info = target.stat()
             self._check_private(info)
             self._claim(target)
-            self._record_volume(target, info)
+            # Copy every registered manifest mind while `M` is still the old root,
+            # publish each copy in place, then move the settings root and every
+            # binding in one catalog transaction. The source directories stay in
+            # place; only the catalog moves. Until the transaction commits, every
+            # mind still resolves at the old root.
+            from storage_migration import relocate, relocate_finish, relocation_switch
+            for scope in relocating:
+                relocate(self, scope, target)
+            for scope in relocating:
+                relocate_finish(self, scope, target)
+            if relocating:
+                relocation_switch(self, target, info, relocating)
+            else:
+                self._record_volume(target, info)
+            self.mycelium_root = target
+            self.volume_error = None
         else:
             with closing(self._catalog_db()) as db, db:
                 db.execute("""UPDATE storage_settings SET mycelium_root=NULL, volume_dev=NULL,
                     volume_ino=NULL, updated=? WHERE singleton=1""",
                     (datetime.now(timezone.utc).isoformat(),))
-        self.mycelium_root = target
-        self.volume_error = None
-        return {**plan, "changed": True}
+            self.mycelium_root = target
+            self.volume_error = None
+        return {**plan, "changed": True, "relocated": relocating}
+
+    @reading
+    def storage_operation(self):
+        """The running, or last, orchestrated storage operation (contract §5.3).
+
+        Read from the catalog so the frontend can poll it across the stretch in
+        which the host itself is stopped and no live process answers."""
+        import storage_operations
+        with closing(self._catalog_db()) as db:
+            return storage_operations.status(db)
+
+    @reading
+    def preview_adoption(self, path):
+        """Preview adopting an existing Mycelium directory; never writes."""
+        from storage_adopt import preview
+        return preview(self, path)
+
+    @coordinated
+    def adopt_mycelium_root(self, path, *, scopes=None, confirm=False):
+        """Adopt an existing Mycelium directory in place (never rewrites a store)."""
+        from storage_adopt import adopt
+        return adopt(self, path, scopes=scopes, confirm=confirm)
+
+    @coordinated
+    def launch_cutover(self, target, *, scopes=None, service=None, timeout=None):
+        """Start the detached relocation cutover; the host stops and restarts itself."""
+        argv = [sys.executable, "-B", "-m", "storage_cutover",
+                "--data-root", str(self.root), "--mycelium-source", str(self.source),
+                "--target", str(target), "--detach"]
+        for scope in scopes or ():
+            argv += ["--scope", str(scope)]
+        if service:
+            argv += ["--service", str(service)]
+        if timeout is not None:
+            argv += ["--timeout", str(timeout)]
+        environment = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parent))
+        result = subprocess.run(argv, capture_output=True, text=True, env=environment, timeout=60)
+        if result.returncode != 0:
+            raise InputError(result.stderr.strip() or result.stdout.strip()
+                             or "The cutover could not be started.")
+        return {"started": True, "unit": "cr-mycelium-cutover", "output": result.stdout.strip()}
 
     # --- backups and restore (contract §7) -----------------------------------
 
