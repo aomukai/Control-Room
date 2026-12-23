@@ -12,7 +12,7 @@ import tempfile
 import unittest
 
 from agent_sandbox import (
-    load_extra_mounts, resolve_mounts, sandbox_command, workspace_id_for,
+    NativeLaunch, load_extra_mounts, resolve_mounts, sandbox_command, workspace_id_for,
 )
 from tests.support import own_data_root, symlinks_available
 
@@ -27,6 +27,33 @@ class ExtraMountsConfigTest(unittest.TestCase):
         path = self.root / name
         path.write_text(json.dumps(document))
         return path
+
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("bwrap"), "requires Linux Bubblewrap")
+    def test_native_alias_does_not_grant_sandbox_access(self):
+        from unittest.mock import patch
+        from workspaces import InputError, Workspaces
+
+        data = self.root / "data"
+        source = data / "agent-git" / "gh"
+        source.mkdir(parents=True)
+        repo = self.root / "repo"
+        repo.mkdir()
+        profile = self.root / "profile"
+        owner = own_data_root(data)
+        owner.workspaces = Workspaces([str(repo)], protected_roots=[data])
+        mounts = [(str(source), "/agent-git/gh", "ro")]
+        with patch("agent_sandbox.resolve_mounts", return_value=(mounts, {})):
+            with NativeLaunch(profile, str(repo), [], data_root=data) as launch:
+                self.assertEqual(launch.path("/agent-git/gh/config"), str(source / "config"))
+            with self.assertRaisesRegex(InputError, "agent mount cannot overlap"):
+                sandbox_command(profile, str(repo), "/bin/sh", "/agent", data_root=data)
+
+            tools = self.root / "tools"
+            tools.mkdir()
+            mounts[0] = (str(tools), "/tools", "ro")
+            sandbox_command(profile, str(repo), "/bin/sh", "/agent", data_root=data)
+            with self.assertRaisesRegex(InputError, "Storage cannot overlap"):
+                owner.workspaces.protect([tools / "backup"], dry_run=True)
 
     @unittest.skipUnless(sys.platform == "linux" and shutil.which("bwrap"), "requires Linux Bubblewrap")
     @unittest.skipUnless(symlinks_available(), "creating symlinks is not permitted")

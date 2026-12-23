@@ -235,9 +235,8 @@ class NativeLaunch(ExitStack):
         self.profile = Path(profile)
         self.cwd = str(workspace)
         mounts, self.environment = resolve_mounts(workspace_id or workspace_id_for(workspace), data_root=data_root)
-        reserve_mounts(data_root, mounts)
         # Toolchain aliases translate path arguments and environment values only.
-        # Native execution never creates mount points or modifies system paths.
+        # Only sandbox_command grants filesystem access and reserves mount sources.
         self.paths = {target: str(Path(source).resolve(strict=True)) for source, target, _ in mounts}
         self.paths.update({"/workspace": self.cwd, "/profile": str(profile)})
         self.settings = []

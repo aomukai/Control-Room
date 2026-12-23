@@ -33,8 +33,8 @@ def hardlinks_available():
 def own_data_root(root):
     """Enrol a synthetic data root in the live storage registry.
 
-    ``agent_sandbox.reserve_mounts`` (used by ``sandbox_command`` and the native
-    launchers) verifies the mount owner through the host registry and refuses an
+    ``agent_sandbox.reserve_mounts`` (used by ``sandbox_command``) verifies
+    the mount owner through the host registry and refuses an
     unregistered root (audit A1). A test that fabricates a ``data_root`` without
     opening a Library must enrol it first, exactly as the host process does; the
     returned owner is held by the caller for the test's lifetime.
