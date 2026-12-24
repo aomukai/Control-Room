@@ -89,6 +89,16 @@ development, VM qualification, filesystem cleanup.
   status and the Git revision, then returned to conversational mode. Published on
   `origin/stable` and `origin/main`. Evidence: `STATUS.md` → *Accepted tip — native
   personal-dashboard IDE turns*.
+- **Per-core context window and max output tokens deployed and published (2026-12-25).**
+  A core card carries an optional context window and maximum output token count,
+  persisted in the core-preset registry and applied to the wizard, direct-chat
+  compaction and requests, memory processing, the generated OMP models and the
+  ACP/provenance tuples; the built-in defaults remain the fallback when a card sets no
+  limit. Committed as `8ba819b583` on `stable`, deployed by restarting both hosts
+  (`control-room.service` MainPID 1628689, `mercury-mycelium.service` MainPID 1628681,
+  2026-12-25 08:56 JST), and published on `origin/stable` and `origin/main`. Verified
+  with the focused suites and the whole `personal/tests` suite (**623 passed, 150
+  skipped**). Evidence: `STATUS.md` → *Per-core context window and max output tokens*.
 
 ## Now
 
@@ -119,19 +129,10 @@ development, VM qualification, filesystem cleanup.
    change — the sandbox's own `TMPDIR` stays put, so the workshop reaches the mind
    through the bootstrap note only.
 
-5. **Per-core context window and max output tokens — committed locally, not deployed.**
-   A card carries an optional context window and maximum output token count, persisted
-   in the core-preset registry and applied to the wizard, direct chat compaction and
-   requests, memory processing, the generated OMP models and the ACP/provenance tuples;
-   built-in defaults remain the fallback. Implemented and tested (`personal/tests`:
-   623 passed, 150 skipped) and committed locally. Awaiting a host restart to load the
-   imported Python and a publish to `origin/stable`/`origin/main`. Evidence: `STATUS.md`
-   → *Per-core context window and max output tokens*.
-
 ## Deferred decisions
 
-6. **Mercury: keep the Hermes fork or rewrite.** Needs the size of the
+5. **Mercury: keep the Hermes fork or rewrite.** Needs the size of the
    memory-coupling surface versus the value of the Hermes bridges, plus a decision
    on where Mercury is pinned and released.
-7. **Mercury cleanup.** Retire `/home/aomukai/.hermes`, archive any unique legacy
+6. **Mercury cleanup.** Retire `/home/aomukai/.hermes`, archive any unique legacy
    state, and reclaim per-profile toolchains.

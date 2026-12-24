@@ -65,13 +65,25 @@ Where each limit is applied:
   projected into the local card; **ACP options** (`personal/acp_runtime.py`) and the
   **provenance/resume core-preset tuple** (`personal/native_runtime.py`) carry them too.
 
-Status: committed **locally** only. The running `control-room.service` and Vesta's host
-imported their Python at start, so neither serves this change until restarted; it is
-**not** published to `origin`. Verified with the focused suites
-(`test_core_presets.py`, `test_omp_catalog.py`, `test_simple_chat.py`,
-`test_workspace_card_routes.py`, `test_core_registry.py`) and the whole
-`personal/tests` suite: **623 passed, 150 skipped**; `node --check
-personal/public/presets.js` passes.
+Status: **deployed and published** (2026-12-25). Committed as `8ba819b583` on `stable`
+(parent `c95ace3`), then deployed by restarting both hosts — Python is imported once at
+process start, so a restart is what loads it:
+
+| Item | Value |
+|---|---|
+| `control-room.service` (Ninereeds, 8765) | MainPID **1628689**, started 2026-12-25 08:56:05 JST (was 1481171) |
+| `mercury-mycelium.service` (Vesta, 8877) | MainPID **1628681**, started 2026-12-25 08:56:03 JST (was 1478915) |
+| Loopback | `GET /` 200 on 8765 and 8877 |
+| Loaded code | both serve `GET /presets.js` byte-identical to the `8ba819b` blob (`sha256 3c932c7b…`) |
+
+The `/api/core-presets` routes require browser pairing, so the API was not driven over
+loopback; the restart-with-worktree-on-disk evidence above is the load proof. Verified
+before the deploy with the focused suites (`test_core_presets.py`, `test_omp_catalog.py`,
+`test_simple_chat.py`, `test_workspace_card_routes.py`, `test_core_registry.py`) and the
+whole `personal/tests` suite: **623 passed, 150 skipped**; `node --check
+personal/public/presets.js` passes. Published: `origin/stable` and `origin/main` were
+both fast-forwarded from `c95ace3` to `8ba819b583` (local `main` was not touched — it
+still points at `af37e8a` in the old worktree; see *Branches*).
 
 ## Accepted tip — native personal-dashboard IDE turns (2026-12-24)
 
@@ -121,7 +133,9 @@ revision. Local `main` was not touched.
   `origin/main` were both fast-forwarded to it from `97bea05` on 2026-12-23, so the
   storage-operations backend, the storage Settings UI, both Settings commits and that
   documentation are published. The tip has since advanced to `f7528a20de` plus
-  documentation (see *Accepted tip — native personal-dashboard IDE turns*). Local `main`
+  documentation (see *Accepted tip — native personal-dashboard IDE turns*), and then to
+  `8ba819b583` (the per-core context window and max output tokens feature plus its
+  documentation; see that section). Local `main`
   points at `af37e8a` — the earlier baseline `fc64098` plus the native personal-dashboard
   execution commit — in the old development worktree, now renamed
   `/home/aomukai/Control-Room-OLD-DONT-SCOUR-FOR-CODE`; it is not the production branch:
