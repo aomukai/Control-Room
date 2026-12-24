@@ -742,8 +742,13 @@ class ACPRuntime(Runtime):
         # entry, so each per-conversation sandbox can execute the pinned runtime
         # deps without a cross-sandbox writable surface; per-conversation state
         # stays in /profile/.hermes.
-        from hermes_store import bindings as hermes_bindings, hermes_checkout
-        checkout = hermes_checkout(self.config)
+        if sys.platform == "win32":
+            # The shared Hermes store relies on Linux fencing/reflink and has no
+            # Windows implementation; Windows cores run without it.
+            checkout = None
+        else:
+            from hermes_store import bindings as hermes_bindings, hermes_checkout
+            checkout = hermes_checkout(self.config)
         if checkout is not None:
             shared = hermes_bindings(self._data_root, checkout)
             if shared is not None:
