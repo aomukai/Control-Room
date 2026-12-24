@@ -788,8 +788,9 @@ class ACPRuntime(Runtime):
                 thinking = {"reasoning": True, "thinking": {"mode": "effort", "efforts": levels, "defaultLevel": default}}
             files = catalog.settings("control-plan", {"baseUrl": proxy.base_url, "api": "openai-responses", "apiKey": KEY_ENV},
                                      [{"id": session.model, "name": session.model, "input": ["text", "image"],
-                                       "contextWindow": session.plan_metadata.get("contextWindow", 131072),
-                                       "maxTokens": 8192, **thinking}],
+                                       "contextWindow": self.config.get("contextWindow")
+                                                        or session.plan_metadata.get("contextWindow", 131072),
+                                       "maxTokens": self.config.get("maxTokens") or 8192, **thinking}],
                                      "control-plan/" + session.model)
             settings.extend((Path(source), target) for target, source in files.items())
         elif session.profile == CONVERSATION_PROFILE or card_route(self.config) is not None:
@@ -1107,7 +1108,7 @@ class ACPRuntime(Runtime):
             session.timeout_warned = 0
             size = self.config.get("contextWindow")
             if self.config.get("subscription"):
-                size = session.plan_metadata.get("contextWindow", size)
+                size = size or session.plan_metadata.get("contextWindow", 131072)
             meter = None
             if (session.rollover_enabled and session.steering_supported and self._uses_omp_memory_skill()
                     and type(size) is int and size > 0):
@@ -1698,9 +1699,18 @@ class AgentRuntimes:
                 row = {"name": ("ChatGPT · " + card["model"])[:64], "command": "omp", "args": ["acp"],
                        "modelBinding": ["chatgpt-plan", card["model"]]}
                 metadata = {"family": "oh-my-pi", "modelProvider": "chatgpt-plan", "model": card["model"],
-                            "subscription": card["id"], "contextWindow": 131072}
+                            "subscription": card["id"]}
+                # A card's own limits, when set, override the plan's own context
+                # window; an unset limit is left absent so the plan metadata (or
+                # the built-in fallback) decides, never a value written here.
+                if card.get("contextWindow"):
+                    metadata["contextWindow"] = card["contextWindow"]
+                if card.get("maxTokens"):
+                    metadata["maxTokens"] = card["maxTokens"]
             else:
-                row, metadata = self.omp_catalog.card_profile(card["endpoint"], card["model"], card_id=card["id"])
+                row, metadata = self.omp_catalog.card_profile(
+                    card["endpoint"], card["model"], card_id=card["id"],
+                    context_window=card.get("contextWindow"), max_tokens=card.get("maxTokens"))
             binding = json.dumps([card["id"], row["modelBinding"]]).encode()
             key = "omp-card-" + sha256(binding).hexdigest()[:24]
             metadata["workspaceCard"] = True

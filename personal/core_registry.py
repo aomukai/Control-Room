@@ -252,6 +252,7 @@ class CoreRegistryHub:
             "id": card.get("id"), "name": card.get("name"),
             "endpoint": local, "model": card.get("model"), "cli": card.get("cli"),
             "internet": True if internet is None else bool(internet),
+            "contextWindow": card.get("contextWindow"), "maxTokens": card.get("maxTokens"),
             "parentId": card.get("parentId"), "archived": bool(card.get("archived")),
             "sealedAt": card.get("sealedAt"), "sealOrigin": card.get("sealOrigin"),
             "runtimeId": runtime_id, "provider": provider, "effort": None,

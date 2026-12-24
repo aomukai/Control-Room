@@ -167,7 +167,8 @@ class NewSchemaTest(unittest.TestCase):
         self.presets.list()
         with closing(sqlite3.connect(self.root / "core-presets.sqlite3")) as db, db:
             columns = {row[1] for row in db.execute("PRAGMA table_info(presets)")}
-        self.assertTrue({'endpoint', 'model', 'cli', 'internet', 'sealed_at'} <= columns)
+        self.assertTrue({'endpoint', 'model', 'cli', 'internet', 'context_window',
+                         'max_tokens', 'sealed_at'} <= columns)
 
     def test_internet_defaults_on_and_round_trips(self):
         card = self.presets.create({"name": "Online"})
@@ -231,9 +232,9 @@ class NewSchemaTest(unittest.TestCase):
         self.assertEqual(replacement["name"], "Old name")
         with closing(sqlite3.connect(self.root / "core-presets.sqlite3")) as db, db:
             # The old column-level UNIQUE is gone: two archived rows may share a key.
-            db.execute("INSERT INTO presets VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                       ("c" * 32, "Old name", "old name", None, None, None, 1, None, 1, 0,
-                        "2026-12-03 00:00:00"))
+            db.execute("INSERT INTO presets VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       ("c" * 32, "Old name", "old name", None, None, None, 1, None, None,
+                        None, 1, 0, "2026-12-03 00:00:00"))
         self.assertEqual(presets.lookup("c" * 32)["name"], "Old name")
 
     def test_active_duplicate_names_are_rejected(self):
@@ -333,6 +334,7 @@ class DelegationBindingsTest(unittest.TestCase):
         bindings = self.presets.delegation_bindings(self.parent["id"])
         self.assertEqual(bindings, {"smol": {
             "endpoint": self.provider, "model": "lfm3-1.7b",
+            "contextWindow": None, "maxTokens": None,
             "delegateId": self.child["id"], "delegateName": "LFM3 1.7B・Local"}})
 
     def test_bad_role_self_binding_and_archived_delegate_rejected(self):
@@ -361,6 +363,73 @@ class DelegationBindingsTest(unittest.TestCase):
         self.presets.set_delegations(self.parent["id"], {"smol": self.child["id"]})
         self.presets.archive(self.parent["id"])
         self.assertEqual(self.presets.delegation_bindings(self.parent["id"]), {})
+
+
+class CardLimitsTest(unittest.TestCase):
+    """Per-card context window and max output tokens persist and move only by configure."""
+
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.store = OpenAICompatible(self.root)
+        self.provider = self.store.configure(
+            {"name": "Local", "baseUrl": "http://127.0.0.1:18090/v1", "models": ["qwen4-35b"]})["id"]
+        self.presets = CorePresets(self.root, None, None, self.store)
+
+    def test_limits_round_trip_and_clone_inherits_then_diverges(self):
+        parent = self.presets.create({"name": "Parent", "endpoint": self.provider,
+                                      "model": "qwen4-35b", "contextWindow": 65536,
+                                      "maxTokens": 2048})
+        self.assertEqual((parent["contextWindow"], parent["maxTokens"]), (65536, 2048))
+        clone = self.presets.create({"name": "Copy", "parentId": parent["id"]})
+        self.assertEqual((clone["contextWindow"], clone["maxTokens"]), (65536, 2048))
+        changed = self.presets.configure(clone["id"], {"contextWindow": 32768, "maxTokens": 1024})
+        self.assertEqual((changed["contextWindow"], changed["maxTokens"]), (32768, 1024))
+        self.assertEqual(self.presets.lookup(parent["id"])["contextWindow"], 65536)
+        self.assertEqual(self.presets.lookup(parent["id"])["maxTokens"], 2048)
+        cleared = self.presets.configure(clone["id"], {"contextWindow": None, "maxTokens": ""})
+        self.assertEqual((cleared["contextWindow"], cleared["maxTokens"]), (None, None))
+
+    def test_two_cards_on_one_model_keep_independent_limits(self):
+        one = self.presets.create({"name": "One", "endpoint": self.provider, "model": "qwen4-35b",
+                                   "contextWindow": 65536, "maxTokens": 4096})
+        two = self.presets.create({"name": "Two", "endpoint": self.provider, "model": "qwen4-35b",
+                                   "contextWindow": 131072, "maxTokens": 8192})
+        self.assertEqual(self.presets.get(one["id"])["contextWindow"], 65536)
+        self.assertEqual(self.presets.get(one["id"])["maxTokens"], 4096)
+        self.assertEqual(self.presets.get(two["id"])["contextWindow"], 131072)
+        self.assertEqual(self.presets.get(two["id"])["maxTokens"], 8192)
+
+    def test_configure_rejects_sealed_fields_and_invalid_limits(self):
+        card = self.presets.create({"name": "Sealed"})
+        with self.assertRaises(InputError) as sealed:
+            self.presets.configure(card["id"], {"model": "other"})
+        self.assertIn("sealed", str(sealed.exception))
+        for bad in (0, -1, True, 1.5, "12x"):
+            with self.subTest(bad=bad), self.assertRaises(InputError):
+                self.presets.configure(card["id"], {"contextWindow": bad})
+        renamed = self.presets.configure(card["id"], {"name": "Renamed", "maxTokens": 100})
+        self.assertEqual((renamed["name"], renamed["maxTokens"]), ("Renamed", 100))
+        self.assertIsNone(renamed["contextWindow"])
+
+    def test_migration_adds_limit_columns_and_legacy_rows_read_none(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        _legacy_db(root)
+        store = OpenAICompatible(root)
+        store.configure({"name": "OpenRouter", "baseUrl": "https://openrouter.ai/api/v1",
+                         "apiKey": "sk-or-test"})
+        presets = CorePresets(root, _Agents(), None, store)
+        rows = presets.list()
+        self.assertTrue(rows)
+        for card in rows:
+            self.assertIsNone(card["contextWindow"])
+            self.assertIsNone(card["maxTokens"])
+        with closing(sqlite3.connect(root / "core-presets.sqlite3")) as db:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(presets)")}
+        self.assertTrue({'context_window', 'max_tokens'} <= columns)
 
 
 class CardVisionTest(unittest.TestCase):

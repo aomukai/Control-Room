@@ -4,8 +4,8 @@ A core card (preset) is now the clean three-axis model: an optional
 OpenAI-compatible ``endpoint``, an optional ``model`` and an optional ``cli``
 (an IDE/agent runtime id). Only ``name`` is required; every other axis may be
 left blank. Configurations stay sealed in place — endpoint, model, CLI and internet
-access never change — but the name may be renamed, and an archived card stops
-reserving its name.
+access never change — but the name, the context window and the maximum output
+tokens may be set on a sealed card, and an archived card stops reserving its name.
 """
 
 from contextlib import closing, contextmanager
@@ -20,7 +20,10 @@ import workshops
 
 DIRECT_PLAN = "chatgpt-plan"
 TASKS = ("conversation", "coding")
-FIELDS = {"name", "endpoint", "model", "cli", "internet"}
+FIELDS = {"name", "endpoint", "model", "cli", "internet", "contextWindow", "maxTokens"}
+# The fields an operator may still set on a sealed card. Everything else is
+# frozen at save time so a run's execution identity stays attributable.
+MUTABLE_FIELDS = {"name", "contextWindow", "maxTokens"}
 ID = re.compile(r"[a-f0-9]{32}")
 MODEL = re.compile(r"[A-Za-z0-9._:/-]{1,128}")
 MAX_PRESETS = 128
@@ -107,6 +110,7 @@ class CorePresets:
                 );
             """)
             self._seal_schema(db)
+            self._limits_schema(db)
             self._scope_names(db)
             with db:
                 yield db
@@ -130,6 +134,26 @@ class CorePresets:
             db.execute('ALTER TABLE presets ADD COLUMN migrated INTEGER NOT NULL DEFAULT 0')
             db.execute('ALTER TABLE presets ADD COLUMN sealed_at TEXT')
             db.execute('UPDATE presets SET migrated=1, sealed_at=CURRENT_TIMESTAMP')
+
+    @staticmethod
+    def _limits_schema(db):
+        """Add the per-card context-window and max-output-token columns in place.
+
+        Both are optional: NULL means "use the runtime default", so a card saved
+        before these limits existed keeps the built-in fallback until an operator
+        sets an explicit value."""
+        def columns():
+            return {row['name'] for row in db.execute('PRAGMA table_info(presets)')}
+
+        if {'context_window', 'max_tokens'} <= columns():
+            return
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            existing = columns()
+            if 'context_window' not in existing:
+                db.execute('ALTER TABLE presets ADD COLUMN context_window INTEGER')
+            if 'max_tokens' not in existing:
+                db.execute('ALTER TABLE presets ADD COLUMN max_tokens INTEGER')
 
     @staticmethod
     def _scope_names(db):
@@ -159,12 +183,13 @@ class CorePresets:
                 db.execute("""CREATE TABLE presets_new(
                     id TEXT PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL,
                     endpoint TEXT, model TEXT, cli TEXT, internet INTEGER NOT NULL DEFAULT 1,
+                    context_window INTEGER, max_tokens INTEGER,
                     parent_id TEXT REFERENCES presets_new(id), archived INTEGER NOT NULL DEFAULT 0,
                     migrated INTEGER NOT NULL DEFAULT 0, sealed_at TEXT
                 )""")
                 db.execute("""INSERT INTO presets_new
-                    SELECT id,name,name_key,endpoint,model,cli,internet,parent_id,
-                           archived,migrated,sealed_at FROM presets""")
+                    SELECT id,name,name_key,endpoint,model,cli,internet,context_window,
+                           max_tokens,parent_id,archived,migrated,sealed_at FROM presets""")
                 db.execute("DROP TABLE presets")
                 db.execute("ALTER TABLE presets_new RENAME TO presets")
                 db.execute(f"CREATE UNIQUE INDEX {ACTIVE_NAME_INDEX}"
@@ -274,6 +299,7 @@ class CorePresets:
             "id": row["id"], "name": row["name"],
             "endpoint": endpoint, "model": model, "cli": cli,
             "internet": bool(row["internet"]),
+            "contextWindow": row["context_window"], "maxTokens": row["max_tokens"],
             "parentId": row["parent_id"], "archived": bool(row["archived"]),
             "sealedAt": row["sealed_at"], "sealOrigin": "migration" if row["migrated"] else "save",
             "runtimeId": runtime_id, "provider": provider, "effort": None, "vision": vision,
@@ -293,6 +319,28 @@ class CorePresets:
             raise InputError(f"Enter a valid {label}.")
         value = value.strip()
         return value or None
+
+    @staticmethod
+    def _limit(value, label):
+        """Parse one optional numeric limit: blank clears it, a positive integer is kept.
+
+        No upper bound is imposed: the operator knows their model, and an
+        out-of-range value is the provider's to refuse, not this store's to clamp.
+        """
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, str)):
+            raise InputError(f"Enter a positive whole number for the {label}, or leave it blank.")
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return None
+            if not text.isdigit():
+                raise InputError(f"Enter a positive whole number for the {label}, or leave it blank.")
+            value = int(text)
+        if value < 1:
+            raise InputError(f"Enter a positive whole number for the {label}, or leave it blank.")
+        return value
 
     def _known_endpoint(self, endpoint):
         if self.providers is None:
@@ -336,7 +384,9 @@ class CorePresets:
             internet = True
         if not isinstance(internet, bool):
             raise InputError("Internet access must be on or off.")
-        return name, name_key(name), endpoint, model, cli, internet
+        context_window = self._limit(settings.get("contextWindow"), "context window")
+        max_tokens = self._limit(settings.get("maxTokens"), "maximum output tokens")
+        return name, name_key(name), endpoint, model, cli, internet, context_window, max_tokens
 
     def list(self):
         with self._db() as db:
@@ -366,8 +416,9 @@ class CorePresets:
                 if db.execute("SELECT COUNT(*) FROM presets WHERE archived=0").fetchone()[0] >= MAX_PRESETS:
                     raise InputError("Control Room already has the maximum number of core presets.")
                 db.execute("""INSERT INTO presets
-                    (id,name,name_key,endpoint,model,cli,internet,parent_id,sealed_at)
-                    VALUES (?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)""",
+                    (id,name,name_key,endpoint,model,cli,internet,context_window,max_tokens,
+                     parent_id,sealed_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)""",
                     (preset_id, *settings, parent and parent['id']))
                 return self._preset(db.execute("SELECT * FROM presets WHERE id=?", (preset_id,)).fetchone())
         except sqlite3.IntegrityError:
@@ -392,6 +443,37 @@ class CorePresets:
             try:
                 db.execute("UPDATE presets SET name=?, name_key=? WHERE id=?",
                            (clean, name_key(clean), preset_id))
+            except sqlite3.IntegrityError:
+                raise InputError("A core preset with that name already exists.") from None
+            return self._preset(db.execute("SELECT * FROM presets WHERE id=?", (preset_id,)).fetchone())
+
+    def configure(self, preset_id, row):
+        """Set a sealed card's mutable fields in place: name, context window, max output tokens.
+
+        Everything else is frozen at save time; a body naming any other field is
+        refused with the same message the API has always given. Only the fields
+        present in ``row`` change, so an omitted limit keeps its stored value and
+        an explicit ``None`` clears it back to the runtime default.
+        """
+        preset_id = self._key(preset_id)
+        if (not isinstance(row, dict) or not row
+                or row.keys() - MUTABLE_FIELDS):
+            raise InputError("Saved cores are sealed. Clone this card to change its connection.")
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current = db.execute("SELECT * FROM presets WHERE id=?", (preset_id,)).fetchone()
+            if current is None:
+                raise KeyError("Unknown core preset.")
+            name = _preset_name(row["name"]) if "name" in row else current["name"]
+            context_window = (self._limit(row["contextWindow"], "context window")
+                              if "contextWindow" in row else current["context_window"])
+            max_tokens = (self._limit(row["maxTokens"], "maximum output tokens")
+                          if "maxTokens" in row else current["max_tokens"])
+            try:
+                db.execute(
+                    "UPDATE presets SET name=?, name_key=?, context_window=?, max_tokens=? WHERE id=?",
+                    (name, name_key(name), context_window, max_tokens, preset_id),
+                )
             except sqlite3.IntegrityError:
                 raise InputError("A core preset with that name already exists.") from None
             return self._preset(db.execute("SELECT * FROM presets WHERE id=?", (preset_id,)).fetchone())
@@ -484,7 +566,7 @@ class CorePresets:
         return self.delegations(card)
 
     def delegation_bindings(self, preset_id):
-        """role -> {endpoint, model, delegateId, delegateName} for ACTIVE delegates only.
+        """role -> {endpoint, model, contextWindow, maxTokens, delegateId, delegateName} for ACTIVE delegates only.
 
         OMP profile generation consumes this; an archived delegate card is skipped
         so the role falls back to the card's own model."""
@@ -500,5 +582,7 @@ class CorePresets:
             if delegate.get("archived") or not delegate.get("endpoint") or not delegate.get("model"):
                 continue
             out[row["role"]] = {"endpoint": delegate["endpoint"], "model": delegate["model"],
+                                "contextWindow": delegate["contextWindow"],
+                                "maxTokens": delegate["maxTokens"],
                                 "delegateId": delegate["id"], "delegateName": delegate["name"]}
         return out

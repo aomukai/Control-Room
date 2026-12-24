@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import json
 import unittest
 
-from omp_catalog import KEY_ENV, OmpCatalog
+from omp_catalog import DEFAULT_MODEL, KEY_ENV, OmpCatalog
 from openai_provider import OpenAICompatible
 
 MODEL = "deepseek/deepseek-v4.1-flash"
@@ -121,6 +121,43 @@ class ConfiguredAgentRuntimeTest(unittest.TestCase):
         # A non-DeepSeek model keeps its compat free of the DSML grammar.
         self.assertNotIn("streamMarkupHealingPattern", by_id["z-ai/glm-4.6"]["compat"])
 
+
+    def test_card_limits_override_model_defaults_in_profile(self):
+        provider_id = self.providers.configure(
+            {"name": "Local Qwen", "baseUrl": "http://127.0.0.1:18081/v1",
+             "models": ["qwen4-35b"]})["id"]
+        catalog = OmpCatalog([], str(self.tmp), self.providers)
+        row, metadata = catalog.card_profile(provider_id, "qwen4-35b",
+                                             context_window=65536, max_tokens=65536)
+        document = json.loads(Path(row["settings"]["/profile/.omp/agent/models.yml"]).read_text())
+        model = document["providers"][provider_id]["models"][0]
+        self.assertEqual((model["contextWindow"], model["maxTokens"]), (65536, 65536))
+        self.assertEqual(metadata["contextWindow"], 65536)
+        plain, plain_metadata = catalog.card_profile(provider_id, "qwen4-35b")
+        plain_model = json.loads(Path(plain["settings"]["/profile/.omp/agent/models.yml"]).read_text())[
+            "providers"][provider_id]["models"][0]
+        self.assertEqual(plain_model["contextWindow"], DEFAULT_MODEL["contextWindow"])
+        self.assertEqual(plain_model["maxTokens"], DEFAULT_MODEL["maxTokens"])
+        self.assertEqual(plain_metadata["contextWindow"], DEFAULT_MODEL["contextWindow"])
+
+    def test_delegation_binding_limits_override_delegate_model_defaults(self):
+        main_id = self.providers.configure(
+            {"name": "Local Qwen", "baseUrl": "http://127.0.0.1:18081/v1",
+             "models": ["qwen4-35b"]})["id"]
+        sub_id = self.providers.configure(
+            {"name": "Local LFM3", "baseUrl": "http://127.0.0.1:18090/v1",
+             "apiKey": "sk-lfm-secret", "models": ["lfm3-1.7b"]})["id"]
+        delegate_id = "d" * 32
+        bindings = {"smol": {"endpoint": sub_id, "model": "lfm3-1.7b",
+                             "contextWindow": 32768, "maxTokens": 1024,
+                             "delegateId": delegate_id, "delegateName": "LFM3"}}
+        catalog = OmpCatalog([], str(self.tmp), self.providers,
+                             delegations=lambda card_id: bindings if card_id == "c" * 32 else {})
+        row, metadata = catalog.card_profile(main_id, "qwen4-35b", card_id="c" * 32)
+        document = json.loads(Path(row["settings"]["/profile/.omp/agent/models.yml"]).read_text())
+        delegate = document["providers"]["card-" + delegate_id]["models"][0]
+        self.assertEqual((delegate["contextWindow"], delegate["maxTokens"]), (32768, 1024))
+        self.assertEqual(metadata["delegations"], bindings)
 
     def test_delegation_bindings_add_provider_and_override_only_their_role(self):
         import json

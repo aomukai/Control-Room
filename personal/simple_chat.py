@@ -702,7 +702,7 @@ class SimpleChat:
                         total += IMAGE_TOKEN_ESTIMATE * CHARS_PER_TOKEN
         return total // CHARS_PER_TOKEN
 
-    def _compact(self, base_url, model, api_key, summary, recent, extra_headers=None):
+    def _compact(self, base_url, model, api_key, summary, recent, extra_headers=None, max_tokens=None):
         """Fold all but the last keep_recent turns into the running summary."""
         fold = recent[: max(0, len(recent) - self.keep_recent)]
         if not fold:
@@ -716,7 +716,7 @@ class SimpleChat:
         answer = chat_completion(
             base_url, model, api_key,
             [{"role": "system", "content": SUMMARY_SYSTEM}, {"role": "user", "content": "\n\n".join(transcript)}],
-            extra_headers=extra_headers,
+            extra_headers=extra_headers, max_tokens=max_tokens,
         )
         return answer.strip(), fold[-1]["seq"]
 
@@ -944,6 +944,13 @@ class SimpleChat:
         if type(remember) is not bool:
             raise InputError("Choose whether to remember this conversation.")
         question = clean_text(data.get("question"), label="Question", max_bytes=MAX_MESSAGE_BYTES, strip=False)
+        context_window = preset.get("contextWindow")
+        if isinstance(context_window, bool) or not isinstance(context_window, int) or context_window < 1:
+            context_window = None
+        max_tokens = preset.get("maxTokens")
+        if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1:
+            max_tokens = None
+        compact_tokens = 3 * context_window // 4 if context_window is not None else self.compact_tokens
         plan_card = preset.get("provider") == "chatgpt-plan"
         account = None
         if plan_card:
@@ -1084,9 +1091,9 @@ class SimpleChat:
             preview += [{"role": t["role"], "content": t["text"]} for t in recent]
             preview.append({"role": "user", "content": user_content})
             folded_to = None
-            if not plan_card and self._estimate_tokens(preview) > self.compact_tokens and len(recent) > self.keep_recent:
+            if not plan_card and self._estimate_tokens(preview) > compact_tokens and len(recent) > self.keep_recent:
                 summary, folded_to = self._compact(base_url, model, api_key, summary, recent,
-                                                   extra_headers=route_headers)
+                                                   extra_headers=route_headers, max_tokens=max_tokens)
                 if folded_to is not None:
                     recent = [t for t in recent if t["seq"] > folded_to]
 
@@ -1132,7 +1139,7 @@ class SimpleChat:
                 receipts: list = []  # (outcome, tool name, receipt) per call this turn
                 for _ in range(5):
                     message = chat_completion_message(base_url, model, api_key, work, tools=tools,
-                                                      extra_headers=route_headers)
+                                                      extra_headers=route_headers, max_tokens=max_tokens)
                     calls = message.get("tool_calls") or []
                     if not calls:
                         answer = message.get("content") or ""
@@ -1161,7 +1168,7 @@ class SimpleChat:
                         "Tool use has ended. Give your final answer to the original question now, "
                         "using only available evidence. Explain any gaps. Do not emit tool calls or XML.")}])
                     response = chat_completion_message(base_url, model, api_key, final, tools=None,
-                                                       extra_headers=route_headers)
+                                                       extra_headers=route_headers, max_tokens=max_tokens)
                     answer = response.get("content") or ""
                     if response.get("tool_calls") or not answer.strip() or answer.lstrip().startswith("<tool_call>"):
                         # Tool use is over: a call the model asks for here is never

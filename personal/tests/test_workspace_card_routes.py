@@ -127,6 +127,21 @@ class WorkspaceCards(TestCase):
         _, config = self.route(child)
         self.assertEqual((config['provider'], config['model']), ('chatgpt-plan', 'plan-test'))
 
+    def test_card_limits_persist_in_place_and_clone_inherits_them(self):
+        card = self.card(name='Limits')
+        updated = self.api('PUT', card['id'], contextWindow=65536, maxTokens=2048)
+        self.assertEqual((updated['contextWindow'], updated['maxTokens']), (65536, 2048))
+        self.assertEqual((updated['endpoint'], updated['model']), (card['endpoint'], card['model']))
+        with self.assertRaises(ValueError):
+            self.api('PUT', card['id'], model='other-model')
+        clone = self.api('POST', parentId=card['id'], name='Limits copy')
+        self.assertEqual((clone['contextWindow'], clone['maxTokens']), (65536, 2048))
+        cleared = self.api('PUT', card['id'], contextWindow=None, maxTokens='')
+        self.assertEqual((cleared['contextWindow'], cleared['maxTokens']), (None, None))
+        self.assertEqual(self.api('GET', clone['id'])['contextWindow'], 65536)
+        created = self.api('POST', name='With limits', contextWindow=32768, maxTokens=1024)
+        self.assertEqual((created['contextWindow'], created['maxTokens']), (32768, 1024))
+
     def test_card_names_scope_to_active_cards_and_rename_is_name_only(self):
         card = self.card(name='Duplicated')
         self.api('DELETE', card['id'])

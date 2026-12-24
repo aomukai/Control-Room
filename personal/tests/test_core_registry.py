@@ -346,6 +346,13 @@ class RegistryHost(TestCase):
         with self.assertRaises(InputError):
             self.presets.lookup("0" * 32)
 
+    def test_registry_card_limits_are_projected_into_the_local_card(self):
+        self.serve(contextWindow=65536, maxTokens=2048)
+        resolved = self.hub.resolve(self.shared["id"], registry="main")
+        self.assertEqual((resolved["contextWindow"], resolved["maxTokens"]), (65536, 2048))
+        self.assertEqual(self.presets.get(self.shared["id"])["contextWindow"], 65536)
+        self.assertEqual(self.presets.get(self.shared["id"])["maxTokens"], 2048)
+
     def test_a_personal_card_wins_and_registry_cards_stay_read_only(self):
         mine = self.cards.create({"name": "Mine", "endpoint": self.local_endpoint["id"],
                                   "model": "vendor/mine", "cli": "oh-my-pi"})
@@ -408,7 +415,7 @@ class RegistryHost(TestCase):
         self.assertEqual(self.provenance(report["conversationId"], report["sessionId"])["corePreset"], {
             "id": self.shared["id"], "name": "Shared OMP", "runtimeId": self.local_endpoint["id"],
             "provider": "openai-compatible", "model": MODEL, "effort": None, "internet": True,
-            "registry": "main", "digest": digest,
+            "contextWindow": None, "maxTokens": None, "registry": "main", "digest": digest,
         })
         # The refresh the client is asked for by a change is the same resolution.
         self.assertFalse(agent.registry is None)

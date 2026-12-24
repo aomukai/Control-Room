@@ -155,6 +155,32 @@ class SimpleChatTest(unittest.TestCase):
         self.service = SimpleChat(self.root, FakeLibrary(self.root),
                                   FakePresets({CARD: self.card}), self.store)
 
+    def test_card_max_tokens_is_sent_on_inference_requests(self):
+        service = SimpleChat(self.root, FakeLibrary(self.root),
+                             FakePresets({CARD: {**self.card, "maxTokens": 1234}}), self.store)
+        service.turn(SCOPE, {"presetId": CARD, "question": "hello"})
+        self.assertEqual(self.provider.requests[-1][2]["max_tokens"], 1234)
+        # Without a configured limit the request omits the field for the server default.
+        self.service.turn(SCOPE, {"presetId": CARD, "question": "hello"})
+        self.assertNotIn("max_tokens", self.provider.requests[-1][2])
+
+    def test_card_context_window_and_max_tokens_drive_compaction(self):
+        service = SimpleChat(self.root, FakeLibrary(self.root),
+                             FakePresets({CARD: {**self.card, "contextWindow": 20,
+                                                 "maxTokens": 777}}), self.store)
+        service.turn(SCOPE, {"presetId": CARD, "question": "question one about alpha"})
+        service.turn(SCOPE, {"presetId": CARD, "question": "question two about beta"})
+        before = len(self.provider.requests)
+        service.turn(SCOPE, {"presetId": CARD, "question": "question three about gamma"})
+        new_requests = self.provider.requests[before:]
+        self.assertEqual(len(new_requests), 2, "compaction adds one summary completion")
+        self.assertTrue(all(body["max_tokens"] == 777 for _, _, body in new_requests))
+        summary_calls = [b for _, _, b in new_requests
+                         if b["messages"][0]["content"] == SUMMARY_SYSTEM]
+        self.assertEqual(len(summary_calls), 1)
+        self.assertIn("question one about alpha",
+                      summary_calls[0]["messages"][1]["content"])
+
     def test_turn_persists_and_get_resumes(self):
         result = self.service.turn(SCOPE, {"presetId": CARD, "question": "hello"})
         self.assertEqual(result["reply"], "canned reply")

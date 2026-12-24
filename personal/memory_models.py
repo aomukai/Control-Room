@@ -74,6 +74,13 @@ def _safe_preset(preset):
     return chosen
 
 
+def _max_tokens(preset):
+    value = preset.get("maxTokens") if isinstance(preset, dict) else None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return None
+    return value
+
+
 def _checked_text(system, text):
     if not isinstance(system, str) or not isinstance(text, str) or not system or not text:
         raise ValueError("Memory processing needs a prompt and input.")
@@ -150,7 +157,7 @@ def _chat_request(base_url, api_key, payload, extra_headers=None):
         raise RuntimeError("The completion provider returned an unreadable response.") from None
 
 
-def chat_completion(base_url, model, api_key, messages, extra_headers=None):
+def chat_completion(base_url, model, api_key, messages, extra_headers=None, max_tokens=None):
     """POST one Chat Completions request and return the assistant text.
 
     Shared by memory processing (a single system+user exchange) and the plain
@@ -158,8 +165,10 @@ def chat_completion(base_url, model, api_key, messages, extra_headers=None):
     implementation of how an OpenAI-compatible request is made and parsed. Raises
     ``RuntimeError`` with a readable message on any transport or shape failure.
     """
-    body = _chat_request(base_url, api_key, {"model": model, "stream": False, "messages": messages},
-                         extra_headers=extra_headers)
+    payload = {"model": model, "stream": False, "messages": messages}
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
+    body = _chat_request(base_url, api_key, payload, extra_headers=extra_headers)
     try:
         answer = body["choices"][0]["message"]["content"]
     except (ValueError, TypeError, KeyError, IndexError, AttributeError):
@@ -169,7 +178,8 @@ def chat_completion(base_url, model, api_key, messages, extra_headers=None):
     return answer
 
 
-def chat_completion_message(base_url, model, api_key, messages, tools=None, extra_headers=None):
+def chat_completion_message(base_url, model, api_key, messages, tools=None, extra_headers=None,
+                            max_tokens=None):
     """POST one request and return the raw assistant message dict.
 
     Used by the plain card chat's tool-calling loop so it can see ``tool_calls``
@@ -180,6 +190,8 @@ def chat_completion_message(base_url, model, api_key, messages, tools=None, extr
     if tools:
         payload["tools"] = tools
         payload["tool_choice"] = "auto"
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
     body = _chat_request(base_url, api_key, payload, extra_headers=extra_headers)
     try:
         message = body["choices"][0]["message"]
@@ -292,13 +304,14 @@ class MemoryModels:
 
     def complete(self, core_preset, system, text, *, processing_host=None, expected_binding=None):
         chosen = _safe_preset(core_preset)
+        max_tokens = _max_tokens(core_preset)
         _checked_text(system, text)
         host = _ssh_alias(processing_host)
         if host is None:
             local = self._local(chosen)
             current = self._info(chosen, local)
             self._check(current, expected_binding)
-            return self._dispatch(chosen, local, system, text)
+            return self._dispatch(chosen, local, system, text, max_tokens=max_tokens)
 
         with self._remote(host) as call:
             current = self._remote_binding(call, chosen, host)
@@ -329,7 +342,7 @@ class MemoryModels:
             raise RuntimeError("The memory processing core did not return a JSON object.")
         return result
 
-    def _dispatch(self, chosen, local, system, text):
+    def _dispatch(self, chosen, local, system, text, max_tokens=None):
         route, _, _, fingerprint, options = local
         if route == "omp":
             return self._omp(options, system, text)
@@ -340,7 +353,7 @@ class MemoryModels:
 
         if route == "chat":
             base_url, model, api_key = options
-            return self._chat(base_url, model, api_key, system, text)
+            return self._chat(base_url, model, api_key, system, text, max_tokens=max_tokens)
 
         token, account = self.auth.plan_credentials()
         if account != fingerprint[0]:
@@ -387,11 +400,12 @@ class MemoryModels:
             raise RuntimeError("The memory processing core returned credential material.")
         return _checked_answer(answer)
 
-    def _chat(self, base_url, model, api_key, system, text):
+    def _chat(self, base_url, model, api_key, system, text, max_tokens=None):
         if api_key and (api_key in system or api_key in text):
             raise ValueError("The memory processing exchange contains credential material.")
         answer = chat_completion(base_url, model, api_key,
-                                 [{"role": "system", "content": system}, {"role": "user", "content": text}])
+                                 [{"role": "system", "content": system}, {"role": "user", "content": text}],
+                                 max_tokens=max_tokens)
         if api_key and api_key in answer:
             raise RuntimeError("The memory processing core returned credential material.")
         return _checked_answer(answer)

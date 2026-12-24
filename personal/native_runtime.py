@@ -1300,7 +1300,7 @@ class Runtime:
                     provenance["corePreset"] = {
                         key: core_preset.get(key)
                         for key in ("id", "name", "runtimeId", "provider", "model", "effort",
-                                    "internet", "registry", "digest")
+                                    "internet", "contextWindow", "maxTokens", "registry", "digest")
                     }
                 self._conversations.begin_native(
                     session.mycelium, session.conversation, session.id,
@@ -1969,7 +1969,8 @@ class Runtime:
                 "agentic_host": bool(resume.get("agentic_host")),
                 "core_preset": ({key: preset.get(key) for key in
                                  ("id", "name", "endpoint", "model", "cli", "internet", "runtimeId",
-                                  "provider", "effort", "registry", "digest")}
+                                  "provider", "effort", "contextWindow", "maxTokens",
+                                  "registry", "digest")}
                                 if isinstance(preset, dict) else None),
             },
         }

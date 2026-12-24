@@ -33,6 +33,46 @@ installations, a disposable systemd user unit and a disposable host on port 8899
 rather than by driving the production service; the production surface itself was
 probed read-only afterwards (see *Publication and post-restart health*).
 
+## Per-core context window and max output tokens (2026-12-25)
+
+A core card can now carry a **context window** and a **maximum output token** count.
+Both are optional; a card without them keeps the built-in defaults, so nothing that
+was saved before this change changes behaviour. A card saved through the wizard, a
+clone, and a card projected from a registry entry all carry the limits.
+
+Where each limit is applied:
+
+- **Stored per card** in the core-preset registry (`personal/core_presets.py`): the
+  `context_window` and `max_tokens` columns are added in place by `_limits_schema`
+  (NULL = "use the runtime default"); `configure()` sets `name`, `contextWindow` and
+  `maxTokens` on a sealed card and refuses any other field with the existing sealed
+  message; `create()`/clone carry the limits through.
+- **API** (`personal/host.py`): `POST /api/presets` accepts `contextWindow`/`maxTokens`;
+  `PUT /api/presets/<id>` forwards `name`/`contextWindow`/`maxTokens` (and the full field
+  set, so a body naming a frozen field is refused) to `presets.configure`.
+- **Wizard** (`personal/public/presets.js`): step 3 gains a context-window and a
+  max-output-tokens field, prefilled and editable on a sealed card, saved by the card's
+  `PUT`.
+- **Direct chat** (`personal/simple_chat.py`): the card's context window drives the
+  compaction threshold (`3 * contextWindow // 4` when set, else the existing env
+  default) and its max output tokens are sent on the summary and answer requests.
+- **Memory processing** (`personal/memory_models.py`): a card's max output tokens are
+  sent as `max_tokens` on the Chat Completions payload.
+- **Generated OMP models** (`personal/omp_catalog.py`): `_model_definition` overrides
+  `DEFAULT_MODEL`'s context window and max output tokens with the card's own, so the
+  generated `models.yml`/model dicts carry them; `None` keeps the default.
+- **Registry projection** (`personal/core_registry.py`): a registry card's limits are
+  projected into the local card; **ACP options** (`personal/acp_runtime.py`) and the
+  **provenance/resume core-preset tuple** (`personal/native_runtime.py`) carry them too.
+
+Status: committed **locally** only. The running `control-room.service` and Vesta's host
+imported their Python at start, so neither serves this change until restarted; it is
+**not** published to `origin`. Verified with the focused suites
+(`test_core_presets.py`, `test_omp_catalog.py`, `test_simple_chat.py`,
+`test_workspace_card_routes.py`, `test_core_registry.py`) and the whole
+`personal/tests` suite: **623 passed, 150 skipped**; `node --check
+personal/public/presets.js` passes.
+
 ## Accepted tip — native personal-dashboard IDE turns (2026-12-24)
 
 The accepted tip is `f7528a20de` — *feat(sandbox): run a personal dashboard's IDE turns

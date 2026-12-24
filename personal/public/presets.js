@@ -141,6 +141,23 @@
   const internetRow = node("div", "modal-row");
   internetRow.append(internetLabel, internetHint);
 
+  // Per-card model limits. Blank falls back to the model's own default; the
+  // numbers are persisted on the sealed card and sent on every inference.
+  const contextField = node("input", "modal-input");
+  contextField.id = "core-wizard-context";
+  contextField.type = "number";
+  contextField.min = "1";
+  contextField.step = "1";
+  contextField.placeholder = "Leave blank for the model default";
+  const maxTokensField = node("input", "modal-input");
+  maxTokensField.id = "core-wizard-maxtokens";
+  maxTokensField.type = "number";
+  maxTokensField.min = "1";
+  maxTokensField.step = "1";
+  maxTokensField.placeholder = "Leave blank for the default";
+  const contextRow = modalRow("Context window (tokens)", contextField);
+  const maxTokensRow = modalRow("Max output tokens", maxTokensField);
+
   // Per-card Memory choice (Ask / On / Off). Writes the same per-card stored
   // consent choice the chat-inline prompt uses; the session "Remember" latch on
   // the chat panel is separate and is never changed here.
@@ -191,7 +208,7 @@
   const WIZARD_STEPS = [
     { label: "Connect", rows: [endpointRow, baseUrlRow, keyRow] },
     { label: "Choose a model", rows: [modelRowEl] },
-    { label: "Name and finish", rows: [nameRow, cliRow, cliNote, internetRow, memoryRow] },
+    { label: "Name and finish", rows: [nameRow, contextRow, maxTokensRow, cliRow, cliNote, internetRow, memoryRow] },
   ];
   let wizardActive = false;
   let wizardStep = 0;
@@ -207,6 +224,7 @@
     sealNote,
     coreCardRow,
     nameRow,
+    contextRow, maxTokensRow,
     endpointRow,
     baseUrlRow,
     keyRow, modelRowEl,
@@ -1115,15 +1133,29 @@
     }
   }
 
+  function limitValue(field) {
+    const raw = field.value.trim();
+    if (raw === "") return null;
+    return /^\d+$/.test(raw) ? Number(raw) : raw;
+  }
+
+  function limitChanged(field, original) {
+    return limitValue(field) !== (original ?? null);
+  }
+
   function syncSaveEnabled() {
-    // A new or cloned card saves freely; a sealed card only when its name changed.
+    // A new or cloned card saves freely; a sealed card when its name or a limit changed.
     if (!edit.value) {
       save.disabled = false;
       return;
     }
     const original = presets.find(({ id }) => id === edit.value);
     const name = nameField.value.trim();
-    save.disabled = !original || !name || name === original.name;
+    save.disabled = !original || !name || (
+      name === original.name
+      && !limitChanged(contextField, original.contextWindow)
+      && !limitChanged(maxTokensField, original.maxTokens)
+    );
   }
 
   const wizardRows = [coreCardRow, ...WIZARD_STEPS.flatMap((step) => step.rows)];
@@ -1197,6 +1229,8 @@
     nameField.value = cloning ? `${preset.name} copy` : preset?.name || "";
     apiKeyField.value = "";
     modelField.value = preset?.model || "";
+    contextField.value = preset?.contextWindow ?? "";
+    maxTokensField.value = preset?.maxTokens ?? "";
     internetField.checked = preset ? preset.internet !== false : true;
     endpointEditId = preset?.endpoint || null;
     const planCard = preset?.provider === "chatgpt-plan";
@@ -1205,8 +1239,11 @@
     resetCatalog();
     for (const field of [baseUrlField, modelField, fetchModels, apiKeyField,
       endpointSelect, deleteEndpoint, cliSelect, browseCli, internetField]) field.disabled = sealed;
-    // Sealed cards keep their configuration immutable, but the name stays editable.
+    // Sealed cards keep their configuration immutable, but the name and model
+    // limits stay editable.
     nameField.disabled = false;
+    contextField.disabled = false;
+    maxTokensField.disabled = false;
     save.hidden = false;
     save.textContent = sealed ? "Rename" : "Save & seal";
     syncSaveEnabled();
@@ -1337,6 +1374,8 @@
   selector.addEventListener("change", () => choosePreset(selector.value));
   edit.addEventListener("change", () => editFields(edit.value));
   nameField.addEventListener("input", syncSaveEnabled);
+  contextField.addEventListener("input", syncSaveEnabled);
+  maxTokensField.addEventListener("input", syncSaveEnabled);
 
   baseUrlField.addEventListener("input", resetCatalog);
   apiKeyField.addEventListener("input", resetCatalog);
@@ -1395,14 +1434,19 @@
     });
   }
 
-  async function renameCard(name) {
+  async function saveCard(name) {
     const original = presets.find(({ id }) => id === edit.value);
-    if (!original || !name || name === original.name) return;
+    if (!original || !name) return;
+    const body = {};
+    if (name !== original.name) body.name = name;
+    if (limitChanged(contextField, original.contextWindow)) body.contextWindow = limitValue(contextField);
+    if (limitChanged(maxTokensField, original.maxTokens)) body.maxTokens = limitValue(maxTokensField);
+    if (!Object.keys(body).length) return;
     saving = true;
     save.disabled = true;
     try {
       const preset = await request(`/api/core-presets/${encodeURIComponent(original.id)}`, {
-        method: "PUT", body: { name },
+        method: "PUT", body,
       });
       const at = presets.findIndex(({ id }) => id === original.id);
       if (at >= 0) presets[at] = preset;
@@ -1410,7 +1454,8 @@
       dialog.close();
       renderCatalog();
       document.dispatchEvent(new CustomEvent("core-preset-ready"));
-      show("core-preset-status", `Renamed to ${preset.name}.`);
+      show("core-preset-status", name !== original.name
+        ? `Renamed to ${preset.name}.` : `Saved ${preset.name}.`);
     } catch (error) {
       errorNote.textContent = error.message;
     } finally {
@@ -1425,7 +1470,7 @@
     const name = nameField.value.trim();
     errorNote.textContent = "";
     if (edit.value) {
-      await renameCard(name);
+      await saveCard(name);
       return;
     }
     const baseUrl = baseUrlField.value.trim();
@@ -1471,7 +1516,8 @@
         method: "POST",
         body: { name, ...(sourceId ? { parentId: sourceId } : {}),
           endpoint: subscription && cliId === "oh-my-pi" ? "chatgpt-plan" : endpointId || null,
-          model: modelId || null, cli: cliId, internet },
+          model: modelId || null, cli: cliId, internet,
+          contextWindow: limitValue(contextField), maxTokens: limitValue(maxTokensField) },
       });
       presets.push(preset);
       form.reset();

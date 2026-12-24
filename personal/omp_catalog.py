@@ -82,6 +82,21 @@ def _model_input(entry, model_id):
     return ["text", "image"] if vision_for(entry, model_id) else ["text"]
 
 
+def _model_definition(entry, model_id, context_window=None, max_tokens=None):
+    """The generated model dict: the store's vision decision plus any explicit card limits.
+
+    ``DEFAULT_MODEL`` supplies the fallback context window and maximum output
+    tokens; a card's configured limit overrides it, and a limit of ``None`` keeps
+    the default rather than writing a null the runtime would have to interpret.
+    """
+    model = {"id": model_id, "name": model_id, **DEFAULT_MODEL, "input": _model_input(entry, model_id)}
+    if context_window is not None:
+        model["contextWindow"] = context_window
+    if max_tokens is not None:
+        model["maxTokens"] = max_tokens
+    return model
+
+
 def delegate_provider_id(endpoint, delegate_id):
     """Provider key for a delegated card in the generated OMP profile.
 
@@ -155,12 +170,13 @@ class OmpCatalog:
                 result.append((row, metadata))
         return result
 
-    def card_profile(self, endpoint, model, card_id=None):
+    def card_profile(self, endpoint, model, card_id=None, context_window=None, max_tokens=None):
         # Workbench also accepts manually entered models outside the discovery list.
         if self.providers is None:
             raise ValueError("Choose a saved endpoint.")
         entry, key = self.providers.agent_snapshot(endpoint)
-        rows = self._read_configured([{**entry, "models": [model]}], lambda _: key, card_id=card_id)
+        rows = self._read_configured([{**entry, "models": [model]}], lambda _: key, card_id=card_id,
+                                     context_window=context_window, max_tokens=max_tokens)
         if not rows:
             raise ValueError("Choose a valid saved Oh My Pi endpoint.")
         return rows[0]
@@ -196,7 +212,8 @@ class OmpCatalog:
                 continue
             provider_id = delegate_provider_id(endpoint, binding.get("delegateId"))
             spec = {"providerId": provider_id, "baseUrl": base, "model": model,
-                    "modelDict": {"id": model, "name": model, **DEFAULT_MODEL, "input": _model_input(entry, model)}}
+                    "modelDict": _model_definition(entry, model, binding.get("contextWindow"),
+                                                   binding.get("maxTokens"))}
             if key:
                 env_name = DELEGATE_KEY_PREFIX + endpoint[:8]
                 spec["envKey"] = env_name
@@ -205,7 +222,8 @@ class OmpCatalog:
             applied[role] = dict(binding)
         return specs, env, applied
 
-    def _read_configured(self, entries=None, key_for=None, card_id=None):
+    def _read_configured(self, entries=None, key_for=None, card_id=None,
+                         context_window=None, max_tokens=None):
         if self.providers is None:
             return []
         try:
@@ -228,7 +246,9 @@ class OmpCatalog:
                 runtime_id = "omp-model-" + sha256(selector.encode()).hexdigest()[:24]
                 provider = {"baseUrl": base, "api": "openai-completions"}
                 metadata = {"family": "oh-my-pi", "modelProvider": entry["name"], "model": model_id,
-                            "endpoint": base, "recallLocal": False, "contextWindow": DEFAULT_MODEL["contextWindow"],
+                            "endpoint": base, "recallLocal": False,
+                            "contextWindow": (context_window if context_window is not None
+                                              else DEFAULT_MODEL["contextWindow"]),
                             "vision": vision_for(entry, model_id)}
                 if card_id:
                     metadata["cardId"] = card_id
@@ -242,7 +262,7 @@ class OmpCatalog:
                     provider["auth"] = "none"
                 if env:
                     metadata["env"] = env
-                model = {"id": model_id, "name": model_id, **DEFAULT_MODEL, "input": _model_input(entry, model_id)}
+                model = _model_definition(entry, model_id, context_window, max_tokens)
                 settings = self.settings(entry["id"], provider, [model], selector, delegates=delegates)
                 row = {"id": runtime_id, "name": f"{entry['name']} · {model_id}"[:64], "command": "omp",
                        "args": ["acp"], "modelBinding": [selector, base], "settings": settings}
