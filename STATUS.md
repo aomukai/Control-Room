@@ -81,15 +81,14 @@ revision. Local `main` was not touched.
   `origin/main` were both fast-forwarded to it from `97bea05` on 2026-12-23, so the
   storage-operations backend, the storage Settings UI, both Settings commits and that
   documentation are published. The tip has since advanced to `f7528a20de` plus
-  documentation (see *Accepted tip — native personal-dashboard IDE turns*). Local `main` alone still points at `fc64098`, the
-  earlier baseline recorded while the storage work was still unpushed: it was not
-  advanced and is not re-pointed because `main` is checked out in the development
-  checkout `/home/aomukai/Control-Room`, which Mercury runs from and which this work
-  must not modify; `stable` is the branch that carries production. `main`'s earlier
+  documentation (see *Accepted tip — native personal-dashboard IDE turns*). Local `main`
+  points at `af37e8a` — the earlier baseline `fc64098` plus the native personal-dashboard
+  execution commit — in the old development worktree, now renamed
+  `/home/aomukai/Control-Room-OLD-DONT-SCOUR-FOR-CODE`; it is not the production branch:
+  `stable` carries production. `main`'s earlier
   development line (`1af1355`, 33 commits diverging from `stable` at `d1ca21a`) is
-  discarded: nothing was merged from it and it is published nowhere. Its worktree
-  files are untouched on disk under `/home/aomukai/Control-Room` because Mercury runs
-  from them.
+  discarded: nothing was merged from it and it is published nowhere. Mercury no longer
+  runs from that worktree; it runs from `/home/aomukai/mercury` (see *Goal state*).
 - The two owner README edits that were already on `origin/main` before the
   re-point (`a5487b0` "Add warning for unwanted bots in README", `2770ece`
   "Remove 'Claude Code' from README.md") are preserved in this baseline's
@@ -292,7 +291,8 @@ sha256 `096ae66b…`). Evidence: `docs/audits/MYCELIUM-STORAGE-REMEDIATION.md`.
 ## Goal state
 
 1. **Mercury** — built and running: Mycelium host on 8877, worker on 8878, started
-   from the **development checkout** `/home/aomukai/Control-Room`, data root
+   from its own checkout `/home/aomukai/mercury` (the gateway unit's
+   `WorkingDirectory` and `PYTHONPATH`), data root
    `/home/aomukai/.local/share/mercury/mycelium`, own units
    (`mercury-gateway`, `mercury-mycelium`, `mercury-tool-proxy`). Qualified as a
    Control Room consumer in Phase 9B. Port-vs-rewrite decision still open.
@@ -356,17 +356,22 @@ unchanged, and the workshop is offered through the bootstrap note only.
 - The route is read-only against storage: it calls `memories.Library.personal_ai()` (a
   catalog read) and `workshops.ensure()`, which writes only under the install root.
 
-Committed locally; **not deployed**. Until each host is restarted,
-`/api/workshop` answers 404 and Mercury's note is absent — by design, a turn does not
-break for a missing note.
+Committed as `5c117c7`. Serving the route takes only a host restart: whichever of
+`control-room.service` (8765) and `mercury-mycelium.service` (8877) has re-imported the
+modules answers it. The 2026-12-24 deployment restarted `mercury-mycelium` and
+`mercury-tool-proxy` first and verified Vesta's route and note live, then restarted
+`control-room.service` from the detached user unit `workshop-deploy-verify`, whose
+verdict is `/tmp/workshop-deploy/report.txt` with the raw JSON beside it. A turn does
+not break for a missing note.
 
 ## Open risks
 
 - `recovery9*` and `rehearsal/storage` remain local only; the 16 GB rehearsal tree
   and that history exist only on this disk. `main` and `stable` are published.
-- `/home/aomukai/Control-Room` still contains the abandoned development worktree on
-  disk while its `main` ref now points at the baseline, because Mercury runs from
-  it; `git status` in that checkout is not meaningful until Mercury is re-homed.
+- The old development worktree persists on disk, renamed
+  `/home/aomukai/Control-Room-OLD-DONT-SCOUR-FOR-CODE`; Mercury runs from
+  `/home/aomukai/mercury` instead (see *Goal state*), so nothing served reads the stale
+  files there.
 - Both mind stores now resolve outside their data roots, so the volume guard — not the
   data root — decides whether memory is readable: `/mnt/data` (814 GB free of 916 GB)
   must stay mounted before `control-room.service` starts. A missing or substituted
@@ -380,9 +385,9 @@ break for a missing note.
   archives under `/mnt/data/mycelium/*/archive/` are proven sufficient to drop them.
 - Mercury runs production duty from a development checkout, so its behaviour is not
   reproducible from a pin.
-- `/api/workshop` is committed but unserved: the running 8765 and 8877 hosts predate
-  it, so Mercury's workshop note is absent until those hosts restart (see *Per-mind
-  workshop directories*).
+- `/api/workshop` is served only by a host that has re-imported the modules: an
+  un-restarted 8765 or 8877 answers 404 there and Mercury's note is absent until it is
+  restarted (see *Per-mind workshop directories*).
 - ~19 GB of scratch outside `workshop/` (`recovery9` 16 GB,
   `mercury-partial-clone-broken` 2.7 GB, five stale worktrees) is not yet safe to
   delete while `recovery9*`/`rehearsal/storage` are unpushed.

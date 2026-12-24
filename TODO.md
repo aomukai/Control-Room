@@ -98,21 +98,22 @@ development, VM qualification, filesystem cleanup.
 
 ## Next patches (each its own deploy)
 
-2. **Re-point local `main`.** It still carries `fc64098` because it is checked out
-   in the development checkout `/home/aomukai/Control-Room`, which Mercury runs
-   from; re-point it once Mercury is re-homed. The remote branches already carry the
-   published tip.
+2. **Re-point local `main`.** It carries `af37e8a` (baseline `fc64098` plus the native
+   personal-dashboard execution commit) in the old development worktree, now renamed
+   `/home/aomukai/Control-Room-OLD-DONT-SCOUR-FOR-CODE`; Mercury no longer runs from it,
+   so `main` is free to be re-pointed at the published tip. The remote branches already
+   carry the published tip.
 3. **Reclaim disk.** Delete `mercury-partial-clone-broken` and the Phase 9C
    rehearsal data once `recovery9*` and `rehearsal/storage` are pushed or proven
    reproducible, and drop the retained pre-migration flat stores once their archives
    are proven sufficient. Nothing is deleted before it is pushed or proven
    reproducible.
-4. **Deploy the per-mind workshop directories.** `personal/workshops.py` and
-   `GET /api/workshop` are committed locally (see `STATUS.md` → *Per-mind workshop
-   directories*); the running 8765 and 8877 hosts predate them, so restart both to
-   serve the route and let Mercury's turn carry Vesta's note. No `TMPDIR` change —
-   the sandbox's own `TMPDIR` stays put, so the workshop reaches the mind through the
-   bootstrap note only.
+4. **Per-mind workshop directories — deployed (2026-12-24).** `personal/workshops.py`
+   and `GET /api/workshop` are committed (`5c117c7`); both hosts were restarted the same
+   day, so the route serves each mind its own directory and Mercury's turn carries
+   Vesta's note (see `STATUS.md` → *Per-mind workshop directories*; evidence
+   `/tmp/workshop-deploy/report.txt`). No `TMPDIR` change — the sandbox's own `TMPDIR`
+   stays put, so the workshop reaches the mind through the bootstrap note only.
 
 ## Deferred decisions
 
