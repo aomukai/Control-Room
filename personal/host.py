@@ -18,6 +18,7 @@ import sqlite3
 import threading
 import traceback
 import uuid
+import workshops
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from assistant_provider import _split_inline_images
@@ -403,6 +404,21 @@ class Handler(BaseHTTPRequestHandler):
                                                   "intervalHours", "retention")},
                     automaticScheduling=False, pruning=False, minds=minds)
 
+    def workshop_state(self):
+        """The active mind's workshop directory, and the note its bootstrap carries.
+
+        Control Room owns the location, so a consumer (Mercury) reads it here
+        rather than keeping its own copy. The directory and its ``HOUSEHOLD.md``
+        log are created on demand; the note is returned with the path so both
+        surfaces tell the agent the same thing."""
+        mind = self.server.library.personal_ai()
+        if mind is None:
+            return {"version": 1, "workshop": None, "mind": None, "instruction": None}
+        path = workshops.ensure(mind["name"])
+        return {"version": 1, "workshop": str(path),
+                "mind": {"id": mind["id"], "name": mind["name"]},
+                "instruction": workshops.instruction(path)}
+
     DISCOVER_DEADLINE = 5.0
 
     def discover_storage(self, library, path, *, verify=False):
@@ -632,6 +648,11 @@ class Handler(BaseHTTPRequestHandler):
                 raise KeyError(path)
             data = self.body(("id",))
             self.json(200, library.delete_anomaly(data["id"]))
+            return True
+        if path == "/api/workshop":
+            if self.command != "GET":
+                raise KeyError(path)
+            self.json(200, self.workshop_state())
             return True
         if path == "/api/storage/summary":
             if self.command != "GET":

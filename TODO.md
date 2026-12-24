@@ -107,11 +107,17 @@ development, VM qualification, filesystem cleanup.
    reproducible, and drop the retained pre-migration flat stores once their archives
    are proven sufficient. Nothing is deleted before it is pushed or proven
    reproducible.
+4. **Deploy the per-mind workshop directories.** `personal/workshops.py` and
+   `GET /api/workshop` are committed locally (see `STATUS.md` → *Per-mind workshop
+   directories*); the running 8765 and 8877 hosts predate them, so restart both to
+   serve the route and let Mercury's turn carry Vesta's note. No `TMPDIR` change —
+   the sandbox's own `TMPDIR` stays put, so the workshop reaches the mind through the
+   bootstrap note only.
 
 ## Deferred decisions
 
-4. **Mercury: keep the Hermes fork or rewrite.** Needs the size of the
+5. **Mercury: keep the Hermes fork or rewrite.** Needs the size of the
    memory-coupling surface versus the value of the Hermes bridges, plus a decision
    on where Mercury is pinned and released.
-5. **Mercury cleanup.** Retire `/home/aomukai/.hermes`, archive any unique legacy
+6. **Mercury cleanup.** Retire `/home/aomukai/.hermes`, archive any unique legacy
    state, and reclaim per-profile toolchains.

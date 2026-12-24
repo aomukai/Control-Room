@@ -87,6 +87,11 @@ __pycache__/
 *.py[cod]
 
 # -------------------------
+# Per-mind workshop directories: each mind's own working artefacts, never committed
+# -------------------------
+workshops/
+
+# -------------------------
 # Retired projects — but the web app serves its stylesheet, icons and audio from
 # legacy/writing-ide via /original/ (see personal/host.py ORIGINAL_PUBLIC). Those
 # specific assets are force-added (git add -f) and stay tracked; everything else

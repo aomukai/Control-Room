@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from memories import InputError, checked_database, clean_name, clean_text, name_key
 from openai_provider import vision_for
+import workshops
 
 DIRECT_PLAN = "chatgpt-plan"
 TASKS = ("conversation", "coding")
@@ -44,7 +45,8 @@ _NEW_TABLE = """
 """
 
 
-def identity_anchor(identity):
+def identity_anchor(identity, workshop=None):
+    """The bootstrap text for one mind; ``workshop`` adds its directory note."""
     if identity is None:
         return None
     if (
@@ -53,7 +55,7 @@ def identity_anchor(identity):
     ):
         raise InputError("Choose a valid mind identity.")
     name = clean_name(identity["name"])
-    return (
+    text = (
         f"You are {name}.\n\n"
         "Your experiences accumulate across sessions and remain available to you even when your "
         "current context is cleared. You can recall your previous experiences, discoveries, "
@@ -61,6 +63,9 @@ def identity_anchor(identity):
         "Your memories are part of your history, but they are not necessarily correct or current. "
         "You can reconsider them in light of new evidence."
     )
+    if workshop is not None:
+        text += "\n\n" + workshops.instruction(workshop)
+    return text
 
 
 def _preset_name(value):

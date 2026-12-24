@@ -27,6 +27,7 @@ from memories import MAX_MESSAGE_BYTES, checked_path, clean_text
 from chatgpt_auth import APP_NAME
 from core_presets import identity_anchor
 import notifications
+import workshops
 
 # Desktop notification titles, one per fact the operator has to act on. The
 # turn's own words make the body (see Runtime._notify_*).
@@ -249,6 +250,20 @@ def _capture_text(text, *, token=None):
         text = text.replace(token, "[redacted]")
     clean = SECRET_PATTERN.sub("[redacted]", text)
     return clean.encode("utf-8", "replace").decode("utf-8")
+
+
+def _workshop(identity):
+    """The mind's workshop directory, created on demand, or None without an identity.
+
+    A housekeeping location must never refuse an agentic turn: an installation
+    root that cannot be written yields no note rather than a failed launch.
+    """
+    if not identity:
+        return None
+    try:
+        return workshops.ensure(identity["name"])
+    except OSError:
+        return None
 
 
 class _AppServer:
@@ -1091,7 +1106,7 @@ class Runtime:
         # selects a grant here, in the host, before any agent is launched.
         if profile == CONVERSATION_PROFILE and execution_path and not self.conversation_workspace:
             raise ValueError("This agent runtime cannot open a granted workspace for a conversation.")
-        identity_text = identity_anchor(identity)
+        identity_text = identity_anchor(identity, workshop=_workshop(identity))
         # A registry core is re-resolved from its registry on every start, so a
         # replayed turn is verified against the definition it will actually run.
         core_preset = self._registry_core(core_preset)

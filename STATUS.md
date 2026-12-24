@@ -307,6 +307,59 @@ sha256 `096ae66b…`). Evidence: `docs/audits/MYCELIUM-STORAGE-REMEDIATION.md`.
    worktree (see *Settings storage UI* under *Verification of the deployed patch*).
 3. **`workshop/`** — not established. `/home/aomukai/workshop` exists and is empty.
 
+## Per-mind workshop directories (2026-12-24)
+
+Distinct from the operator's `workshop/` (singular) in TODO.md: this is
+`workshops/` (plural), inside the installation. Each mind gets its own
+housekeeping directory under the running installation root, `<install
+root>/workshops/<mind-slug>/`, with a `HOUSEHOLD.md` log. It is ordinary storage
+for artefacts that must not be committed — scratch scripts, test data, temporary
+databases and backups, logs and build output — not a sandbox: it grants and
+withholds nothing, and the mind's execution is unrestricted either way. The log
+assists manual housekeeping and is neither watched nor enforced.
+
+- **Owner.** `personal/workshops.py` (`INSTALL_ROOT` = the checkout the host serves
+  from, `DIRECTORY = "workshops"`, `LOG = "HOUSEHOLD.md"`; `slug`, `path_for`,
+  `ensure`, `instruction`). Every path is the checkout root, never a memory data
+  root. A name with no Latin characters hashes to `mind-<16 hex>` so two minds never
+  share a directory.
+- **Bootstrap.** `core_presets.identity_anchor(identity, workshop=None)` appends
+  `workshops.instruction(path)`; `native_runtime.Runtime` passes
+  `_workshop(identity)` at launch, which creates the directory on demand and returns
+  `None` on `OSError`, so an unwritable install root costs the note and never the
+  turn.
+- **Read by consumers.** `GET /api/workshop` answers
+  `{version, workshop, mind{id,name}, instruction}` for the active mind, or the same
+  keys `null` when no mind is bound. GET only; any other method raises `KeyError` and
+  is served as 404 like every unknown route.
+- **Mercury** reads that route with its own `mercury/workshop.py` (300 s cache; every
+  failure — 404, unreachable, unreadable body, malformed payload — is a silent
+  absence) and appends the note to the turn's system prompt beside `MERCURY_PROMPT`
+  in `mercury/proxy.py::_chat_turn`.
+- `workshops/` is git-ignored.
+
+This checkout serves both minds: the 8765 host's active mind (Ninereeds) and
+Mercury's personal host on 8877 (Vesta, data root `~/.local/share/mercury/mycelium`)
+both run this `host.py`, so their workshops are siblings under
+`/home/aomukai/Control-Room-stable/workshops/`.
+
+**No sandbox `TMPDIR` change.** The sandbox sets `TMPDIR` inside itself
+(`personal/agent_sandbox.py`), so pointing it at the install root would break
+sandboxed turns; native Codex keeps `profile/ide-tmp`. `TMPDIR` is therefore
+unchanged, and the workshop is offered through the bootstrap note only.
+
+**Verified (2026-12-24), from this checkout:**
+- `PYTHONPATH=personal python3 -B -m unittest discover -s personal/tests -p test_workshops.py` → 11 tests, OK.
+- `… -p test_core_presets.py` → 25 tests, OK (covers the `identity_anchor` callers).
+- `… -p test_workspaces.py` → 8 tests, OK (project access unchanged).
+- `git check-ignore -v workshops/` → `.gitignore:92:workshops/`; `git status --short --ignored` lists no `workshops/` entry.
+- The route is read-only against storage: it calls `memories.Library.personal_ai()` (a
+  catalog read) and `workshops.ensure()`, which writes only under the install root.
+
+Committed locally; **not deployed**. Until each host is restarted,
+`/api/workshop` answers 404 and Mercury's note is absent — by design, a turn does not
+break for a missing note.
+
 ## Open risks
 
 - `recovery9*` and `rehearsal/storage` remain local only; the 16 GB rehearsal tree
@@ -327,6 +380,9 @@ sha256 `096ae66b…`). Evidence: `docs/audits/MYCELIUM-STORAGE-REMEDIATION.md`.
   archives under `/mnt/data/mycelium/*/archive/` are proven sufficient to drop them.
 - Mercury runs production duty from a development checkout, so its behaviour is not
   reproducible from a pin.
+- `/api/workshop` is committed but unserved: the running 8765 and 8877 hosts predate
+  it, so Mercury's workshop note is absent until those hosts restart (see *Per-mind
+  workshop directories*).
 - ~19 GB of scratch outside `workshop/` (`recovery9` 16 GB,
   `mercury-partial-clone-broken` 2.7 GB, five stale worktrees) is not yet safe to
   delete while `recovery9*`/`rehearsal/storage` are unpushed.
