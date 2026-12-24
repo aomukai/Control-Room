@@ -108,12 +108,16 @@ development, VM qualification, filesystem cleanup.
    reproducible, and drop the retained pre-migration flat stores once their archives
    are proven sufficient. Nothing is deleted before it is pushed or proven
    reproducible.
-4. **Per-mind workshop directories — deployed (2026-12-24).** `personal/workshops.py`
-   and `GET /api/workshop` are committed (`5c117c7`); both hosts were restarted the same
-   day, so the route serves each mind its own directory and Mercury's turn carries
-   Vesta's note (see `STATUS.md` → *Per-mind workshop directories*; evidence
-   `/tmp/workshop-deploy/report.txt`). No `TMPDIR` change — the sandbox's own `TMPDIR`
-   stays put, so the workshop reaches the mind through the bootstrap note only.
+4. **Per-mind workshop directories — deployed and operator-accepted (2026-12-24).**
+   `personal/workshops.py` and `GET /api/workshop` are committed (`5c117c7`); both hosts
+   were restarted the same day, so the route serves each mind its own directory and
+   Mercury's turn carries Vesta's note. The detached verification verdict is **PASS
+   (17/17)** (`/tmp/workshop-deploy/report.txt`; see `STATUS.md` → *Per-mind workshop
+   directories*), and the operator accepted the feature for both minds: each identified
+   its own workshop location, purpose and the `HOUSEHOLD.md` convention. Published on
+   `origin/stable` and `origin/main`; Mercury's note ships from its `main`. No `TMPDIR`
+   change — the sandbox's own `TMPDIR` stays put, so the workshop reaches the mind
+   through the bootstrap note only.
 
 ## Deferred decisions
 

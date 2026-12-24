@@ -364,6 +364,18 @@ modules answers it. The 2026-12-24 deployment restarted `mercury-mycelium` and
 verdict is `/tmp/workshop-deploy/report.txt` with the raw JSON beside it. A turn does
 not break for a missing note.
 
+### Operator acceptance and verified deployment (2026-12-24)
+
+Accepted by the operator for both minds: Ninereeds and Vesta each correctly
+identified their own workshop location, its purpose and the `HOUSEHOLD.md`
+convention after deployment. The detached verification was re-read and confirmed:
+`/tmp/workshop-deploy/report.txt` verdict **PASS (17/17)** — both hosts answer
+`GET /api/workshop` with their own mind's directory and instruction, both
+bootstrap notes carry the path, both Mycelium roots are unchanged, and both mind
+stores are present and untouched across the restarts. The accepted tip is then
+published on `origin/stable` and `origin/main`, alongside Mercury's workshop note
+on its `main`.
+
 ## Open risks
 
 - `recovery9*` and `rehearsal/storage` remain local only; the 16 GB rehearsal tree
