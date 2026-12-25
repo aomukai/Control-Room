@@ -1176,10 +1176,19 @@ class ACPRuntime(Runtime):
                 if "method" not in message and session.ripcord_sent is not None and message.get("id") == session.ripcord_sent:
                     result = message.get("result")
                     if not isinstance(result, dict) or result.get("outcome") != "injected":
+                        outcome = result.get("outcome") if isinstance(result, dict) else None
                         with self._lock:
                             session.ripcord_sent = None
                             session.ripcord_requested = False
-                            session.emit("rollover", stage="failed")
+                        if outcome == "promptRequired":
+                            session.emit("rollover", stage="failed", message=(
+                                "The checkpoint request arrived after the agent had already finished the "
+                                "turn; the turn ended on its own with no handoff."))
+                            status = self._end_unanswered_turn(session, "ripcord")
+                            return
+                        session.emit("rollover", stage="failed", message=(
+                            "The runtime did not accept the checkpoint request"
+                            + (f" ({outcome})." if outcome else ".")))
                     continue
                 if "method" not in message and message.get("id") in rollover_requests:
                     used, size = rollover_requests.pop(message["id"])
@@ -1188,6 +1197,9 @@ class ACPRuntime(Runtime):
                         with self._lock:
                             session.rollover_offered = True
                             session.emit("rollover", stage="offered", used=used, size=size)
+                    elif "error" not in message and isinstance(result, dict) and result.get("outcome") == "promptRequired":
+                        status = self._end_unanswered_turn(session, "rollover")
+                        return
                     continue
                 if "method" not in message and message.get("id") in session.steer_requests:
                     text = session.steer_requests.pop(message["id"])
@@ -1198,6 +1210,9 @@ class ACPRuntime(Runtime):
                     # 'injected' is delivery, anything else is not.
                     self._record_lifecycle(session, "steer.delivered" if outcome == "injected"
                                            else "steer.failed", state=outcome)
+                    if outcome == "promptRequired":
+                        status = self._end_unanswered_turn(session, "steer")
+                        return
                     continue
                 if "method" not in message and message.get("id") == prompt:
                     if "error" in message:
@@ -1253,6 +1268,25 @@ class ACPRuntime(Runtime):
                     # The same host-owned continuation lifecycle as the native
                     # runtime: the capture above recorded it, this arms it.
                     self._schedule_continuation(session)
+
+    def _end_unanswered_turn(self, session, request):
+        """End a turn on the runtime's own report that no turn is live.
+
+        Oh My Pi answers ``_session/steering`` with ``promptRequired`` when its
+        ``joinActiveTurn`` finds nothing to join, so the ``session/prompt``
+        response this loop waits on is never coming. Without this, the turn
+        stays "running" until the operator or host closes it: the deadline only
+        warns (it never ends a turn) and the UI freezes on the last tool event.
+        Returns the status ``_run`` publishes for the turn."""
+        status = ("cancelled" if session.status == "cancelling" or session.closing
+                  or session.interrupt_deadline else "completed")
+        if request == "steer":
+            session.emit("warning", stage="stale", message=(
+                "That message was not delivered: the agent had already finished the turn. "
+                "The turn ended on its own; send the message again to continue."))
+        self._record_lifecycle(session, "turn.reconciled", state=status,
+                               detail={"reason": "promptRequired", "request": request})
+        return status
 
     def _request_permission(self, session, server, message, permissions):
         """Answer an ACP ``session/request_permission`` request.
