@@ -76,6 +76,20 @@ class WorkspaceCards(TestCase):
         self.handler.configuration('/api/core-presets' + ('/' + key if key else ''))
         return self.handler.json.call_args.args[1]
 
+    def seal(self, card):
+        self.handler.command = 'PUT'
+        self.handler.body = Mock(return_value={})
+        self.handler.json = Mock()
+        self.handler.configuration(f"/api/core-presets/{card['id']}/seal")
+        return self.handler.json.call_args.args[1]
+
+    def unseal(self, card):
+        self.handler.command = 'PUT'
+        self.handler.body = Mock(return_value={})
+        self.handler.json = Mock()
+        self.handler.configuration(f"/api/core-presets/{card['id']}/unseal")
+        return self.handler.json.call_args.args[1]
+
     def card(self, name='One', cli='oh-my-pi'):
         return self.cards.create({'name': name, 'endpoint': self.endpoint['id'], 'model': 'vendor/exact', 'cli': cli})
 
@@ -97,6 +111,56 @@ class WorkspaceCards(TestCase):
         self.assertEqual([row['id'] for row in rows], [result['conversationId']])
         return agent, session
 
+    def test_sealed_effort_reaches_workspace_runtime(self):
+        self.cards.plan = self.plan
+        self.plan.cached_model.return_value = {"reasoningEfforts": ["low", "high"]}
+        for cli, endpoint, runtime, effort in [("codex", None, Runtime, "low"),
+                                              ("oh-my-pi", "chatgpt-plan", ACPRuntime, "high")]:
+            with self.subTest(cli=cli):
+                card = self.api("POST", name=cli, model="plan-test", cli=cli, endpoint=endpoint, effort=effort)
+                # A new card is editable, effort included; sealing freezes it, and a
+                # sealed card's effort can only change by unsealing or cloning.
+                self.assertEqual(card["effort"], effort)
+                card = self.seal(card)
+                with self.assertRaisesRegex(ValueError, "sealed"):
+                    self.api("PUT", card["id"], effort=None)
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    self.route(card, effort=None)
+                agent, session = self.start(card, runtime)
+                self.assertEqual(session.effort, effort)
+                self.assertEqual(session.resume["core_preset"]["effort"], effort)
+                self.assertEqual(session.resume["effort"], effort)
+                self.assertEqual(agent._execution_metadata(session.provider, session.model, effort)["effort"], effort)
+
+    def test_card_effort_starts_on_the_card_runtime(self):
+        # A card-resolved OMP runtime reads its endpoint, model and effort from
+        # the generated profile; an explicit per-card effort must not be mistaken
+        # for a provider override on the CLI's configured route and rejected.
+        card = self.cards.create({'name': 'Effort', 'endpoint': self.endpoint['id'],
+                                  'model': 'vendor/exact', 'cli': 'oh-my-pi', 'effort': 'high'})
+        self.assertEqual(card['effort'], 'high')
+        agent, session = self.start(card, ACPRuntime)
+        self.assertIsNot(agent, self.codex)
+        self.assertTrue(agent._runtime_id.startswith('omp-card-'))
+        self.assertEqual((session.provider, session.model), ('configured', None))
+        self.assertEqual(session.effort, 'high')
+        self.assertEqual(session.resume['core_preset']['effort'], 'high')
+        self.assertEqual(session.resume['effort'], 'high')
+
+    def test_unseal_route_reopens_a_sealed_card(self):
+        card = self.cards.create({'name': 'Reopen', 'endpoint': self.endpoint['id'], 'model': 'vendor/exact'})
+        self.assertIsNotNone(self.seal(card)['sealedAt'])
+        reopened = self.unseal(card)
+        self.assertIsNone(reopened['sealedAt'])
+        self.assertIsNone(reopened['sealOrigin'])
+        # The ordinary save route accepts a frozen field again once reopened.
+        self.assertEqual(self.api('PUT', card['id'], model='vendor/other')['model'], 'vendor/other')
+        # Unseal answers only PUT; another method is an unknown write route.
+        self.handler.command = 'GET'
+        self.handler.json = Mock()
+        with self.assertRaises(KeyError):
+            self.handler.configuration(f"/api/core-presets/{card['id']}/unseal")
+
     def test_omp_plan(self):
         card = self.cards.create({'name':'Plan OMP', 'endpoint':'chatgpt-plan', 'cli':'oh-my-pi', 'model':'plan-test'})
         self.assertEqual(card['provider'], 'chatgpt-plan')
@@ -114,13 +178,15 @@ class WorkspaceCards(TestCase):
         self.assertEqual(renamed['name'], 'Changed')
         self.assertEqual((renamed['endpoint'], renamed['model'], renamed['cli']),
                          (parent['endpoint'], parent['model'], parent['cli']))
+        sealed = self.seal(renamed)
+        self.assertIsNotNone(sealed['sealedAt'])
         with self.assertRaises(ValueError):
             self.api('PUT', parent['id'], model='other-model')
         child = self.api('POST', parentId=parent['id'], name='Copy')
         self.assertEqual(child['runtimeId'], 'chatgpt-plan-omp')
         self.assertEqual(child['parentId'], parent['id'])
         self.api('DELETE', parent['id'])
-        self.assertEqual(self.api('GET', parent['id']), {**renamed, 'archived': True})
+        self.assertEqual(self.api('GET', parent['id']), {**sealed, 'archived': True})
         self.assertEqual(self.api('GET')['presets'], [child])
         with self.assertRaises(ValueError):
             self.route(parent)
@@ -132,13 +198,21 @@ class WorkspaceCards(TestCase):
         updated = self.api('PUT', card['id'], contextWindow=65536, maxTokens=2048)
         self.assertEqual((updated['contextWindow'], updated['maxTokens']), (65536, 2048))
         self.assertEqual((updated['endpoint'], updated['model']), (card['endpoint'], card['model']))
-        with self.assertRaises(ValueError):
-            self.api('PUT', card['id'], model='other-model')
-        clone = self.api('POST', parentId=card['id'], name='Limits copy')
-        self.assertEqual((clone['contextWindow'], clone['maxTokens']), (65536, 2048))
         cleared = self.api('PUT', card['id'], contextWindow=None, maxTokens='')
         self.assertEqual((cleared['contextWindow'], cleared['maxTokens']), (None, None))
-        self.assertEqual(self.api('GET', clone['id'])['contextWindow'], 65536)
+        self.api('PUT', card['id'], contextWindow=65536, maxTokens=2048)
+        self.seal(card)
+        with self.assertRaises(ValueError):
+            self.api('PUT', card['id'], model='other-model')
+        # A sealed card is frozen but for its name, limits included; clone to change them.
+        with self.assertRaises(ValueError) as sealed:
+            self.api('PUT', card['id'], contextWindow=None, maxTokens='')
+        self.assertIn('sealed', str(sealed.exception))
+        clone = self.api('POST', parentId=card['id'], name='Limits copy')
+        self.assertEqual((clone['contextWindow'], clone['maxTokens']), (65536, 2048))
+        recloned = self.api('PUT', clone['id'], contextWindow=32768, maxTokens=1024)
+        self.assertEqual((recloned['contextWindow'], recloned['maxTokens']), (32768, 1024))
+        self.assertEqual(self.api('GET', card['id'])['contextWindow'], 65536)
         created = self.api('POST', name='With limits', contextWindow=32768, maxTokens=1024)
         self.assertEqual((created['contextWindow'], created['maxTokens']), (32768, 1024))
 
@@ -151,6 +225,7 @@ class WorkspaceCards(TestCase):
             self.api('POST', name='duplicated')
         renamed = self.api('PUT', clone['id'], name='Renamed')
         self.assertEqual(renamed['name'], 'Renamed')
+        self.seal(clone)
         with self.assertRaises(ValueError) as sealed:
             self.api('PUT', clone['id'], internet=False)
         self.assertIn('sealed', str(sealed.exception))
@@ -444,3 +519,15 @@ class ConversationCardStart(WorkspaceCards):
         self.assertIs(self.agents._workspace_agent(agent._runtime_id, None, None, card, scopeless=True), agent)
         with self.assertRaises(InputError):
             self.agents._workspace_agent(agent._runtime_id, None, None, card)
+
+    def test_a_conversation_card_effort_reaches_the_generated_profile(self):
+        # The scopeless conversation route resolves the card from its preset and
+        # must apply the card's explicit effort to the generated OMP profile
+        # instead of tripping the CLI's configured-provider guard.
+        card = self.cards.create({'name': 'Effort', 'endpoint': self.endpoint['id'],
+                                  'model': 'vendor/exact', 'cli': 'oh-my-pi', 'effort': 'high'})
+        status, report, agent, session = self.started(card)
+        self.assertEqual(status, 201)
+        self.assertEqual((session.provider, session.model, session.effort), ('configured', None, 'high'))
+        provider = self.files_of(agent)['models.yml']['providers'][card['endpoint']]
+        self.assertEqual(provider['models'][0]['thinking']['defaultLevel'], 'high')

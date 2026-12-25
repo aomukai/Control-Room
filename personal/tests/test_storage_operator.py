@@ -177,23 +177,34 @@ class OperatorStorage(unittest.TestCase):
 
     def test_portability_filters(self):
         target = self.base / "new"
+        # An unsupported or volatile filesystem is warned about, never refused.
         with patch("storage_platform.filesystem", return_value="exfat"):
-            with self.assertRaisesRegex(ValueError, "backups only"):
-                self.lib.set_mycelium_root(str(target))
+            with self.assertLogs("storage_platform", level="WARNING"):
+                plan = self.lib.set_mycelium_root(str(target), dry_run=True)
+            self.assertEqual(plan["filesystem"], "exfat")
+            self.assertFalse(plan["changed"])
             if sys.platform.startswith("linux"):
                 self.assertEqual(check_folder(self.base, backup=True), "exfat")
         with patch("storage_platform.filesystem", return_value="tmpfs"):
-            with self.assertRaisesRegex(ValueError, "Volatile"):
-                self.lib.set_mycelium_root(str(target))
+            with self.assertLogs("storage_platform", level="WARNING"):
+                self.assertEqual(check_folder(self.base), "tmpfs")
         with patch("storage_platform.filesystem", return_value="nfs"):
-            with self.assertRaisesRegex(ValueError, "Unsupported"):
-                self.lib.set_backup_policy(root=str(target))
+            with self.assertLogs("storage_platform", level="WARNING"):
+                self.assertEqual(check_folder(self.base, backup=True), "nfs")
         with patch("storage_platform.shutil.disk_usage", side_effect=AttributeError):
             error = self.api("storage/root", dict(path=str(target), dryRun=True), expected=400)
             self.assertIn("free space", error["error"])
         with patch("storage_platform.filesystem", return_value="ntfs"), patch("sys.platform", "win32"):
-            with self.assertRaisesRegex(ValueError, "Windows"):
-                check_folder(self.base, backup=True)
+            with self.assertLogs("storage_platform", level="WARNING"):
+                self.assertEqual(check_folder(self.base, backup=True), "ntfs")
+        # A target that cannot be written is still a hard refusal.
+        readonly = self.base / "readonly"
+        readonly.mkdir()
+        os.chmod(readonly, 0o500)
+        self.addCleanup(os.chmod, readonly, 0o700)
+        with patch("storage_platform.filesystem", return_value="ext4"):
+            with self.assertRaisesRegex(ValueError, "Read-only"):
+                check_folder(readonly)
         self.assertFalse(target.exists())
 
     @unittest.skipUnless(os.environ.get("MERCURY_TEST_CLIENT"), "optional external Mercury client")

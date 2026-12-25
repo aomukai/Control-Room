@@ -49,10 +49,9 @@
   function setBusy(busy) {
     active.sending = busy;
     const blocked = busy || loading;
-    const recovered = selection === "recovered";
-    element("simple-chat-send").disabled = blocked || recovered || !active.card;
+    element("simple-chat-send").disabled = blocked || !active.card;
     element("simple-chat-stop").disabled = !active.controller;
-    element("simple-chat-question").readOnly = blocked || recovered;
+    element("simple-chat-question").readOnly = blocked;
     element("simple-chat-new").disabled = blocked;
     element("simple-chat-conversations").disabled = blocked || !savedConversations.length;
   }
@@ -239,7 +238,7 @@
       active.turns = data.turns;
       renderTranscript();
       show("simple-chat-error", selection === "recovered"
-        ? "This recovered transcript is read-only. Start a new conversation to chat." : "");
+        ? "Recovered chat history from before this conversation was saved. Sending a message starts a new conversation with fresh context." : "");
     } catch (error) {
       if (token === generation) show("simple-chat-error", error.message);
     } finally {
@@ -299,7 +298,7 @@
     box.replaceChildren();
     const question = document.createElement("p");
     question.className = "simple-chat-consent-question";
-    question.textContent = "Let me remember our chats from this card?";
+    question.textContent = "Let me remember our chats from this card? You can keep messaging either way.";
     const actions = document.createElement("div");
     actions.className = "simple-chat-consent-actions";
     const remember = document.createElement("label");
@@ -398,7 +397,7 @@
   element("simple-chat-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const card = active.card;
-    if (!card || active.sending || loading || selection === "recovered" || !base()) return;
+    if (!card || active.sending || loading || !base()) return;
     const token = generation;
     const question = element("simple-chat-question").value;
     if (!question.trim() && !attachmentsCtl().items.length) {
@@ -437,8 +436,11 @@
     try {
       const requestId = crypto.randomUUID();
       watchActivity(requestId, token, controller.signal);
+      // A recovered transcript is a client-side view the server cannot append to;
+      // continue in a fresh conversation with fresh context.
+      const conversationId = selection === "recovered" ? null : selection;
       const data = await request(base(), {
-        body: { presetId: card.id, requestId, conversationId: selection,
+        body: { presetId: card.id, requestId, conversationId,
           question: question.trim() ? question : "Please see the attached files.", files: resolved.files,
           remember: active.remember },
         signal: controller.signal,
@@ -449,7 +451,7 @@
         data.memoryWarning ? "Reply saved to chat, but Mycelium capture failed. The next turn may lack context." : "",
         data.attachmentNotice || "",
       ].filter(Boolean);
-      if (notices.length) show("simple-chat-error", notices.join(" "));
+      show("simple-chat-error", notices.join(" "));
       active.turns = data.turns;
       const first = active.turns.find(({ role }) => role === "user");
       const description = savedConversations.find(({ id }) => id === selection)?.title;

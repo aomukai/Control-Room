@@ -161,17 +161,23 @@ function provenanceDetails(provenance) {
   const workspace = provenance.workspace;
   const derived = provenance.derivedMemory;
   const describe = (value) => typeof value === "string" ? value : value?.name || value?.id;
-  const processingCore = (card) => [describe(card), card?.model].filter(Boolean).join(" · ");
+  const processingCore = (card) => [describe(card), card?.model, card?.effort].filter(Boolean).join(" · ");
   const fields = [
     ["Mind", describe(identity)],
     ["Origin", describe(provenance.origin)],
     ["Mind ID", provenance.scopeId],
     ["Core card", describe(provenance.corePreset) || describe(provenance.preset) || provenance.presetId],
     ["Core", describe(provenance.core)],
+    ["Core seal", provenance.coreSealed === true ? "Sealed at capture"
+      : provenance.coreSealed === false ? "Unsealed at capture — the card may have changed since" : ""],
     ["Runtime", describe(provenance.runtime)],
     ["Provider", describe(provenance.provider)],
     ["Model", describe(provenance.model)],
-    ["Reasoning effort", provenance.effort],
+    ["Configured reasoning effort", provenance.configuredEffort || provenance.corePreset?.effort || (provenance.corePreset ? "Runtime default" : "")],
+    ["Transmitted effort", provenance.transmittedEffort],
+    ["Provider-reported effort", provenance.acknowledgedEffort],
+    ["Effective effort", provenance.effectiveEffort],
+    ["Runtime effort", provenance.acknowledgedEffort || provenance.configuredEffort ? "" : provenance.effort],
     ["Workspace", describe(workspace)],
     ["Retrieved memories", Array.isArray(provenance.retrievalIds) ? provenance.retrievalIds.join("\n") : ""],
     ["Session", provenance.sessionId],
@@ -388,10 +394,13 @@ element("start-ai-form").addEventListener("submit", async (event) => {
     }
     try {
       const core = await window.configureSetupCore(coreChoice);
-      if (wantsWriter && core && !await window.configureSetupMemory(activeView)) {
-        show("mind-setup-warning", "Your mind is ready. Memory creation is off until you approve background processing.");
-        setMode("settings-view");
-        return;
+      if (wantsWriter && core) {
+        try {
+          await window.configureSetupMemory(activeView);
+        } catch (error) {
+          // Memory consent is informational: surface the problem but keep going.
+          show("mind-setup-warning", `Your mind is ready. Memory setup needs attention in Settings. ${error.message}`);
+        }
       }
     } catch (error) {
       show("mind-setup-warning", `Your mind is ready. Finish setup in Settings. ${error.message}`);

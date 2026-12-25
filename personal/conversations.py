@@ -978,7 +978,7 @@ class Conversations:
             if not isinstance(preset_id, str) or not re.fullmatch(ID, preset_id) or self.presets is None:
                 raise InputError("Choose an available ChatGPT plan preset.")
             preset = self.presets.get(preset_id)
-            if preset["runtimeId"] != "chatgpt-plan" or preset["provider"] != "chatgpt-plan" or preset["effort"] is not None:
+            if preset["runtimeId"] != "chatgpt-plan" or preset["provider"] != "chatgpt-plan":
                 raise InputError("Choose a preset for direct ChatGPT plan chat.")
             expected = PLAN_CORE + preset["model"]
             if "core" in request and core != expected:
@@ -1022,11 +1022,16 @@ class Conversations:
                        (key, chat, at, prompt, core, remember))
             self.record_provenance(db, scope, chat, key, "plan", identity, core=core, runtime="chatgpt-plan",
                                    provider="chatgpt-plan", model=plan_model,
+                                   configuredEffort=(preset or {}).get("effort"), effectiveEffort="unknown",
                                    presetId=preset_id, corePreset=preset,
+                                   coreSealed=(bool(preset["sealedAt"])
+                                               if preset and "sealedAt" in preset else None),
                                    sessionId=chat, startedAt=at, retrievalIds=[],
                                    openaiRecall=share_memory if identity is not None else None)
+        observed = {}
         try:
-            options = {}
+            options = ({"effort": preset["effort"], "observed": observed}
+                       if preset and preset.get("effort") is not None else {})
             if share_memory:
                 from recall_tools import RecallTools
 
@@ -1048,7 +1053,7 @@ class Conversations:
         except (OSError, RuntimeError, ValueError, sqlite3.Error) as error:
             with self.db(scope) as db:
                 db.execute("UPDATE turns SET state='failed',error=? WHERE id=?", (str(error), key))
-                self.complete_provenance(db, key, openaiRecall=share_memory if identity is not None else None)
+                self.complete_provenance(db, key, **observed, openaiRecall=share_memory if identity is not None else None)
                 if remember:
                     self.queue(db, chat, key, prompt)
             self.wake.set()
@@ -1058,6 +1063,8 @@ class Conversations:
             self._note_used(db, key, response)
             db.execute("INSERT INTO plan_turn_context VALUES (?,?,?,?)", replay)
             self.complete_provenance(db, key, model=actual.get("model"), effort=actual.get("effort"),
+                                     transmittedEffort=observed.get("transmittedEffort"),
+                                     acknowledgedEffort=observed.get("acknowledgedEffort", actual.get("effort")),
                                      openaiRecall=share_memory if identity is not None else None)
             if remember:
                 self.queue(db, chat, key, prompt, response)
@@ -1147,10 +1154,12 @@ class Conversations:
             db.execute("INSERT INTO native_details VALUES (?,NULL)", (turn_id,))
             self.record_provenance(
                 db, scope, conversation_id, turn_id, "native", selected_identity,
-                core=provenance.get("core", core), runtime=provenance.get("runtime", runtime_name),
+                core=provenance.get("core", core), coreSealed=provenance.get("coreSealed"),
+                runtime=provenance.get("runtime", runtime_name),
                 runtimeName=provenance.get("runtimeName", runtime_name),
                 provider=provenance.get("provider"), modelProvider=provenance.get("modelProvider"),
                 model=provenance.get("model"),
+                configuredEffort=(provenance.get("corePreset") or {}).get("effort"), effectiveEffort="unknown",
                 effort=provenance.get("effort"), workspace=provenance.get("workspace"),
                 retrievalIds=initial_retrieval, sessionId=provenance.get("sessionId", turn_id),
                 presetId=provenance.get("presetId"), corePreset=provenance.get("corePreset"), startedAt=at,
@@ -1227,7 +1236,8 @@ class Conversations:
             db.execute("UPDATE native_details SET activity=? WHERE turn=?", (activity, turn_id))
             self._note_used(db, turn_id, answer)
             actual: dict = {key: value for key, value in (observed or {}).items()
-                            if key in {"runtime", "runtimeName", "provider", "modelProvider", "model", "effort"}
+                            if key in {"runtime", "runtimeName", "provider", "modelProvider", "model", "effort",
+                                       "transmittedEffort", "acknowledgedEffort"}
                             and isinstance(value, str) and value.strip()}
             # A memory from this turn also records what it delegated; receiving a
             # subagent's result is not the same as verifying it.

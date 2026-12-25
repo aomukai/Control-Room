@@ -223,6 +223,7 @@ class NewSchemaTest(unittest.TestCase):
         presets = CorePresets(self.root, None, None)
         cards = {card["id"]: card for card in presets.list()}
         self.assertEqual(set(cards), {"a" * 32})
+        self.assertIsNone(cards["a" * 32]["effort"])
         archived = presets.lookup("b" * 32)
         self.assertTrue(archived["archived"])
         self.assertEqual(archived["parentId"], "a" * 32)
@@ -232,8 +233,10 @@ class NewSchemaTest(unittest.TestCase):
         self.assertEqual(replacement["name"], "Old name")
         with closing(sqlite3.connect(self.root / "core-presets.sqlite3")) as db, db:
             # The old column-level UNIQUE is gone: two archived rows may share a key.
-            db.execute("INSERT INTO presets VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                       ("c" * 32, "Old name", "old name", None, None, None, 1, None, None,
+            db.execute("INSERT INTO presets(id,name,name_key,endpoint,model,cli,internet,"
+                       "context_window,max_tokens,effort,parent_id,archived,migrated,sealed_at) "
+                       "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       ("c" * 32, "Old name", "old name", None, None, None, 1, None, None, None,
                         None, 1, 0, "2026-12-03 00:00:00"))
         self.assertEqual(presets.lookup("c" * 32)["name"], "Old name")
 
@@ -311,7 +314,7 @@ class ConcurrentMigrationTest(unittest.TestCase):
 
 
 class DelegationBindingsTest(unittest.TestCase):
-    """Core cards carry configurable OMP delegation bindings to other sealed cards."""
+    """Core cards carry configurable OMP delegation bindings to other cards."""
 
     def setUp(self):
         directory = TemporaryDirectory()
@@ -334,8 +337,53 @@ class DelegationBindingsTest(unittest.TestCase):
         bindings = self.presets.delegation_bindings(self.parent["id"])
         self.assertEqual(bindings, {"smol": {
             "endpoint": self.provider, "model": "lfm3-1.7b",
-            "contextWindow": None, "maxTokens": None,
-            "delegateId": self.child["id"], "delegateName": "LFM3 1.7B・Local"}})
+            "contextWindow": None, "maxTokens": None, "effort": None,
+            "delegateId": self.child["id"], "delegateName": "LFM3 1.7B・Local",
+            "sealedAt": None, "sealOrigin": None}})
+
+    def test_a_delegate_carries_its_own_effort_into_the_binding(self):
+        # A chat-only delegate card may pin a reasoning effort (only the API
+        # endpoints advertise levels); the binding must carry it so OMP can run
+        # the delegated role at that level.
+        openrouter = self.store.configure(
+            {"name": "OpenRouter", "baseUrl": "https://openrouter.ai/api/v1",
+             "apiKey": "sk-or", "models": ["openai/gpt-5.2"]})["id"]
+        effort_card = self.presets.create(
+            {"name": "Effortful", "endpoint": openrouter, "model": "openai/gpt-5.2", "effort": "high"})
+        self.presets.set_delegations(self.parent["id"], {"smol": effort_card["id"]})
+        binding = self.presets.delegation_bindings(self.parent["id"])["smol"]
+        self.assertEqual(binding["effort"], "high")
+
+    def test_a_sealed_card_still_accepts_delegation_bindings(self):
+        from memories import InputError
+        # Sealing freezes the card's own connection, limits and effort, but
+        # delegation bindings are separate rows, so any active card — sealed or
+        # not — may point a role at a delegate that carries an endpoint and model.
+        self.presets.set_delegations(self.parent["id"], {"smol": self.child["id"]})
+        self.presets.seal(self.parent["id"])
+        rows = self.presets.set_delegations(self.parent["id"], {"task": self.child["id"]})
+        self.assertEqual([row["role"] for row in rows], ["smol", "task"])
+        # The card's own fields stay frozen at seal.
+        with self.assertRaises(InputError):
+            self.presets.configure(self.parent["id"], {"model": "qwen4-35b"})
+        self.assertEqual(set(self.presets.delegation_bindings(self.parent["id"])), {"smol", "task"})
+
+    def test_bindings_change_whether_the_card_is_sealed_or_not(self):
+        self.presets.set_delegations(self.parent["id"], {"smol": self.child["id"]})
+        self.presets.seal(self.parent["id"])
+        rows = self.presets.set_delegations(self.parent["id"], {"task": self.child["id"]})
+        self.assertEqual([row["role"] for row in rows], ["smol", "task"])
+        self.presets.unseal(self.parent["id"])
+        rows = self.presets.set_delegations(self.parent["id"], {"smol": None})
+        self.assertEqual([row["role"] for row in rows], ["task"])
+
+    def test_a_sealed_delegate_carries_its_seal_state_in_the_binding(self):
+        sealed = self.presets.seal(self.child["id"])
+        self.assertIsNotNone(sealed["sealedAt"])
+        self.presets.set_delegations(self.parent["id"], {"smol": self.child["id"]})
+        binding = self.presets.delegation_bindings(self.parent["id"])["smol"]
+        self.assertEqual(binding["sealedAt"], sealed["sealedAt"])
+        self.assertEqual(binding["sealOrigin"], "seal")
 
     def test_bad_role_self_binding_and_archived_delegate_rejected(self):
         from memories import InputError
@@ -403,15 +451,20 @@ class CardLimitsTest(unittest.TestCase):
 
     def test_configure_rejects_sealed_fields_and_invalid_limits(self):
         card = self.presets.create({"name": "Sealed"})
-        with self.assertRaises(InputError) as sealed:
-            self.presets.configure(card["id"], {"model": "other"})
-        self.assertIn("sealed", str(sealed.exception))
+        self.presets.seal(card["id"])
+        # A sealed card is frozen except for its name: connection and limits alike.
+        for row in ({"model": "other"}, {"contextWindow": 4096}, {"maxTokens": 100}):
+            with self.subTest(row=row), self.assertRaises(InputError) as sealed:
+                self.presets.configure(card["id"], row)
+            self.assertIn("sealed", str(sealed.exception))
+        renamed = self.presets.configure(card["id"], {"name": "Renamed"})
+        self.assertEqual(renamed["name"], "Renamed")
+        self.assertIsNone(renamed["contextWindow"])
+        # An editable card validates the limits exactly as create does.
+        draft = self.presets.create({"name": "Draft"})
         for bad in (0, -1, True, 1.5, "12x"):
             with self.subTest(bad=bad), self.assertRaises(InputError):
-                self.presets.configure(card["id"], {"contextWindow": bad})
-        renamed = self.presets.configure(card["id"], {"name": "Renamed", "maxTokens": 100})
-        self.assertEqual((renamed["name"], renamed["maxTokens"]), ("Renamed", 100))
-        self.assertIsNone(renamed["contextWindow"])
+                self.presets.configure(draft["id"], {"contextWindow": bad})
 
     def test_migration_adds_limit_columns_and_legacy_rows_read_none(self):
         directory = TemporaryDirectory()
@@ -430,6 +483,109 @@ class CardLimitsTest(unittest.TestCase):
         with closing(sqlite3.connect(root / "core-presets.sqlite3")) as db:
             columns = {row[1] for row in db.execute("PRAGMA table_info(presets)")}
         self.assertTrue({'context_window', 'max_tokens'} <= columns)
+
+
+class VoluntarySealTest(unittest.TestCase):
+    """Sealing is voluntary and reversible: a new card stays editable, sealing freezes
+    everything but the name, and unsealing — or cloning — yields an editable card."""
+
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.store = OpenAICompatible(self.root)
+        self.first = self.store.configure(
+            {"name": "First", "baseUrl": "http://127.0.0.1:18091/v1", "models": ["vendor/a"]})["id"]
+        self.second = self.store.configure(
+            {"name": "Second", "baseUrl": "http://127.0.0.1:18092/v1", "models": ["vendor/b"]})["id"]
+        self.presets = CorePresets(self.root, None, None, self.store)
+
+    def test_a_new_card_is_editable(self):
+        card = self.presets.create({"name": "New"})
+        self.assertIsNone(card["sealedAt"])
+        self.assertIsNone(card["sealOrigin"])
+
+    def test_an_unsealed_card_accepts_a_full_definition(self):
+        card = self.presets.create({"name": "Draft", "endpoint": self.first, "model": "vendor/a"})
+        changed = self.presets.configure(card["id"], {
+            "endpoint": self.second, "model": "vendor/b", "cli": "oh-my-pi", "internet": False})
+        self.assertEqual((changed["endpoint"], changed["model"], changed["cli"], changed["internet"]),
+                         (self.second, "vendor/b", "oh-my-pi", False))
+        self.assertIsNone(changed["sealedAt"])
+
+    def test_seal_freezes_everything_but_the_name(self):
+        card = self.presets.create({"name": "Freeze", "endpoint": self.first, "model": "vendor/a",
+                                    "contextWindow": 8192, "maxTokens": 1024})
+        sealed = self.presets.seal(card["id"])
+        self.assertIsNotNone(sealed["sealedAt"])
+        self.assertEqual(sealed["sealOrigin"], "seal")
+        for row in ({"endpoint": self.second}, {"model": "vendor/b"}, {"cli": "oh-my-pi"},
+                    {"internet": False}, {"contextWindow": 4096}, {"maxTokens": 512}):
+            with self.subTest(row=row), self.assertRaises(InputError):
+                self.presets.configure(card["id"], row)
+        renamed = self.presets.configure(card["id"], {"name": "Frozen"})
+        self.assertEqual(renamed["name"], "Frozen")
+        self.assertEqual((renamed["endpoint"], renamed["model"]), (self.first, "vendor/a"))
+        self.assertEqual((renamed["contextWindow"], renamed["maxTokens"]), (8192, 1024))
+
+    def test_seal_is_idempotent_and_freezes_until_unsealed(self):
+        card = self.presets.create({"name": "Once", "endpoint": self.first, "model": "vendor/a"})
+        first = self.presets.seal(card["id"])
+        second = self.presets.seal(card["id"])
+        self.assertEqual(second["sealedAt"], first["sealedAt"])
+        # No field can undo the seal: everything but the name stays frozen after a
+        # rename; unseal() is the explicit way back to an editable card.
+        changed = self.presets.configure(card["id"], {"name": "Still frozen"})
+        self.assertEqual(changed["sealedAt"], first["sealedAt"])
+        with self.assertRaises(InputError):
+            self.presets.configure(card["id"], {"endpoint": None})
+        self.assertEqual(self.presets.lookup(card["id"])["endpoint"], self.first)
+
+    def test_unseal_reopens_a_card_and_a_reseal_freezes_it_again(self):
+        card = self.presets.create({"name": "Reopen", "endpoint": self.first, "model": "vendor/a"})
+        self.presets.seal(card["id"])
+        with self.assertRaises(InputError):
+            self.presets.configure(card["id"], {"endpoint": self.second})
+        reopened = self.presets.unseal(card["id"])
+        self.assertIsNone(reopened["sealedAt"])
+        self.assertIsNone(reopened["sealOrigin"])
+        changed = self.presets.configure(card["id"], {"endpoint": self.second, "model": "vendor/b"})
+        self.assertEqual((changed["endpoint"], changed["model"]), (self.second, "vendor/b"))
+        resealed = self.presets.seal(card["id"])
+        self.assertIsNotNone(resealed["sealedAt"])
+        with self.assertRaises(InputError):
+            self.presets.configure(card["id"], {"endpoint": self.first})
+
+    def test_unseal_is_idempotent_and_rejects_an_unknown_card(self):
+        card = self.presets.create({"name": "Open", "endpoint": self.first, "model": "vendor/a"})
+        # An editable card is returned unchanged; unsealing twice is likewise safe.
+        self.assertIsNone(self.presets.unseal(card["id"])["sealedAt"])
+        self.presets.seal(card["id"])
+        self.assertIsNone(self.presets.unseal(card["id"])["sealedAt"])
+        self.assertIsNone(self.presets.unseal(card["id"])["sealedAt"])
+        with self.assertRaises(KeyError):
+            self.presets.unseal("a" * 32)
+
+    def test_cloning_a_sealed_card_makes_an_editable_copy(self):
+        parent = self.presets.create({"name": "Original", "endpoint": self.first, "model": "vendor/a"})
+        self.presets.seal(parent["id"])
+        clone = self.presets.create({"name": "Editable", "parentId": parent["id"]})
+        self.assertIsNone(clone["sealedAt"])
+        self.assertEqual(clone["parentId"], parent["id"])
+        self.assertEqual(clone["endpoint"], self.first)
+        self.assertIsNotNone(self.presets.lookup(parent["id"])["sealedAt"])
+        changed = self.presets.configure(clone["id"], {"endpoint": self.second, "model": "vendor/b",
+                                                       "contextWindow": 32768, "maxTokens": 2048})
+        self.assertEqual(changed["endpoint"], self.second)
+        self.assertEqual((changed["contextWindow"], changed["maxTokens"]), (32768, 2048))
+
+    def test_migration_keeps_existing_sealed_rows(self):
+        _installed_db(self.root)
+        presets = CorePresets(self.root, None, None)
+        self.assertEqual(presets.lookup("a" * 32)["sealedAt"], "2026-12-01 00:00:00")
+        self.assertEqual(presets.lookup("a" * 32)["sealOrigin"], "seal")
+        self.assertEqual(presets.lookup("b" * 32)["sealedAt"], "2026-12-02 00:00:00")
+        self.assertEqual(presets.lookup("b" * 32)["sealOrigin"], "migration")
 
 
 class CardVisionTest(unittest.TestCase):

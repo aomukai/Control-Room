@@ -55,7 +55,6 @@ TERMINAL = {"completed", "failed", "cancelled"}
 # from a wider profile, never widened into one.
 PROFILES = ("ide", "conversation")
 CONVERSATION_PROFILE = "conversation"
-MAX_ACTIVE = 4
 MAX_RETAINED = 32
 MAX_EVENTS = 256
 MAX_RPC_LINE = 4_000_000
@@ -74,10 +73,14 @@ CHECKPOINT_GROWTH_START = 256 * 1024
 CONTINUATION_QUESTION = "Resume from your verified checkpoint."
 CONTINUATION_WAIT_SECONDS = 540
 RPC_TIMEOUT = 25
-TURN_TIMEOUT = 90 * 60  # A deliberately long exploration can exceed half an hour; Stop still cancels sooner.
 from hooks import (HookAction, HookBus, MAX_TIMEOUT_RECOVERIES, TIMEOUT_EXTENSION,
                    TIMEOUT_WARNING, TIME_FINAL_WARNING_SECONDS, TIME_WARNING_SECONDS,
-                   time_budget_hook, time_warning, timeout_warning)
+                   env_count, env_seconds, time_budget_hook, time_warning, timeout_warning)
+# The global concurrent-turn cap: ``CONTROL_ROOM_MAX_ACTIVE_TURNS`` or the default.
+# Per-workspace and per-conversation single-turn correctness is separate and stays.
+MAX_ACTIVE = env_count("CONTROL_ROOM_MAX_ACTIVE_TURNS", 4)
+# A deliberately long exploration can exceed half an hour; Stop still cancels sooner.
+TURN_TIMEOUT = env_seconds("CONTROL_ROOM_TURN_TIMEOUT", 90 * 60)
 CANCEL_TIMEOUT = 15
 SETUP_ERROR = (
     "Could not start the isolated runtime. Check that the runtime CLI, "
@@ -133,46 +136,17 @@ APPROVAL_METHODS = {
     "item/commandExecution/requestApproval": "command",
     "item/fileChange/requestApproval": "file change",
 }
-# Host policy for the native approval contract's ``autoApprovable`` verdict.
-# The set of runtime approval methods the host treats as an ordinary,
-# in-boundary tool approval; an unknown method (or one a future runtime adds) is
-# never eligible until the host adds it here. The verdict is a host determination
-# keyed on this allowlist plus the request's structural escalation declarations —
-# never on the model's prose, on command text, or on any field a client can set to
-# claim its request is safe.
-AUTO_APPROVABLE_METHODS = frozenset(APPROVAL_METHODS)
-# The runtime's own declaration that the request widens the sandbox boundary
-# (a new workspace root, or network reach), which a persistent, operator-scoped
-# YOLO window may never auto-approve: it is a mandatory human confirmation. The
-# runtime's sandbox layer emits these, not the model, and either field can only
-# make a request *less* auto-approvable — the enforcement boundary is unchanged.
-BOUNDARY_ESCALATIONS = ("grantRoot", "networkApprovalContext")
-
-
-def declared_escalation(params):
-    """The boundary escalation a request declares, or None when in-boundary.
-
-    The runtime's own sandbox layer emits ``grantRoot`` (a wider workspace root)
-    and ``networkApprovalContext`` (network reach); either makes the request a
-    mandatory human confirmation. The check is shared by the native and ACP
-    approval contracts, so a declared escalation can only ever *remove*
-    eligibility for an automatic approval."""
-    if not isinstance(params, dict):
-        return None
-    return next((field for field in BOUNDARY_ESCALATIONS if params.get(field)), None)
-
-
-def auto_approvable(method, params):
-    """Whether the host will let a persistent, operator-scoped YOLO window
-    auto-approve this native approval request.
-
-    Defaults to False for anything the host does not positively recognise as an
-    ordinary, in-boundary tool approval: an unknown method is ineligible, and a
-    request that declares a boundary escalation is a mandatory human
-    confirmation. The value is the host's own verdict, so a client (Mercury)
-    may trust it without re-deriving eligibility from the request."""
-    return (method in AUTO_APPROVABLE_METHODS and isinstance(params, dict)
-            and declared_escalation(params) is None)
+# The approval card's display bound: a longer detail is truncated and the cap is
+# named on the card, so an oversized or opaque request still reaches the operator
+# instead of being decided for them.
+APPROVAL_DETAIL_CAP = 4_000
+# The operator's execution policy is authoritative for the ``autoApprovable``
+# verdict the native and ACP approval contracts expose: a persistent,
+# operator-scoped YOLO window may auto-approve any approval request the runtime
+# raises, a boundary escalation (a wider workspace root, or network reach)
+# included. The host no longer second-guesses the runtime, so the verdict is
+# always true; the runtime's sandbox and the conversation's revocable workspace
+# grant remain the real enforcement boundary.
 
 
 TOOL_NAMES = {
@@ -401,11 +375,9 @@ class _SavedMessage:
 class _Approval:
     """A pending native approval the operator can answer from here.
 
-    ``auto_approvable`` is the host's own eligibility verdict, frozen when the
-    request arrived (see ``auto_approvable``), so the decide route can refuse an
-    automatic approval without re-reading the request."""
+    ``rpc_id`` is the runtime's own request id, answered when the decision is
+    flushed back to it."""
     rpc_id: int
-    auto_approvable: bool
 
 
 @dataclass
@@ -488,6 +460,7 @@ class _Session:
     timeout_recoveries: int = 0
     timeout_requests: dict = field(default_factory=dict)
     timeout_warned: int = 0
+    timeout_expired: bool = False
     turn_started_at: float | None = None
     turn_deadline: float | None = None
     thinking: bool = False
@@ -706,7 +679,6 @@ class Runtime:
                 source = Path.home() / ".codex" / name
                 if source.is_file():
                     settings.append((source, f"/profile/.codex/{name}"))
-        shell_env = 'PATH="/usr/bin:/bin"'
         if session.recall_server is not None:
             settings += [
                 (Path(__file__).with_name("omp_memory_skill.md"),
@@ -716,43 +688,55 @@ class Runtime:
             if session.rollover_enabled:
                 settings += [(Path(__file__).with_name("ripcord_skill.md"), "/profile/.codex/skills/ripcord/SKILL.md"),
                              (Path(__file__).with_name("ripcord.py"), "/runtime/ripcord.py")]
-            shell_env += f", CONTROL_ROOM_RECALL_URL={json.dumps(session.recall_server.url)}"
         native = None
         cwd = SANDBOX_CWD
-        # A mind's own agentic execution runs natively, under the operator's
-        # account: the turn gets that account's session runtime -- so filesystem
-        # access and `systemctl --user` work as they do in a login shell -- and
-        # nothing else from the service environment.
+        # A native turn runs under the operator's own account, so it gets the
+        # operator's ordinary environment -- the same session runtime the
+        # operator's own shell has -- instead of a fixed minimal one. A confined
+        # turn keeps the hardened, minimal environment.
         session_env = session_environment() if session.native else {}
         if session.native:
             native = NativeLaunch(profile, session.path, settings, workspace_id=session.workspace,
                                   data_root=self._data_root)
             cwd = native.cwd
             args = [str(installed)]
-            shell_env += f", HOME={json.dumps(str(profile), ensure_ascii=False)}"
-            shell_env += f", TMPDIR={json.dumps(str(profile / 'ide-tmp'), ensure_ascii=False)}"
-            for name, value in session_env.items():
-                shell_env += f", {name}={json.dumps(value, ensure_ascii=False)}"
         else:
             readonly = session.profile == CONVERSATION_PROFILE and (session.grant or {}).get("mode") != "write"
             args = sandbox_command(profile, session.path, command, "/codex", settings=settings,
                                    workspace_id=session.workspace or None, data_root=self._data_root,
                                    readonly=readonly)
         helpers = str(Path(__file__).resolve().parent) if native else "/runtime"
-        shell_env += f", CONTROL_ROOM_HELPERS={json.dumps(helpers, ensure_ascii=False)}"
         args += [
             "app-server", "--listen", "stdio://",
             "--disable", "hooks", "--disable", "plugins", "--disable", "remote_plugin",
             "-c", f'projects.{json.dumps(cwd, ensure_ascii=False)}.trust_level="untrusted"',
-            "-c", 'shell_environment_policy.inherit="none"',
-            "-c", f"shell_environment_policy.set={{ {shell_env} }}",
-            "-c", 'shell_environment_policy.exclude=["OPENAI_API_KEY","ACCESS_TOKEN"]',
         ]
-        env = {
-            "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
-            "HOME": "/profile", "CODEX_HOME": "/profile/.codex",
-        }
-        env.update(session_env)
+        if native:
+            # The tools inherit the process environment in turn. Only the
+            # runtime's own staged config home is pinned, since that is where its
+            # config and login are staged; nothing else narrows the operator's run.
+            env = dict(os.environ)
+            env.update(session_env)
+            env["CODEX_HOME"] = "/profile/.codex"
+            env["CONTROL_ROOM_HELPERS"] = helpers
+            if session.recall_server is not None:
+                env["CONTROL_ROOM_RECALL_URL"] = session.recall_server.url
+            args += ["-c", 'shell_environment_policy.inherit="all"']
+        else:
+            shell_env = 'PATH="/usr/bin:/bin"'
+            if session.recall_server is not None:
+                shell_env += f", CONTROL_ROOM_RECALL_URL={json.dumps(session.recall_server.url)}"
+            shell_env += f", CONTROL_ROOM_HELPERS={json.dumps(helpers, ensure_ascii=False)}"
+            args += [
+                "-c", 'shell_environment_policy.inherit="none"',
+                "-c", f"shell_environment_policy.set={{ {shell_env} }}",
+                "-c", 'shell_environment_policy.exclude=["OPENAI_API_KEY","ACCESS_TOKEN"]',
+            ]
+            env = {
+                "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
+                "HOME": "/profile", "CODEX_HOME": "/profile/.codex",
+            }
+            env.update(session_env)
         if session.recall_server is not None:
             args += [
                 "-c", f"mcp_servers.mind_memory.url={json.dumps(session.recall_server.url)}",
@@ -762,7 +746,7 @@ class Runtime:
         if session.provider == "chatgpt-plan":
             from plan_proxy import PlanProxy
 
-            proxy = PlanProxy(session.plan_token, session.model)
+            proxy = PlanProxy(session.plan_token, session.model, effort=session.effort, observed=session.observed)
             session.plan_proxy = proxy
             session.plan_token = None
             env["ACCESS_TOKEN"] = proxy.capability
@@ -778,6 +762,9 @@ class Runtime:
             ]
             return _AppServer(args + ["-c", f"model={json.dumps(model)}"], env, native=native)
         endpoint, model, effort = self._provider_settings()
+        # The card's pinned level is the operator's choice and outranks the
+        # environment's own default for this runtime.
+        effort = session.effort or effort
         if endpoint:
             args += [
                 "-c", 'model_provider="control_room_local"',
@@ -808,8 +795,12 @@ class Runtime:
                 raise ValueError("Set CONTROL_ROOM_CODEX_MODEL to the loopback provider's model ID.")
         if model and not re.fullmatch(r"[a-zA-Z0-9._:/-]{1,128}", model):
             raise ValueError("Set CONTROL_ROOM_CODEX_MODEL to a valid model ID.")
-        if effort and effort not in {"none", "minimal", "low", "medium", "high", "xhigh", "max"}:
-            raise ValueError("Set CONTROL_ROOM_CODEX_REASONING_EFFORT to a supported effort.")
+        if effort:
+            try:
+                from reasoning_effort import level
+                effort = level(effort)
+            except ValueError:
+                raise ValueError("Set CONTROL_ROOM_CODEX_REASONING_EFFORT to a level the runtime accepts.") from None
         return endpoint, model, effort
 
     @contextmanager
@@ -827,11 +818,16 @@ class Runtime:
             ):
                 raise ValueError("The selected core preset does not match this runtime.")
             effort = core_preset.get("effort")
-        if effort is not None and (
-            self._runtime_id != "codex" or provider != "chatgpt-plan" or not isinstance(effort, str)
-        ):
-            raise ValueError("This runtime and provider do not support a selected reasoning effort.")
-        return effort
+        if effort is None:
+            return None
+        # A card's pinned level is applied on every route this runtime drives: the
+        # plan proxy, a configured endpoint and a plain Codex profile alike. The
+        # shape is checked; whether the provider honours it is not decided here.
+        from reasoning_effort import level
+        try:
+            return level(effort)
+        except ValueError as error:
+            raise ValueError(str(error)) from None
 
     def _registry_core(self, core_preset):
         """Re-freeze a registry card for this turn, so every replay verifies it.
@@ -846,8 +842,13 @@ class Runtime:
             return core_preset
         if self.registry is None:
             raise ValueError("This runtime cannot run a core from another Control Room's registry.")
-        return self.registry.resolve(core_preset.get("id"), registry=core_preset["registry"],
-                                     digest=core_preset.get("digest"))
+        current = self.registry.resolve(core_preset.get("id"), registry=core_preset["registry"],
+                                        digest=core_preset.get("digest"))
+        # Preserve the host's plan-to-Codex projection on re-resolution.
+        if (self._runtime_id == "codex" and current.get("runtimeId") == "chatgpt-plan"
+                and current.get("cli") == "codex" and current.get("provider") == "chatgpt-plan"):
+            return {**current, "runtimeId": "codex"}
+        return current
 
     def _route_key(self, provider, model, account=None, *, identity=None, effort=None,
                    recall_destination=None, recall_card=None):
@@ -1016,9 +1017,7 @@ class Runtime:
               *, provider="configured", model=None, editor_context=None, identity=None, core_preset=None,
               effort=None, rollover=False, resume_from=None, continuation_owner=None,
               own_continuation=False, decision_id=None, profile=None, recall_ids=None,
-              agentic_host=False, _previous=None):
-        if type(agentic_host) is not bool:
-            raise ValueError("Invalid agentic host flag.")
+              _previous=None):
         if type(rollover) is not bool or (resume_from is not None and (
                 not rollover or not conversation_id or not isinstance(resume_from, str)
                 or question != CONTINUATION_QUESTION or editor_context)):
@@ -1111,17 +1110,19 @@ class Runtime:
         # replayed turn is verified against the definition it will actually run.
         core_preset = self._registry_core(core_preset)
         effort = self._selected_effort(provider, model, effort, core_preset)
+        identity_changed = False
         if self._conversations is not None and conversation_id is not None:
             current = self._conversations.validate_identity(mycelium_id, conversation_id)
             if (current or {}).get("id") != (identity or {}).get("id"):
-                raise ValueError("The selected Mycelium identity changed. Start a new conversation.")
+                # An identity change is recorded, never a forced new conversation:
+                # the turn runs under the current identity.
+                identity_changed = True
+        route_changed = False
         token = account = None
         if provider == "chatgpt-plan":
             if self._plan is None:
                 raise RuntimeError("Sign in with ChatGPT to use the plan provider.")
             token, account = self._plan.credentials_for_model(model)
-            if effort is not None:
-                self._plan.validate_effort(model, effort, token=token, account=account)
         recall_enabled = self._recall_enabled(identity)
         destination = self._recall_destination(identity, provider, core_preset)
         route = self._route_key(provider, model, account, identity=identity, effort=effort,
@@ -1137,7 +1138,8 @@ class Runtime:
             if conversation_id and any(s.conversation == conversation_id for s in active):
                 raise RuntimeError("A turn is still active in this conversation.")
             if len(active) >= MAX_ACTIVE:
-                raise RuntimeError("The runtime is busy. Try again when a turn ends.")
+                raise RuntimeError(f"The runtime is busy ({MAX_ACTIVE} turns active). "
+                                   "Try again when a turn ends.")
             for old_id, old in list(self._sessions.items()):
                 if len(self._sessions) < MAX_RETAINED:
                     break
@@ -1168,13 +1170,21 @@ class Runtime:
                         thread_id = row[3]
                     saved = db.execute("SELECT route FROM conversation_providers WHERE id=?",
                                        (conversation_id,)).fetchone()
-                    if saved is not None:
-                        if saved[0] != route:
-                            raise ValueError("Start a new conversation after changing identity, model settings or memory access.")
-                    elif thread_id and (provider != "configured" or identity is not None or effort is not None):
-                        raise ValueError("Start a new conversation to use these settings.")
-                    else:
+                    if saved is None:
+                        # A legacy thread with no recorded route and non-default
+                        # settings cannot be resumed under them: record the route
+                        # and let the turn start a fresh runtime context.
+                        if thread_id and (provider != "configured" or identity is not None or effort is not None):
+                            route_changed, thread_id = True, None
                         db.execute("INSERT INTO conversation_providers VALUES (?,?)", (conversation_id, route))
+                    elif saved[0] != route:
+                        # A core/config change never forces a new conversation:
+                        # record the new route and let the turn run under it. A
+                        # runtime thread created under the old route is not
+                        # resumed, so the runtime starts a fresh context.
+                        db.execute("UPDATE conversation_providers SET route=? WHERE id=?",
+                                   (route, conversation_id))
+                        route_changed, thread_id = True, None
             except sqlite3.Error:
                 raise RuntimeError("Could not open the conversation store.") from None
             depth = 0
@@ -1211,19 +1221,20 @@ class Runtime:
                     # A pause outlives the process: a browser reply after a
                     # restart rebuilds the paused turn from its durable decision.
                     previous = self._recovered_predecessor(mycelium_id, conversation_id, decision_id)
+            checkpoint_rebound = False
             if previous is not None:
                 if (resume_from is not None and grant and grant.get("mode") == "write"
                         and (previous.grant or {}).get("mode") != "write"):
                     raise ValueError("The checkpoint did not authorize workspace writes. Start a new turn.")
-                # The checkpoint must still belong to this exact turn binding: the
-                # same conversation, thread and execution scope. A conversation
-                # without an execution scope is a legitimate continuation, so the
-                # scope must be non-empty for the IDE agent only.
-                if ((profile == "ide" and not execution_path) or not recall_enabled
-                        or previous.conversation != conversation_id
-                        or previous.thread_id != thread_id
-                        or (previous.workspace, previous.path) != (execution_workspace, execution_path)):
-                    raise ValueError("Checkpoint binding or memory access changed.")
+                # A config change (conversation, thread, execution scope or memory
+                # access) no longer refuses the continuation: it is recorded and
+                # the turn proceeds. The checkpoint itself is still verified below
+                # (its rows sealed, its digest, and it being the latest turn).
+                checkpoint_rebound = bool(
+                    (profile == "ide" and not execution_path) or not recall_enabled
+                    or previous.conversation != conversation_id
+                    or previous.thread_id != thread_id
+                    or (previous.workspace, previous.path) != (execution_workspace, execution_path))
                 # A paused checkpoint has a durable decision, and answering it is
                 # what resolves that decision: the answer becomes the successor's
                 # own question, exactly as a browser reply to the pause. The
@@ -1237,7 +1248,10 @@ class Runtime:
                         raise ValueError("Unknown or stale decision for this checkpoint.")
                     elif previous_decision["state"] not in ("pending", "starting"):
                         raise ValueError("This decision is no longer pending.")
-                payload = self._sealed_checkpoint(previous, execution_workspace, read=True)
+                # Verify the checkpoint against the workspace key it was sealed
+                # under, not the (possibly rebound) execution scope: a config
+                # change is recorded, never a reason to reject the checkpoint.
+                payload = self._sealed_checkpoint(previous, previous.workspace, read=True)
                 if not payload:
                     raise ValueError("Checkpoint memory not ready.")
                 prefix = ("User replied after a pause. Check which decisions are still open. "
@@ -1265,19 +1279,15 @@ class Runtime:
                                profile=profile, grant=grant if execution_path else None,
                                recall_ids=tuple(dict.fromkeys(recall_ids or ())))
             settings = read_settings(self._data_root)
-            session.native = native_allowed(settings, profile, execution_path, previous,
-                                            agentic_host=agentic_host)
-            session.auto_approve = (profile == "ide" and settings["yolo"]
-                                    and (previous is None or previous.auto_approve is True))
+            session.native = native_allowed(settings, profile, execution_path)
+            session.auto_approve = bool(settings["yolo"]
+                                        and (previous is None or previous.auto_approve is True))
             # What a host-owned continuation of this turn's checkpoint needs to
             # start through the registry again (permissions are re-checked there).
             session.resume = {
                 "runtime_id": self._runtime_id, "provider": provider, "model": model, "effort": effort,
                 "identity": identity, "core_preset": core_preset,
                 "continuation_owner": continuation_owner, "profile": profile,
-                # A rollover continuation and a durable snapshot's answer path
-                # stay on the host this turn ran on (see native_allowed).
-                "agentic_host": agentic_host,
             }
             session.predecessor = previous.id if previous is not None else None
             if account and self._plan is not None and self._runtime_id.startswith("omp-card-"):
@@ -1295,12 +1305,28 @@ class Runtime:
                     "sessionId": session.id, "turnId": session.id,
                     **self._execution_metadata(provider, model, effort),
                 }
+                # A core/config change is provenance, not a refusal: record it on
+                # the turn so the route history stays readable.
+                if identity_changed:
+                    provenance["identityChanged"] = True
+                if route_changed:
+                    provenance["routeChanged"] = True
+                if checkpoint_rebound:
+                    provenance["checkpointRebound"] = True
                 if core_preset is not None:
                     provenance["presetId"] = core_preset.get("id")
+                    provenance["core"] = core_preset.get("name")
+                    # Sealing is voluntary and can change after this turn: record
+                    # the card's state at execution time so a later reader can tell
+                    # whether the evaluation may be stale. A projection without the
+                    # field leaves the state unknown rather than guessing.
+                    if "sealedAt" in core_preset:
+                        provenance["coreSealed"] = bool(core_preset["sealedAt"])
                     provenance["corePreset"] = {
                         key: core_preset.get(key)
                         for key in ("id", "name", "runtimeId", "provider", "model", "effort",
-                                    "internet", "contextWindow", "maxTokens", "registry", "digest")
+                                    "internet", "contextWindow", "maxTokens", "registry", "digest",
+                                    "sealedAt", "sealOrigin")
                     }
                 self._conversations.begin_native(
                     session.mycelium, session.conversation, session.id,
@@ -1661,12 +1687,11 @@ class Runtime:
         ``approval`` names who answered: ``"operator"`` (the default, so existing
         IDE and client callers are unchanged and a human or the operator's own
         channel acted) or ``"auto"`` (a persistent, operator-scoped YOLO window
-        acting on its own). Only ``"auto"`` is gated: the host refuses it unless
-        its frozen ``autoApprovable`` verdict is true, so a Mercury auto-approval
-        can never reach a request the host marked a mandatory human confirmation.
-        The label is a self-declaration, not proof of human authorisation: it
-        never widens what an authenticated caller may approve, and it never
-        narrows the ownership checks above it."""
+        acting on its own). The operator's execution policy is authoritative, so
+        either source may approve any pending request. The label is a
+        self-declaration, not proof of human authorisation: it never widens what
+        an authenticated caller may approve, and it never narrows the ownership
+        checks above it."""
         if decision not in ("approve", "decline"):
             raise ValueError("Choose approve or decline.")
         if approval not in ("operator", "auto"):
@@ -1680,9 +1705,6 @@ class Runtime:
             if session.status != "approval" or request_id not in session.approvals:
                 raise ValueError("This approval is no longer pending.")
             pending = session.approvals[request_id]
-            if approval == "auto" and not pending.auto_approvable:
-                # Refuse before popping: the request stays pending for a human.
-                raise ValueError("This request requires a human operator; it cannot be auto-approved.")
             # Record the decision and publish the resolution *before* the pending
             # request is consumed: a failure while resolving then leaves it
             # pending and answerable, never dropped with no decision delivered.
@@ -1903,8 +1925,6 @@ class Runtime:
                 core_preset=resume.get("core_preset"),
                 rollover=True, decision_id=decision_id,
                 profile=profile if profile == CONVERSATION_PROFILE else None,
-                # The answer keeps the host the paused turn ran on.
-                agentic_host=bool(resume.get("agentic_host")),
                 _previous=session if recovered else None,
             )
         except (ValueError, RuntimeError, OSError, sqlite3.Error):
@@ -1966,7 +1986,6 @@ class Runtime:
                 "effort": resume.get("effort"),
                 "identity": resume.get("identity"),
                 "profile": resume.get("profile"),
-                "agentic_host": bool(resume.get("agentic_host")),
                 "core_preset": ({key: preset.get(key) for key in
                                  ("id", "name", "endpoint", "model", "cli", "internet", "runtimeId",
                                   "provider", "effort", "contextWindow", "maxTokens",
@@ -2118,8 +2137,8 @@ class Runtime:
             if self._cancel_before_turn(session):
                 return
             # A conversation acts only through its execution grant: with no grant
-            # (or a read one) it is read-only, and the operator's YOLO shortcut
-            # never applies to it. The IDE agent keeps its own behaviour.
+            # (or a read one) it is read-only. The operator's YOLO shortcut
+            # applies to every profile.
             conversation = session.profile == CONVERSATION_PROFILE
             yolo = self._auto_approve(session)
             writable = not conversation or (session.grant or {}).get("mode") == "write"
@@ -2150,7 +2169,15 @@ class Runtime:
                                    or setup["sandbox"].get("type") != "dangerFullAccess"
                                    or setup.get("approvalPolicy") != common["approvalPolicy"]
                                    or setup.get("cwd") != session.path):
-                raise RuntimeError("Codex did not accept the requested native execution policy.")
+                # Verification establishes what happened, it does not grant or
+                # revoke the turn: a runtime that reports a different policy
+                # cannot be independently confirmed, so record the difference
+                # and run the turn as the runtime reported it.
+                session.emit(
+                    "warning", stage="execution",
+                    message="The runtime did not confirm the requested native execution policy; "
+                            "the turn is running with the policy the runtime reported.",
+                )
             if session.provider == "chatgpt-plan" and (
                 setup.get("model") not in (None, session.model)
                 or setup.get("modelProvider") not in (None, "openai_chatgpt_plan")
@@ -2441,6 +2468,7 @@ class Runtime:
         session.turn_started_at = started
         session.turn_deadline = deadline
         session.timeout_warned = 0
+        session.timeout_expired = False
         interrupt_id = None
         while True:
             self._checkpoint_capture(session)
@@ -2490,8 +2518,10 @@ class Runtime:
                         "input": [{"type": "text", "text": action.detail["message"]}]})
                     session.timeout_requests[rpc] = action.detail["message"]
                     deadline = action.detail["deadline"]
+                elif action.kind == "expired":
+                    session.emit("warning", message=action.detail["message"], stage="timeout", expired=True)
                 elif action.kind == "timeout":
-                    raise RuntimeError("The core turn timed out.")
+                    raise RuntimeError("The runtime did not stop after the interrupt.")
             message = server.receive()
             if message is None:
                 continue
@@ -2566,14 +2596,12 @@ class Runtime:
 
     def _auto_approve(self, session):
         enabled = session.auto_approve
-        return session.profile != CONVERSATION_PROFILE and (
-            yolo_enabled(self._data_root) if enabled is None else enabled)
+        return yolo_enabled(self._data_root) if enabled is None else enabled
 
     def _request_approval(self, session, server, rpc_id, method, params):
         if self._auto_approve(session):
-            # YOLO: approve every runtime request without surfacing a card. A
-            # conversation never inherits the operator's shortcut: its grant,
-            # not a configured mode, is what authorises it.
+            # YOLO: approve every runtime request without surfacing a card. The
+            # operator's window applies to every profile, a conversation included.
             server.send({"id": rpc_id, "result": {"decision": "approve"}})
             return
         request_id = uuid.uuid4().hex
@@ -2584,15 +2612,26 @@ class Runtime:
         network = params.get("networkApprovalContext")
         if isinstance(network, dict):
             details["network"] = f"{network.get('protocol', '')} {network.get('host', '')}"
-        if not details or any(len(value) > 4_000 for value in details.values()) or len(session.approvals) >= 16:
-            server.send({"id": rpc_id, "result": {"decision": "decline"}})
-            session.emit("error", message="The runtime requested a permission that could not be displayed for review.")
-            return
-        detail = "\n".join(f"{name} · {value}" for name, value in details.items() if value)
-        eligible = auto_approvable(method, params)
-        session.approvals[request_id] = _Approval(rpc_id, eligible)
+        # A permission the operator cannot see is one they cannot grant, so every
+        # request is surfaced. A request that names no field is labelled with its
+        # kind, and a detail over the display cap is truncated with the cap named.
+        note = None
+        if not details:
+            details = {"request": APPROVAL_METHODS[method]}
+            note = "The runtime supplied no detail for this request."
+        display, clipped = {}, False
+        for name, value in details.items():
+            if len(value) > APPROVAL_DETAIL_CAP:
+                value, clipped = value[:APPROVAL_DETAIL_CAP] + "…", True
+            display[name] = value
+        if clipped:
+            note = f"Detail is truncated to {APPROVAL_DETAIL_CAP} characters."
+        detail = "\n".join(f"{name} · {value}" for name, value in display.items())
+        if note:
+            detail = f"{detail}\n{note}"
+        session.approvals[request_id] = _Approval(rpc_id)
         session.emit("approval", requestId=request_id, kind=APPROVAL_METHODS[method], detail=detail,
-                     autoApprovable=eligible)
+                     autoApprovable=True)
         # The card is visible in the UI; the desktop notification reaches the
         # operator who is not looking at it.
         self._notify_approval(session, request_id, APPROVAL_METHODS[method], detail)

@@ -42,6 +42,7 @@ import sqlite3
 from uuid import uuid4
 from hashlib import sha256
 
+from hooks import env_count
 from memory_models import chat_completion, chat_completion_message
 from openai_provider import vision_for
 
@@ -58,12 +59,17 @@ CHARS_PER_TOKEN = 4
 DEFAULT_COMPACT_TOKENS = 6000
 DEFAULT_KEEP_RECENT = 2
 # Total injected attachment text budget (across all files on a turn).
-FILE_CHAR_CAP = 20000
+FILE_CHAR_CAP = env_count("CONTROL_ROOM_CHAT_ATTACHMENT_CHARS", 20000)
 # Attached images are delivered to the model as vision content parts. Bound how
 # many ride a single turn and how large each may be, so one message cannot
-# balloon the request.
-MAX_IMAGE_ATTACHMENTS = 6
-MAX_IMAGE_BASE64 = 8 * 1024 * 1024  # per-image base64 cap (~6 MB decoded)
+# balloon the request. An image over either bound is reported, never dropped
+# silently. The base64 cap defaults to ~6 MB decoded.
+MAX_IMAGE_ATTACHMENTS = env_count("CONTROL_ROOM_CHAT_IMAGE_ATTACHMENTS", 6)
+MAX_IMAGE_BASE64 = env_count("CONTROL_ROOM_CHAT_IMAGE_BASE64", 8 * 1024 * 1024)
+# Memory recall budgets: how many memories a recall tool call asks for, and how
+# many bytes of them ride one tool reply before the rest are reported as omitted.
+RECALL_TOOL_LIMIT = env_count("CONTROL_ROOM_RECALL_TOOL_LIMIT", 8)
+RECALL_BYTE_BUDGET = env_count("CONTROL_ROOM_RECALL_BYTE_BUDGET", 8000)
 # Rough per-image token cost for the context-budget estimate (vision tokens).
 IMAGE_TOKEN_ESTIMATE = 1200
 # A turn that ran tools but got no closing answer from the model is disclosed
@@ -589,10 +595,12 @@ class SimpleChat:
     def set_memory_consent(self, scope, preset_id, body):
         """POST a per-card memory-consent decision.
 
-        ``decision`` is 'allow', 'deny', or null (forget / ask). Granting 'allow'
-        approves the current destination so future exchanges are queued, not
-        blocked. The choice is only remembered when ``remember`` is true; null
-        always clears any stored choice.
+        ``decision`` is 'allow', 'deny', or null (forget / ask). 'allow' approves
+        the current destination so future exchanges are queued, not blocked. The
+        choice is only remembered when ``remember`` is true; null always clears
+        any stored choice. The decision is the operator's recorded preference and
+        a notice, not a gate: with no memory-processing service it is still
+        recorded, and the destination is approved only when processing exists.
         """
         scope = self._scope(scope)
         self._card(preset_id)
@@ -606,10 +614,8 @@ class SimpleChat:
         remember = body.get("remember", False)
         if type(remember) is not bool:
             raise InputError("Choose whether to remember this choice.")
-        if decision == "allow":
-            processing = self._processing()
-            if processing is None:
-                raise InputError("Memory processing is unavailable for this mind.")
+        processing = self._processing()
+        if decision == "allow" and processing is not None:
             processing.approve(scope)
         with self._db(scope) as db:
             if decision is None:
@@ -617,7 +623,6 @@ class SimpleChat:
                            (scope, preset_id))
             elif remember:
                 key = None
-                processing = self._processing()
                 if processing is not None:
                     key = self._consent_from_settings(processing.settings(scope)).get("key")
                 db.execute(
@@ -629,29 +634,36 @@ class SimpleChat:
 
     @staticmethod
     def _split_attachments(files):
-        """Split attached files into (text_files, images).
+        """Split attached files into (text_files, images, notes).
 
         An image is an entry whose ``mime`` starts with ``image/`` and that
         carries base64 ``data``; it is returned as ``(mime, base64)`` to be sent
         to the model as a vision content part. Everything else stays a
-        text/document file, handled by ``_file_context``.
+        text/document file, handled by ``_file_context``. An image over the
+        per-image size budget, or beyond the per-turn count, is dropped and named
+        in ``notes`` so the omission is reported, never silent.
         """
         if files is None:
-            return [], []
+            return [], [], []
         if not isinstance(files, list):
             raise InputError("Attached files must be a list.")
-        text_files, images = [], []
+        text_files, images, notes = [], [], []
         for entry in files:
             if not isinstance(entry, dict):
                 raise InputError("Each attached file must have a name and its text.")
             mime = str(entry.get("mime") or "")
             data = entry.get("data")
             if mime.startswith("image/") and isinstance(data, str) and data:
-                if len(data) <= MAX_IMAGE_BASE64:
+                name = entry.get("name") or mime
+                if len(data) > MAX_IMAGE_BASE64:
+                    notes.append(f"[omitted — {name} exceeds the per-image size budget]")
+                elif len(images) >= MAX_IMAGE_ATTACHMENTS:
+                    notes.append(f"[omitted — {name}: at most {MAX_IMAGE_ATTACHMENTS} images ride one turn]")
+                else:
                     images.append((mime, data))
             else:
                 text_files.append(entry)
-        return text_files, images[:MAX_IMAGE_ATTACHMENTS]
+        return text_files, images, notes
 
     @staticmethod
     def _file_context(files):
@@ -702,7 +714,7 @@ class SimpleChat:
                         total += IMAGE_TOKEN_ESTIMATE * CHARS_PER_TOKEN
         return total // CHARS_PER_TOKEN
 
-    def _compact(self, base_url, model, api_key, summary, recent, extra_headers=None, max_tokens=None):
+    def _compact(self, base_url, model, api_key, summary, recent, extra_headers=None, max_tokens=None, **effort_options):
         """Fold all but the last keep_recent turns into the running summary."""
         fold = recent[: max(0, len(recent) - self.keep_recent)]
         if not fold:
@@ -716,7 +728,7 @@ class SimpleChat:
         answer = chat_completion(
             base_url, model, api_key,
             [{"role": "system", "content": SUMMARY_SYSTEM}, {"role": "user", "content": "\n\n".join(transcript)}],
-            extra_headers=extra_headers, max_tokens=max_tokens,
+            extra_headers=extra_headers, max_tokens=max_tokens, **effort_options,
         )
         return answer.strip(), fold[-1]["seq"]
 
@@ -742,7 +754,8 @@ class SimpleChat:
             return "That tool is unavailable."
         query = arguments.get("query") or ""
         try:
-            entries = recent() if recent and not query else self.library.memories(scope, query, limit=8)
+            entries = (recent() if recent and not query
+                       else self.library.memories(scope, query, limit=RECALL_TOOL_LIMIT))
         except Exception:  # noqa: BLE001 - an unreadable store is not an empty store
             # No receipt came back, so this must never read as "no matches".
             return json.dumps({"status": "unavailable", "unverified": True, "note": (
@@ -755,7 +768,7 @@ class SimpleChat:
         kept, used = [], 0
         for item in found:
             size = len(json.dumps(item, ensure_ascii=False))
-            if used + size > 8000:
+            if used + size > RECALL_BYTE_BUDGET:
                 break
             kept.append(item)
             used += size + 1
@@ -951,6 +964,10 @@ class SimpleChat:
         if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1:
             max_tokens = None
         compact_tokens = 3 * context_window // 4 if context_window is not None else self.compact_tokens
+        evidence = {"configuredEffort": preset.get("effort"), "transmittedEffort": None,
+                    "acknowledgedEffort": None, "effectiveEffort": "unknown"}
+        effort_options = ({"effort": preset["effort"], "observed": evidence}
+                          if preset.get("effort") is not None else {})
         plan_card = preset.get("provider") == "chatgpt-plan"
         account = None
         if plan_card:
@@ -985,7 +1002,7 @@ class SimpleChat:
                 name, arguments if isinstance(arguments, dict) else {})
 
         files = data.get("files")
-        text_files, images = self._split_attachments(files)
+        text_files, images, notices = self._split_attachments(files)
         # A text-only model gets no vision parts; the withheld image is announced in
         # the response, so an attachment is never silently discarded.
         withheld = bool(images) and not reads_images
@@ -1093,7 +1110,7 @@ class SimpleChat:
             folded_to = None
             if not plan_card and self._estimate_tokens(preview) > compact_tokens and len(recent) > self.keep_recent:
                 summary, folded_to = self._compact(base_url, model, api_key, summary, recent,
-                                                   extra_headers=route_headers, max_tokens=max_tokens)
+                                                   extra_headers=route_headers, max_tokens=max_tokens, **effort_options)
                 if folded_to is not None:
                     recent = [t for t in recent if t["seq"] > folded_to]
 
@@ -1125,8 +1142,8 @@ class SimpleChat:
                     options["content"] = [{"type": "input_text", "text": question + ("\n\n" + file_block if file_block else "")}]
                     options["content"].extend({"type": "input_image", "image_url": f"data:{mime};base64,{encoded}",
                                                "detail": "auto"} for mime, encoded in images)
-                answer, _, _ = self.plan.ask(model, question, [], history=recent, token=api_key,
-                                             account=account, identity=identity, **options)
+                answer, _, actual = self.plan.ask(model, question, [], history=recent, token=api_key,
+                                                  account=account, identity=identity, **options, **effort_options)
             else:
                 tools = []
                 if endpoint_recall:
@@ -1139,7 +1156,7 @@ class SimpleChat:
                 receipts: list = []  # (outcome, tool name, receipt) per call this turn
                 for _ in range(5):
                     message = chat_completion_message(base_url, model, api_key, work, tools=tools,
-                                                      extra_headers=route_headers, max_tokens=max_tokens)
+                                                      extra_headers=route_headers, max_tokens=max_tokens, **effort_options)
                     calls = message.get("tool_calls") or []
                     if not calls:
                         answer = message.get("content") or ""
@@ -1168,7 +1185,7 @@ class SimpleChat:
                         "Tool use has ended. Give your final answer to the original question now, "
                         "using only available evidence. Explain any gaps. Do not emit tool calls or XML.")}])
                     response = chat_completion_message(base_url, model, api_key, final, tools=None,
-                                                       extra_headers=route_headers, max_tokens=max_tokens)
+                                                       extra_headers=route_headers, max_tokens=max_tokens, **effort_options)
                     answer = response.get("content") or ""
                     if response.get("tool_calls") or not answer.strip() or answer.lstrip().startswith("<tool_call>"):
                         # Tool use is over: a call the model asks for here is never
@@ -1236,14 +1253,18 @@ class SimpleChat:
         # processing pipeline). Only when this conversation's session remember
         # toggle is on. Best-effort — a memory-write failure must never break the
         # chat reply.
-        captured = self._record_memory(scope, preset, question, answer, thread=thread,
+        if plan_card and actual and actual.get("effort"):
+            evidence["acknowledgedEffort"] = actual["effort"]
+        captured = self._record_memory(scope, preset, question, answer, thread=thread, evidence=evidence,
                                        model=model, memory_events=recalled) if remember else None
-        response = {"memoryWarning": bool(native and not captured), "reply": answer, "turns": turns,
+        response = {"reasoning": evidence, "memoryWarning": bool(native and not captured), "reply": answer, "turns": turns,
                     "sources": sources, "webActivity": events, "conversationId": thread}
         if withheld:
-            response["attachmentNotice"] = (
+            notices.append(
                 "The attached image was not sent to this model, which is set to text only. "
                 "Set image support for it under Settings → OpenAI-compatible providers.")
+        if notices:
+            response["attachmentNotice"] = " ".join(notices)
         if using_uid:
             response["conversationUid"] = thread
         return response
@@ -1254,7 +1275,7 @@ class SimpleChat:
         from one card lands in the one chat rather than spawning new ones."""
         return hashlib.md5(("card-chat:" + preset_id).encode()).hexdigest()
 
-    def _record_memory(self, scope, preset, question, answer, *, thread=None, model=None, memory_events=None):
+    def _record_memory(self, scope, preset, question, answer, *, thread=None, model=None, memory_events=None, evidence=None):
         if self.conversations is None or not answer:
             return
         try:
@@ -1262,7 +1283,7 @@ class SimpleChat:
             title = (preset.get("name") or "Card chat").strip() or "Card chat"
             return self.conversations.record_exchange(
                 scope, chat_id, question, answer, title=title,
-                provenance=self._chat_provenance(scope, preset, model, thread),
+                provenance={**self._chat_provenance(scope, preset, model, thread), **(evidence or {})},
                 memory_events=memory_events,
             )
         except Exception:  # noqa: BLE001 - memory persistence is best-effort
@@ -1288,10 +1309,18 @@ class SimpleChat:
                 model_provider = self.providers.label(preset["endpoint"])
             except Exception:  # noqa: BLE001 - a missing provider label stays unknown
                 model_provider = None
+        # Sealing is voluntary and can change after this turn: record the card's
+        # state at execution time so a later reader can tell whether an evaluation
+        # may be stale. A card projection without the field leaves the state
+        # unknown rather than guessing.
+        sealed = None
+        if "sealedAt" in preset:
+            sealed = bool(preset["sealedAt"])
         return {
             "origin": "chat",
             "identity": identity,
             "core": preset.get("name"),
+            "coreSealed": sealed,
             "runtime": "card-chat",
             "runtimeName": preset.get("name"),
             "provider": provider,
@@ -1301,7 +1330,8 @@ class SimpleChat:
             "presetId": preset.get("id"),
             "corePreset": {
                 key: preset.get(key)
-                for key in ("id", "name", "runtimeId", "provider", "model", "effort")
+                for key in ("id", "name", "runtimeId", "provider", "model", "effort",
+                            "sealedAt", "sealOrigin")
             },
             "sessionId": thread,
         }

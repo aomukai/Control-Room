@@ -116,7 +116,49 @@ def _tunnel_identity(unit):
     return _digest([unit, sha256(stable).hexdigest()])
 
 
-def _chat_request(base_url, api_key, payload, extra_headers=None):
+MEMORY_SANDBOX_ENV = "CONTROL_ROOM_MEMORY_SANDBOX"
+
+
+def _memory_sandbox_enabled():
+    """Whether the OMP processing core is launched inside Bubblewrap.
+
+    Native execution means native execution: ``CONTROL_ROOM_MEMORY_SANDBOX=0``
+    runs the core directly, under the operator's own account, with the same
+    staged profile the confined launch binds. Anything else keeps the confined
+    launch, which is the shipped default.
+    """
+    return os.environ.get(MEMORY_SANDBOX_ENV, "").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _native_omp_argv(profile, binary, settings):
+    """Build the native (no bwrap) argv for the workspace-free OMP processing core.
+
+    ``/profile/...`` resources are staged into the private profile -- the same
+    files the confined launch binds read-only -- while the Workbench script and
+    its SDK ``node_modules`` are copied/symlinked beside each other so their bare
+    package imports resolve without a sandbox.
+    """
+    script = modules = None
+    for source, target in settings:
+        source = Path(source).resolve(strict=True)
+        if target.startswith("/profile/"):
+            destination = Path(profile) / Path(target).relative_to("/profile")
+            destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            shutil.copyfile(source, destination)
+        elif target.endswith("/node_modules"):
+            modules = source
+        elif target == "/runtime/omp_workbench.mjs":
+            script = source
+    if script is None:
+        raise ValueError("The OMP Workbench runtime is unavailable.")
+    staged = Path(profile) / "omp_workbench.mjs"
+    shutil.copyfile(script, staged)
+    if modules is not None:
+        (Path(profile) / "node_modules").symlink_to(modules, target_is_directory=True)
+    return [str(Path(binary).resolve(strict=True)), str(staged)]
+
+
+def _chat_request(base_url, api_key, payload, extra_headers=None, effort=None, observed=None):
     """POST one Chat Completions request and return the parsed response body.
 
     ``extra_headers`` carries the signed registry route of the turn, when the
@@ -125,6 +167,8 @@ def _chat_request(base_url, api_key, payload, extra_headers=None):
     """
     from assistant_provider import _NoRedirect
 
+    from reasoning_effort import chat_parameters
+    payload.update(chat_parameters(base_url, payload["model"], effort))
     headers = {"Content-Type": "application/json", "Accept": "application/json",
                "User-Agent": "Control-Room/1.0",
                "Authorization": f"Bearer {api_key}"}
@@ -141,6 +185,8 @@ def _chat_request(base_url, api_key, payload, extra_headers=None):
             timeout=60,
         )
         with response:
+            if observed is not None and effort is not None:
+                observed["transmittedEffort"] = effort
             raw = response.read(MAX_OUTPUT + 1)
     except HTTPError as error:
         error.close()
@@ -157,7 +203,7 @@ def _chat_request(base_url, api_key, payload, extra_headers=None):
         raise RuntimeError("The completion provider returned an unreadable response.") from None
 
 
-def chat_completion(base_url, model, api_key, messages, extra_headers=None, max_tokens=None):
+def chat_completion(base_url, model, api_key, messages, extra_headers=None, max_tokens=None, *, effort=None, observed=None):
     """POST one Chat Completions request and return the assistant text.
 
     Shared by memory processing (a single system+user exchange) and the plain
@@ -168,7 +214,7 @@ def chat_completion(base_url, model, api_key, messages, extra_headers=None, max_
     payload = {"model": model, "stream": False, "messages": messages}
     if max_tokens is not None:
         payload["max_tokens"] = max_tokens
-    body = _chat_request(base_url, api_key, payload, extra_headers=extra_headers)
+    body = _chat_request(base_url, api_key, payload, extra_headers=extra_headers, effort=effort, observed=observed)
     try:
         answer = body["choices"][0]["message"]["content"]
     except (ValueError, TypeError, KeyError, IndexError, AttributeError):
@@ -179,7 +225,7 @@ def chat_completion(base_url, model, api_key, messages, extra_headers=None, max_
 
 
 def chat_completion_message(base_url, model, api_key, messages, tools=None, extra_headers=None,
-                            max_tokens=None):
+                            max_tokens=None, *, effort=None, observed=None):
     """POST one request and return the raw assistant message dict.
 
     Used by the plain card chat's tool-calling loop so it can see ``tool_calls``
@@ -192,7 +238,7 @@ def chat_completion_message(base_url, model, api_key, messages, tools=None, extr
         payload["tool_choice"] = "auto"
     if max_tokens is not None:
         payload["max_tokens"] = max_tokens
-    body = _chat_request(base_url, api_key, payload, extra_headers=extra_headers)
+    body = _chat_request(base_url, api_key, payload, extra_headers=extra_headers, effort=effort, observed=observed)
     try:
         message = body["choices"][0]["message"]
     except (ValueError, TypeError, KeyError, IndexError, AttributeError):
@@ -217,6 +263,8 @@ class MemoryModels:
         if not isinstance(model, str) or not model.strip():
             raise ValueError("Choose a model for the OpenAI-compatible memory processing core.")
         base_url, api_key = self.providers.credentials(provider_id)
+        from reasoning_effort import chat_parameters
+        chat_parameters(base_url, model, chosen.get("effort"))
         name = self.providers.label(provider_id)
         key_hash = sha256(api_key.encode()).hexdigest()
         fingerprint = [base_url, model, key_hash]
@@ -232,7 +280,7 @@ class MemoryModels:
             account = self.auth.status().get("account")
             if not account or not account.get("planUsage"):
                 raise ValueError("Connect the processing host to a ChatGPT plan with usage sharing enabled.")
-            if not model or (runtime == "chatgpt-plan" and effort is not None):
+            if not model:
                 raise ValueError("Choose a supported ChatGPT plan model.")
             return ("plan", f"{model} · OpenAI (ChatGPT plan)", True, [account["id"]], None)
         if provider != "configured" or model is not None or effort is not None:
@@ -322,11 +370,13 @@ class MemoryModels:
 
     @staticmethod
     def _check(current, expected):
+        # Destination consent is recorded, not enforced: an unapproved (or never
+        # reviewed) destination is informational, so the exchange still runs. Only
+        # a genuine binding mismatch -- the exchange was prepared for a different
+        # core -- is refused.
         if isinstance(expected, dict):
             expected = expected.get("key") or expected.get("binding")
-        if (expected is not None and expected != current["key"]) or (
-            current["requiresConsent"] and expected is None
-        ):
+        if expected is not None and expected != current["key"]:
             raise ValueError("Review the memory processing destination before sending an exchange.")
 
     def execute(self, role, core_preset, payload, *, processing_host=None, expected_binding=None):
@@ -353,7 +403,7 @@ class MemoryModels:
 
         if route == "chat":
             base_url, model, api_key = options
-            return self._chat(base_url, model, api_key, system, text, max_tokens=max_tokens)
+            return self._chat(base_url, model, api_key, system, text, max_tokens=max_tokens, effort=chosen.get("effort"))
 
         token, account = self.auth.plan_credentials()
         if account != fingerprint[0]:
@@ -361,8 +411,8 @@ class MemoryModels:
         models = self.plan._models(token, account)
         model, effort = chosen["model"], chosen["effort"]
         match = next((item for item in models if item["id"] == model), None)
-        if match is None or (effort is not None and effort not in match.get("reasoningEfforts", ())):
-            raise ValueError("The selected processing model or reasoning effort is unavailable.")
+        if match is None:
+            raise ValueError("The selected processing model is unavailable.")
         return self._responses(model, effort, token, system, text, plan=True)
 
     def _responses(self, model, effort, token, system, text, *, endpoint=None, plan=False):
@@ -400,12 +450,12 @@ class MemoryModels:
             raise RuntimeError("The memory processing core returned credential material.")
         return _checked_answer(answer)
 
-    def _chat(self, base_url, model, api_key, system, text, max_tokens=None):
+    def _chat(self, base_url, model, api_key, system, text, max_tokens=None, effort=None):
         if api_key and (api_key in system or api_key in text):
             raise ValueError("The memory processing exchange contains credential material.")
         answer = chat_completion(base_url, model, api_key,
                                  [{"role": "system", "content": system}, {"role": "user", "content": text}],
-                                 max_tokens=max_tokens)
+                                 max_tokens=max_tokens, **({"effort": effort} if effort else {}))
         if api_key and api_key in answer:
             raise RuntimeError("The memory processing core returned credential material.")
         return _checked_answer(answer)
@@ -422,12 +472,21 @@ class MemoryModels:
         if _tunnel_identity(unit) != tunnel:
             raise ValueError("The model tunnel changed. Review its destination before continuing.")
         binary, sdk_env, mounts = sdk_launch(omp)
-        env = {"HOME": "/profile", "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", **sdk_env,
-               "CONTROL_ROOM_OMP_MODEL": model, "CONTROL_ROOM_OMP_PROVIDER": provider,
-               "CONTROL_ROOM_OMP_PROCESSING": "1"}
         with TemporaryDirectory(prefix="control-room-memory-model-") as profile:
-            args = sandbox_command(Path(profile), None, binary, "/agent", settings=[*config["settings"], *mounts])
-            server = ACPConnection([*args, "/runtime/omp_workbench.mjs"], env)
+            settings = [*config["settings"], *mounts]
+            if _memory_sandbox_enabled():
+                env = {"HOME": "/profile", "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", **sdk_env}
+                args = [*sandbox_command(Path(profile), None, binary, "/agent", settings=settings),
+                        "/runtime/omp_workbench.mjs"]
+            else:
+                # Native execution runs under the operator's own account and
+                # environment, so HOME is the real staged profile rather than the
+                # sandbox mount point.
+                env = {**os.environ, "HOME": profile, **sdk_env}
+                args = _native_omp_argv(profile, binary, settings)
+            env.update({"CONTROL_ROOM_OMP_MODEL": model, "CONTROL_ROOM_OMP_PROVIDER": provider,
+                        "CONTROL_ROOM_OMP_PROCESSING": "1"})
+            server = ACPConnection(args, env)
             try:
                 server.call("initialize", {"protocolVersion": 1}, _ignore_event)
                 session = server.call("session/new", {"cwd": "/workspace", "mcpServers": [],

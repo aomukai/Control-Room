@@ -95,14 +95,22 @@
     coreSelect.value = unavailable ? "" : preferred || cores[0]?.id || "";
   }
 
+  // A saved transcript this surface cannot append to — an agent or imported
+  // conversation, or a local-CLI thread — still continues, but in a fresh
+  // Control Room conversation with fresh context.
+  function conversationMode(chat, fallbackKind = "direct") {
+    const kind = chat?.kind || fallbackKind;
+    const lastCore = chat?.turns.findLast((turn) => turn.core)?.core;
+    const legacy = kind === "direct" && Boolean(lastCore && !lastCore.startsWith("chatgpt-plan:"));
+    return { kind, legacy, freshContext: kind !== "direct" || legacy };
+  }
+
   function renderControls(view) {
     const { state } = view;
     const pending = state.pending.has(state.selected);
     const chat = state.chats.get(state.selected);
-    const kind = chat?.kind || state.conversations.find(({ id }) => id === state.selected)?.kind || "direct";
-    const lastCore = chat?.turns.findLast((turn) => turn.core)?.core;
-    const legacy = kind === "direct" && Boolean(lastCore && !lastCore.startsWith("chatgpt-plan:"));
-    const readOnly = kind !== "direct" || legacy;
+    const { kind, legacy } = conversationMode(
+      chat, state.conversations.find(({ id }) => id === state.selected)?.kind);
     const planAvailable = state.cores.length > 0;
     const sending = confirmingSend || pending || Boolean(chat?.turns.some((turn) => turn.state === "running"));
     const captures = capturesIn(chat);
@@ -114,15 +122,15 @@
     message.disabled = !state.ready;
     message.readOnly = false;
     coreSelect.disabled = !state.ready || sending;
-    const notice = kind === "native" ? "Saved agent transcript. Continue the session in Agent chat."
-      : kind === "chatgpt-import" ? "Imported ChatGPT transcript."
-      : legacy ? "Saved local conversation. Start an Agent chat to use a local CLI."
+    const notice = kind === "native" ? "Saved agent transcript. Sending starts a new Control Room conversation with fresh context."
+      : kind === "chatgpt-import" ? "Imported ChatGPT transcript. Sending starts a new Control Room conversation with fresh context."
+      : legacy ? "Saved local conversation. Sending starts a new Control Room conversation with fresh context."
       : state.ready && !planAvailable ? "ChatGPT plan usage is required to send a message. Check the ChatGPT account settings."
       : "";
-    element("personal-chat-form").hidden = readOnly || !planAvailable;
+    element("personal-chat-form").hidden = !planAvailable;
     element("personal-chat-transcript").hidden = !notice;
     show("personal-chat-transcript", notice);
-    send.disabled = readOnly || !state.ready || !coreSelect.value || Boolean(view.loading);
+    send.disabled = !state.ready || !coreSelect.value || Boolean(view.loading);
     retry.hidden = !captures.some((entry) => entry.state === "failed");
     retry.disabled = Boolean(view.retrying);
     show("personal-chat-status", sending
@@ -459,7 +467,12 @@
     const signature = JSON.stringify([question, core, view.identityId, presetId]);
     const id = saved.attempt?.signature === signature ? saved.attempt.id : crypto.randomUUID().replaceAll("-", "");
     saved.attempt = { signature, id };
-    let chatId = originalId;
+    // A transcript this surface cannot append to (agent, imported, local-CLI)
+    // continues in a fresh conversation with fresh context.
+    const selected = state.chats.get(originalId) || state.conversations.find(({ id }) => id === originalId);
+    const { freshContext } = conversationMode(selected);
+    const placeholder = freshContext ? "" : originalId;
+    let chatId = placeholder;
     const operation = { id };
     state.pending.set(chatId, operation);
     clearPoll(view);
@@ -474,7 +487,7 @@
         state.conversations.unshift(created);
         state.drafts.set(chatId, saved);
         state.drafts.delete(originalId);
-        state.pending.delete(originalId);
+        state.pending.delete(placeholder);
         state.pending.set(chatId, operation);
         if (state.selected === originalId) {
           state.selected = chatId;

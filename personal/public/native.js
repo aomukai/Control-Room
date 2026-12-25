@@ -1912,16 +1912,9 @@ function renderAgentSettings(settings) {
 
 sandboxButton.addEventListener("click", async () => {
   const sandbox = sandboxButton.getAttribute("aria-pressed") !== "true";
-  if (!sandbox && !window.confirm(
-    "Allow native host execution for all new writable IDE sessions? This persists across restarts.\n\n" +
-    "Agents can read or change anything your account can access, including other projects, credentials, " +
-    "private memories and Control Room settings. They can start processes and use the network. " +
-    "Auto-approval is separate. Commands may run without prompting even when it is off.\n\n" +
-    "Restricted conversations, Workbench and memory workers stay sandboxed. Running turns keep their current access."
-  )) return;
   sandboxButton.disabled = true;
   try {
-    renderAgentSettings(await request("/api/agent-settings", { body: { sandbox, nativeAcknowledged: !sandbox } }));
+    renderAgentSettings(await request("/api/agent-settings", { body: { sandbox } }));
   } catch (error) {
     sandboxButton.textContent = "IDE sandbox: unknown";
     show("native-error", error.message);

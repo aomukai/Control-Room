@@ -2,16 +2,21 @@
 
 from contextlib import closing, contextmanager
 import json
+import os
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 from threading import Event
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from conversations import SCHEMA
+from dream_work import DreamWork
 from memories import InputError
-from memory_processing import MAX_CLAIMS, MAX_TOTAL_CLAIMS, MemoryProcessing, _claims, _outcomes
+from memory_processing import MAX_CLAIMS, MemoryProcessing, _claims, _outcomes
+from openai_provider import OpenAICompatible
 
 
 class FixtureConversations:
@@ -127,28 +132,42 @@ class MemoryProcessingTest(unittest.TestCase):
             rows = db.execute("SELECT role, body FROM outbox JOIN memory_derivations ON outbox.id=memory_derivations.outbox")
             return [tuple(row) for row in rows]
 
-    def test_approve_grants_consent_so_enqueue_is_queued_not_blocked(self):
+    def test_unapproved_destination_runs_and_approve_records_the_preference(self):
         card = self.presets.assigned
-        self.models.external.add(card)  # destination requires consent
+        self.models.external.add(card)  # destination would require consent
         self.configure()
         self.assertFalse(self.processing.settings(self.scope)["roles"]["writer"]["approved"])
         turn = self.enqueue()
-        self.assertEqual(self.state(turn), "queued")  # enqueue does not block on consent
+        self.assertEqual(self.state(turn), "queued")
         self.processing._job(self.scope)
-        self.assertEqual(self.state(turn), "blocked")  # without consent processing is blocked
+        # Consent is a recorded preference, not a gate: the exchange still runs.
+        self.assertEqual(self.state(turn), "ready")
+        self.assertEqual(self.models.calls, [("writer", card)])
 
         settings = self.processing.approve(self.scope)
         self.assertTrue(settings["roles"]["writer"]["approved"])
         self.assertEqual(settings["roles"]["writer"]["binding"], card)
         self.assertGreaterEqual(settings["revision"], 1)
-        # The previously blocked turn was requeued by approve() and now completes.
-        self.assertEqual(self.state(turn), "queued")
-        self.processing._job(self.scope)
-        self.assertEqual(self.state(turn), "ready")
 
         # A fresh enqueue after consent lands queued (not blocked).
         fresh = self.enqueue()
         self.assertEqual(self.state(fresh), "queued")
+
+    def test_configure_persists_a_matching_submitted_approval(self):
+        card = self.presets.assigned
+        self.models.external.add(card)
+        self.configure()
+        settings = self.configure(approvals={"writer": card})
+        self.assertTrue(settings["roles"]["writer"]["approved"])
+
+    def test_configure_quietly_drops_a_stale_submitted_approval(self):
+        card = self.presets.assigned
+        self.models.external.add(card)
+        self.configure()
+        # A submitted approval whose binding no longer matches is simply not
+        # persisted -- the save succeeds instead of refusing the destination.
+        settings = self.configure(approvals={"writer": uuid4().hex})
+        self.assertFalse(settings["roles"]["writer"]["approved"])
 
     def test_approve_is_idempotent_and_covers_reviewer(self):
         card = self.presets.assigned
@@ -207,19 +226,16 @@ class MemoryProcessingTest(unittest.TestCase):
         self.assertEqual(self.state(latest), "ready")
         self.assertEqual(self.models.calls, [("writer", new)])
 
+        # A card whose destination would require consent no longer gates: the
+        # pending exchange runs against its own binding.
         external = self.presets.assigned = uuid4().hex
         self.models.external.add(external)
         pending = self.enqueue()
         self.processing._job(self.scope)
-        self.assertEqual(self.state(pending), "blocked")
-        self.assertEqual(self.models.calls, [("writer", new)])
-        approval = self.processing.settings(self.scope)["roles"]["writer"]["binding"]
-        self.configure(approvals={"writer": approval})
-        self.processing._job(self.scope)  # Older exchange remains bound to its original card.
-        self.assertEqual(self.state(queued), "blocked")
-        self.processing._job(self.scope)
         self.assertEqual(self.state(pending), "ready")
         self.assertEqual(self.models.calls, [("writer", new), ("writer", external)])
+        self.processing._job(self.scope)  # Older exchange remains bound to its original card.
+        self.assertEqual(self.state(queued), "blocked")
         self.assertNotEqual(old, external)
 
     def test_writer_overflow_publishes_every_claim_across_reviewer_batches(self):
@@ -348,6 +364,113 @@ class MemoryProcessingTest(unittest.TestCase):
 
 
 
+class _DreamStore:
+    def __init__(self, connection):
+        self.db = connection
+
+    def recall(self, memory):
+        return memory
+
+
+class _DreamConversations:
+    """The audit pass is patched out, so the history connection only has to open."""
+
+    @contextmanager
+    def db(self, scope):
+        with closing(sqlite3.connect(":memory:")) as db, db:
+            db.row_factory = sqlite3.Row
+            yield db
+
+
+class _DreamLibrary:
+    def __init__(self, root, scope, store, plan, texts):
+        self.root = root
+        self._scope = scope
+        self._store = store
+        self._plan = plan
+        self._texts = texts
+
+    def personal_ai(self):
+        return {"id": self._scope}
+
+    @contextmanager
+    def open(self, scope):
+        yield self._store
+
+    def entry(self, store, reference):
+        return {"text": self._texts[reference]}
+
+    def state_path(self, scope, kind):
+        return self._plan
+
+
+class DreamWorkBudgetTest(unittest.TestCase):
+    """A configured dream budget changes what the semantic pass samples."""
+
+    def setUp(self):
+        self.directory = TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        self.scope = uuid4().hex
+        connection = sqlite3.connect(":memory:")
+        connection.execute("CREATE TABLE memories(id TEXT, cluster TEXT, added_time TEXT)")
+        self.ids = [uuid4().hex for _ in range(8)]
+        self.texts = {}
+        for i, key in enumerate(self.ids):
+            connection.execute("INSERT INTO memories VALUES (?,?,?)", (key, key, f"{i:04d}"))
+            self.texts[key] = f"memory {i}" * 2
+        library = _DreamLibrary(self.root, self.scope, _DreamStore(connection),
+                                self.root / "dream-plan.json", self.texts)
+        self.work = DreamWork(SimpleNamespace(library=library, conversations=_DreamConversations()))
+
+    def _sampled(self):
+        with patch("dream_work.audit", return_value={"unverified": [], "messageIssues": [],
+                                                     "verifiedMessages": [], "messageParts": []}), \
+                patch.object(DreamWork, "busy", return_value=False), \
+                patch.object(DreamWork, "resolve", return_value=("https://core.test/v1", "k", "m")), \
+                patch("dream_work.propose") as proposal:
+            proposal.return_value = ({"groups": []}, {})
+            self.work.run({"structural": False, "semantic": True, "associative": False, "cardId": "a" * 32},
+                          lambda: False)
+        return json.loads(proposal.call_args.args[-1].split("Data: ", 1)[1])
+
+    def test_configured_sample_count_changes_how_many_are_sent(self):
+        with patch.dict(os.environ, {"CONTROL_ROOM_DREAM_SEMANTIC_SAMPLES": "3"}):
+            self.assertEqual(len(self._sampled()), 3)
+        with patch.dict(os.environ, {"CONTROL_ROOM_DREAM_SEMANTIC_SAMPLES": "6"}):
+            self.assertEqual(len(self._sampled()), 6)
+
+    def test_configured_candidate_limit_bounds_the_scan(self):
+        with patch.dict(os.environ, {"CONTROL_ROOM_DREAM_SEMANTIC_CANDIDATES": "4",
+                                     "CONTROL_ROOM_DREAM_SEMANTIC_SAMPLES": "8"}):
+            self.assertEqual(len(self._sampled()), 4)
+
+    def test_configured_character_cap_skips_long_entries(self):
+        self.texts[self.ids[0]] = "x" * 400
+        with patch.dict(os.environ, {"CONTROL_ROOM_DREAM_SEMANTIC_CHARS": "100",
+                                     "CONTROL_ROOM_DREAM_SEMANTIC_SAMPLES": "8"}):
+            sampled = self._sampled()
+        self.assertNotIn(self.ids[0], sampled)
+        self.assertEqual(len(sampled), 7)
+
+
+class DreamWorkResolveTest(unittest.TestCase):
+    def test_a_card_with_no_remembered_destination_still_resolves(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        store = OpenAICompatible(Path(directory.name))
+        provider_id = store.configure({"name": "Local", "baseUrl": "https://openrouter.ai/api/v1",
+                                       "apiKey": "sk-test"})["id"]
+        card = {"id": uuid4().hex, "endpoint": provider_id, "model": "m1", "cli": "oh-my-pi"}
+        agents = Mock()
+        agents.card_runtime.side_effect = AssertionError("resolve must not require remembered access")
+        server = SimpleNamespace(presets=SimpleNamespace(get=lambda _: card),
+                                 openai_providers=store, agents=agents)
+        endpoint, key, model = DreamWork(server).resolve(card["id"])
+        self.assertEqual((endpoint, key, model), ("https://openrouter.ai/api/v1", "sk-test", "m1"))
+        agents.card_runtime.assert_not_called()
+
+
 class ClaimsTest(unittest.TestCase):
     EXCHANGE = {"user": "u", "assistant": "a"}
 
@@ -355,9 +478,12 @@ class ClaimsTest(unittest.TestCase):
         result = {"claims": [{"role": "assistant", "text": f"note {i}"} for i in range(MAX_CLAIMS + 40)]}
         self.assertEqual(len(_claims(result, self.EXCHANGE)), MAX_CLAIMS + 40)
 
-    def test_caps_runaway_writer_output_at_the_safety_ceiling(self):
-        result = {"claims": [{"role": "user", "text": f"note {i}"} for i in range(MAX_TOTAL_CLAIMS + 100)]}
-        self.assertEqual(len(_claims(result, self.EXCHANGE)), MAX_TOTAL_CLAIMS)
+    def test_preserves_writer_output_past_the_old_ceiling(self):
+        # The reviewer paginates publication, so a writer's overflow is batched,
+        # never silently sliced away.
+        total = MAX_CLAIMS * 8 + 100
+        result = {"claims": [{"role": "user", "text": f"note {i}"} for i in range(total)]}
+        self.assertEqual(len(_claims(result, self.EXCHANGE)), total)
 
     def test_accepts_a_full_cap(self):
         result = {"claims": [{"role": "user", "text": f"note {i}"} for i in range(MAX_CLAIMS)]}

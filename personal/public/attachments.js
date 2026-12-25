@@ -8,9 +8,25 @@
 // uploaded to the loopback host, which returns an on-disk path the agent can
 // open when it lives inside a granted workspace.
 (() => {
-  const MAX_UPLOAD_BYTES = 3 * 1024 * 1024;        // hard per-file cap (server enforces the same)
-  const MAX_INLINE_IMAGE_BYTES = 2 * 1024 * 1024;  // images larger than this are downscaled to fit
-  const MAX_IMAGE_EDGE = 2048;                     // long-edge target when downscaling
+  // The client's own soft caps, kept in step with the host's limits so an
+  // oversized file is flagged before the round-trip. The host still enforces its
+  // own hard limit. Align these with a changed host by setting
+  // `window.CONTROL_ROOM_ATTACHMENT_LIMITS = { maxUploadBytes, maxInlineImageBytes }`
+  // or by passing `limits` to create().
+  const DEFAULT_UPLOAD_BYTES = 3 * 1024 * 1024;       // per-file cap the host also enforces
+  const DEFAULT_INLINE_IMAGE_BYTES = 2 * 1024 * 1024; // images above this are inlined at reduced size
+  const MAX_IMAGE_EDGE = 2048;                        // long-edge target when downscaling
+
+  function attachmentLimits(overrides) {
+    const configured = window.CONTROL_ROOM_ATTACHMENT_LIMITS || {};
+    const positive = (value) => (typeof value === "number" && value > 0 ? value : 0);
+    return {
+      uploadBytes: positive(overrides && overrides.maxUploadBytes)
+        || positive(configured.maxUploadBytes) || DEFAULT_UPLOAD_BYTES,
+      inlineImageBytes: positive(overrides && overrides.maxInlineImageBytes)
+        || positive(configured.maxInlineImageBytes) || DEFAULT_INLINE_IMAGE_BYTES,
+    };
+  }
 
   // Downscale an oversized image so it fits the inline budget. Returns the
   // original file when it already fits, when it is unusable on a canvas, or
@@ -86,9 +102,17 @@
     return TEXT_EXTS.has(ext);
   }
 
-  function create({ form, textarea, chips, picker, input }) {
-    const items = []; // { id, file, kind, url }
+  function create({ form, textarea, chips, picker, input, limits }) {
+    const caps = attachmentLimits(limits);
+    const items = []; // { id, file, kind, url, tooLarge, limit }
     let error = "";
+
+    // An oversized attachment is never discarded: it stays in the queue, visibly
+    // marked, and any send that still carries it is refused by name.
+    function oversizeMessage(flagged) {
+      const names = flagged.map((item) => `${item.file.name || "a file"} (${formatSize(item.file.size)})`).join(", ");
+      return `${names} exceeds the ${formatSize(caps.uploadBytes)} attachment limit. Remove it to send.`;
+    }
 
     function chip(item) {
       const node = document.createElement("span");
@@ -105,7 +129,10 @@
       name.textContent = item.file.name || (item.kind === "image" ? "pasted image" : "file");
       const size = document.createElement("span");
       size.className = "attachment-size";
-      size.textContent = formatSize(item.file.size);
+      size.textContent = item.tooLarge
+        ? `${formatSize(item.file.size)} \u00b7 over the ${formatSize(item.limit)} limit`
+        : formatSize(item.file.size);
+      if (item.tooLarge) node.classList.add("attachment-too-large");
       const remove = document.createElement("button");
       remove.type = "button";
       remove.className = "attachment-remove";
@@ -134,33 +161,38 @@
       error = "";
       for (const file of fileList || []) {
         if (!file || !file.size) continue;
-        if (file.size > MAX_UPLOAD_BYTES) {
-          error = `${file.name || "That file"} is too large (max ${formatSize(MAX_UPLOAD_BYTES)}).`;
-          continue;
-        }
         const kind = file.type.startsWith("image/") ? "image" : "file";
-        items.push({ id: crypto.randomUUID(), file, kind, url: kind === "image" ? URL.createObjectURL(file) : "" });
+        const tooLarge = file.size > caps.uploadBytes;
+        items.push({
+          id: crypto.randomUUID(), file, kind, tooLarge, limit: caps.uploadBytes,
+          url: kind === "image" && !tooLarge ? URL.createObjectURL(file) : "",
+        });
       }
       render();
     }
 
     async function resolve(workspaceId, batch = items.slice()) {
       if (!batch.length) return { note: "", error: "" };
+      const oversized = batch.filter((item) => item.tooLarge);
+      if (oversized.length) return { note: "", error: oversizeMessage(oversized) };
       const lines = [];
       try {
         for (const item of batch) {
-          const file = item.kind === "image" ? await fitImage(item.file, MAX_INLINE_IMAGE_BYTES) : item.file;
-          const base64 = await readBase64(file);
+          // The file is uploaded exactly as attached; only the inlined copy is
+          // bounded, so a large screenshot keeps its full pixels on disk.
           const uploaded = await request("/api/attachments", {
             body: {
-              name: file.name || "attachment",
-              mime: file.type || "application/octet-stream",
-              data: base64,
+              name: item.file.name || "attachment",
+              mime: item.file.type || "application/octet-stream",
+              data: await readBase64(item.file),
               workspaceId: workspaceId || null,
             },
           });
-          if (item.kind === "image" && file.size <= MAX_INLINE_IMAGE_BYTES) {
-            lines.push(`![${uploaded.name}](data:${uploaded.mime};base64,${base64})`);
+          if (item.kind === "image") {
+            const inline = await fitImage(item.file, caps.inlineImageBytes);
+            if (inline.size <= caps.inlineImageBytes) {
+              lines.push(`![${uploaded.name}](data:${inline.type || uploaded.mime};base64,${await readBase64(inline)})`);
+            }
           }
           lines.push(`- ${uploaded.name} (${uploaded.mime}, ${formatSize(uploaded.size)}): ${uploaded.path}`);
         }
@@ -182,9 +214,13 @@
     // sent as plain text; everything else (PDF/DOCX/binary) is sent as base64
     // so the server can try a document extractor and otherwise skip honestly.
     async function resolveFiles() {
+      const oversized = items.filter((item) => item.tooLarge);
+      if (oversized.length) return { files: [], error: oversizeMessage(oversized) };
       const files = [];
       for (const item of items) {
-        const file = item.kind === "image" ? await fitImage(item.file, MAX_INLINE_IMAGE_BYTES) : item.file;
+        // The simple-chat route extracts/injects the file server-side, so the
+        // file travels whole; there is no inline budget to fit here.
+        const file = item.file;
         const name = file.name || "attachment";
         const mime = file.type || "";
         try {

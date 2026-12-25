@@ -803,7 +803,40 @@
       : "No managed runtime files.";
     status("runtime-summary", note ? `${note} ${summary}` : summary);
     element("runtime-items").replaceChildren(...items.map(runtimeRow));
-    element("runtime-delete").disabled = true;
+    refreshRuntimeDelete();
+  }
+
+  // The server re-derives an item's lifecycle itself, so the panel only offers
+  // the ones it already marks deletable; the button follows the selection.
+  function refreshRuntimeDelete() {
+    const boxes = Array.from(element("runtime-items").querySelectorAll("input[type=checkbox]"))
+      .filter((box) => box.checked && !box.disabled);
+    const button = element("runtime-delete");
+    button.disabled = boxes.length === 0;
+    button.textContent = boxes.length
+      ? `Clean up ${boxes.length} ${boxes.length === 1 ? "item" : "items"}`
+      : "Clean up inactive items";
+    return boxes.map((box) => box.value);
+  }
+
+  async function cleanupRuntime(button) {
+    const ids = refreshRuntimeDelete();
+    if (!ids.length) return;
+    const plural = ids.length === 1 ? "item" : "items";
+    if (!window.confirm(`Delete ${ids.length} inactive runtime ${plural}? This cannot be undone.`)) return;
+    button.disabled = true;
+    clear("runtime-error");
+    try {
+      const result = await request("/api/storage/runtime", { method: "DELETE", body: { ids, confirm: true } });
+      const removed = (result && result.removed) || [];
+      await loadRuntime();
+      status("runtime-summary",
+        `Removed ${removed.length} inactive ${removed.length === 1 ? "item" : "items"}.`);
+    } catch (error) {
+      status("runtime-error", error.message, true);
+    } finally {
+      refreshRuntimeDelete();
+    }
   }
 
   function runtimeRow(item) {
@@ -813,7 +846,8 @@
     const box = document.createElement("input");
     box.type = "checkbox";
     box.value = item.id;
-    box.disabled = true;
+    box.disabled = !item.deletable;
+    box.addEventListener("change", refreshRuntimeDelete);
     label.append(box, document.createTextNode(item.id));
     entry.append(label);
     const notes = [stateLabels[item.state] || item.state, amount(item.bytes)];
@@ -984,6 +1018,7 @@
   element("backup-now").addEventListener("click", (event) => void backupAll(event.currentTarget));
 
   element("runtime-reload").addEventListener("click", () => void loadRuntime());
+  element("runtime-delete").addEventListener("click", (event) => void cleanupRuntime(event.currentTarget));
   document.addEventListener("mode-change", () => {
     if (!element("settings-view").hidden) void (selected === "runtime" ? loadRuntime() : loadStorage());
   });

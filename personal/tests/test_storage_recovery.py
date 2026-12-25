@@ -85,8 +85,8 @@ class Recovery(unittest.TestCase):
         self.lib.root.rename(self.base / "offline")
         fresh = Library(self.base / "fresh", SOURCE)
         with self.assertRaises(InputError):
-            fresh.restore_backup(self.scope, archive, confirm=True)
-        fresh.restore_backup(self.scope, archive, digest=row["sha256"], confirm=True)
+            fresh.restore_backup(self.scope, archive, digest="0" * 64, confirm=True)
+        fresh.restore_backup(self.scope, archive, confirm=True)
         fresh = Library(fresh.root, SOURCE)
         self.assertEqual(fresh.personal_ai()["identity"], identity)
         self.assertEqual(fresh.backup_index(), [])

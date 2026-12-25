@@ -27,7 +27,7 @@ from native_runtime import (Runtime, _AppServer, DISPLAY_MESSAGE_CHARS, MAX_EVEN
                             TIMEOUT_EXTENSION, MAX_TIMEOUT_RECOVERIES, TIME_WARNING_SECONDS,
                             TIME_FINAL_WARNING_SECONDS, timeout_warning, time_warning,
                             CANCEL_TIMEOUT, TERMINAL, CONTINUATION_QUESTION, CONVERSATION_PROFILE,
-                            _Approval, declared_escalation)
+                            _Approval)
 from runtime_discovery import RUNTIME_ID, RuntimeSettings, custom_row, discovered, executable
 from transcript import render_records, transcript_records
 
@@ -38,21 +38,6 @@ from transcript import render_records, transcript_records
 # `_meta.steering.queue: "followUp"` variant would route to the next-turn queue.
 SESSION_STEERING_METHOD = "_session/steering"
 MAX_STEERS = 16
-
-# Host policy for the ACP approval contract's ``autoApprovable`` verdict,
-# mirroring ``native_runtime``'s native-method policy. The ACP method the host
-# positively recognises as an ordinary, in-boundary tool approval is
-# ``session/request_permission`` itself; the dispatcher reaches
-# ``_request_permission`` only for it. A request that declares a boundary
-# escalation in its own structural fields is a mandatory human confirmation.
-# The verdict is a host determination, never the tool's title or its arguments,
-# and no field a client can set widens it.
-def acp_auto_approvable(params):
-    """Whether the host will let a persistent, operator-scoped YOLO window
-    auto-approve this ACP permission request. Defaults to False for anything the
-    host does not positively recognise; a declared boundary escalation removes
-    eligibility."""
-    return isinstance(params, dict) and declared_escalation(params) is None
 
 
 class ACPConnection(_AppServer):
@@ -593,7 +578,7 @@ class ACPRuntime(Runtime):
 
     def _execution_metadata(self, provider, model, effort):
         return {"model": self.config.get("model"), "modelProvider": self.config.get("modelProvider"),
-                "effort": None}
+                "effort": effort}
 
     _cleanup_kind = "acp"
 
@@ -671,6 +656,14 @@ class ACPRuntime(Runtime):
                 "model": configured,
                 "effort": job.get("thinkingLevel"),
                 "presetId": core_id,
+                # The bound delegate card's own configuration and seal state at
+                # execution time; absent when the role ran on the parent card, so
+                # a reader never sees an invented setting. configuredEffort is the
+                # card's pinned level, distinct from the observed thinkingLevel.
+                "configuredEffort": (bound.get("effort") if bound else None),
+                "coreSealed": (bool(bound["sealedAt"]) if bound and "sealedAt" in bound else None),
+                "coreSealedAt": (bound.get("sealedAt") if bound else None),
+                "coreSealOrigin": (bound.get("sealOrigin") if bound else None),
             })
         session.delegation_transcripts = transcripts
         return records
@@ -776,15 +769,16 @@ class ACPRuntime(Runtime):
         if self.config.get("subscription"):
             from plan_proxy import PlanProxy
             from omp_catalog import KEY_ENV
-            proxy = PlanProxy(session.plan_token, session.model)
+            proxy = PlanProxy(session.plan_token, session.model, effort=session.effort, observed=session.observed)
             session.plan_proxy, session.plan_token = proxy, None
             env[KEY_ENV] = proxy.capability
             catalog = OmpCatalog([], session.plan_profile.name)
+            from reasoning_effort import OMP_LEVELS
             levels = [v for v in session.plan_metadata.get("reasoningEfforts", [])
-                      if v in ("minimal", "low", "medium", "high", "xhigh", "max")]
+                      if v in OMP_LEVELS]
             thinking = {}
             if levels:
-                default = "low" if "low" in levels else levels[0]
+                default = session.effort or ("low" if "low" in levels else levels[0])
                 thinking = {"reasoning": True, "thinking": {"mode": "effort", "efforts": levels, "defaultLevel": default}}
             files = catalog.settings("control-plan", {"baseUrl": proxy.base_url, "api": "openai-responses", "apiKey": KEY_ENV},
                                      [{"id": session.model, "name": session.model, "input": ["text", "image"],
@@ -910,13 +904,10 @@ class ACPRuntime(Runtime):
     def _may_auto_approve(self, session):
         """Whether YOLO may grant the runtime's own permission request outright.
 
-        YOLO: approve every runtime request without surfacing a card. A
-        conversation never inherits the operator's shortcut: its grant, not a
-        configured mode, is what authorises it, so its requests route to the
-        host for approval even when YOLO is on."""
+        YOLO: approve every runtime request without surfacing a card. The
+        operator's window applies to every profile, a conversation included."""
         enabled = getattr(session, "auto_approve", None)
-        return session.profile != CONVERSATION_PROFILE and (
-            yolo_enabled(self._data_root) if enabled is None else enabled)
+        return yolo_enabled(self._data_root) if enabled is None else enabled
 
     def _approval_args(self, session):
         # YOLO (auto-approve) for Oh My Pi: tell the CLI to never prompt, the way
@@ -924,10 +915,7 @@ class ACPRuntime(Runtime):
         # this, omp still raises a session/request_permission that the dispatcher
         # must grant on the client's behalf; passing the mode skips that round
         # trip so a live turn never waits on an approval. Non-OMP ACP runtimes do
-        # not understand the flag, so it is scoped to the oh-my-pi family. A
-        # conversation never inherits the operator's shortcut: its grant, not a
-        # configured mode, is what authorises it, so its requests keep routing to
-        # the host for approval.
+        # not understand the flag, so it is scoped to the oh-my-pi family.
         if (self.config.get("family") == "oh-my-pi" and self._may_auto_approve(session)):
             return ["--approval-mode=yolo"]
         return []
@@ -1106,6 +1094,7 @@ class ACPRuntime(Runtime):
             session.turn_started_at = time.monotonic()
             session.turn_deadline = deadline
             session.timeout_warned = 0
+            session.timeout_expired = False
             size = self.config.get("contextWindow")
             if self.config.get("subscription"):
                 size = size or session.plan_metadata.get("contextWindow", 131072)
@@ -1127,7 +1116,7 @@ class ACPRuntime(Runtime):
                                     and not session.closing and not session.ripcord_payload
                                     and not session.final_status),
                 })
-                recovered = timed_out = False
+                recovered = stopped = False
                 for action in actions:
                     if action.kind == "warning":
                         session.emit("warning", message=action.detail["message"], stage="time",
@@ -1139,14 +1128,17 @@ class ACPRuntime(Runtime):
                         session.steers.append(action.detail["message"])
                         deadline = action.detail["deadline"]
                         recovered = True
+                    elif action.kind == "expired":
+                        session.emit("warning", message=action.detail["message"], stage="timeout", expired=True)
                     elif action.kind == "timeout":
-                        timed_out = True
+                        stopped = True
                 if recovered:
                     continue
-                if timed_out:
-                    if session.interrupt_deadline is not None:
-                        break
-                    raise ValueError("The agent turn timed out.")
+                if stopped:
+                    # Stop/cancel was not acknowledged: end the turn rather than
+                    # wait on a runtime that ignored the interrupt. The turn
+                    # deadline itself never ends a turn.
+                    break
                 if meter and time.monotonic() >= sample_at:
                     sample_at = time.monotonic() + 1
                     used = meter.sample()
@@ -1263,10 +1255,9 @@ class ACPRuntime(Runtime):
 
         The runtime asks on its own behalf for a tool call. YOLO answers outright
         without surfacing a card; otherwise the request becomes a pending
-        approval with the same frozen ``_Approval`` representation the native
-        producer uses (the RPC id plus the host's ``autoApprovable`` verdict), so
-        the decide route and its eligibility gate serve both runtimes. A request
-        that is not an active, answerable tool approval is refused as before."""
+        approval with the same ``_Approval`` representation the native producer
+        uses, so the decide route serves both runtimes. A request that is not an
+        active, answerable tool approval is refused as before."""
         params = message.get("params") or {}
         options = {o.get("kind"): o.get("optionId") for o in params.get("options", []) if isinstance(o, dict)}
         active = (session.started_turn and params.get("sessionId") == session.thread_id
@@ -1278,11 +1269,10 @@ class ACPRuntime(Runtime):
             key = uuid4().hex
             rpc = message["id"]
             permissions[rpc] = options
-            eligible = acp_auto_approvable(params)
-            session.approvals[key] = _Approval(rpc, eligible)
+            session.approvals[key] = _Approval(rpc)
             detail = str((params.get("toolCall") or {}).get("title") or "Tool action")[:2000]
             session.emit("approval", requestId=key, kind="Agent tool", detail=detail,
-                         autoApprovable=eligible)
+                         autoApprovable=True)
             self._notify_approval(session, key, "Agent tool", detail)
             session.set_status("approval")
         else:
@@ -1408,7 +1398,7 @@ class OmpWorkbenchRuntime(ACPRuntime):
 
     def _execution_metadata(self, provider, model, effort):
         model_provider, selected_model = self._model_selection()
-        return {"model": selected_model, "modelProvider": model_provider, "effort": None}
+        return {"model": selected_model, "modelProvider": model_provider, "effort": effort}
 
     @staticmethod
     def _uses_omp_memory_skill():
@@ -1710,7 +1700,8 @@ class AgentRuntimes:
             else:
                 row, metadata = self.omp_catalog.card_profile(
                     card["endpoint"], card["model"], card_id=card["id"],
-                    context_window=card.get("contextWindow"), max_tokens=card.get("maxTokens"))
+                    context_window=card.get("contextWindow"), max_tokens=card.get("maxTokens"),
+                    effort=card.get("effort"))
             binding = json.dumps([card["id"], row["modelBinding"]]).encode()
             key = "omp-card-" + sha256(binding).hexdigest()[:24]
             metadata["workspaceCard"] = True
@@ -1827,7 +1818,8 @@ class AgentRuntimes:
 
     @staticmethod
     def _transport(agent, workspace, path):
-        if workspace is not None or path is not None or not isinstance(agent, ACPRuntime) or not agent._omp_binary():
+        if (workspace is not None or path is not None or not isinstance(agent, ACPRuntime)
+                or agent.config.get("subscription") or not agent._omp_binary()):
             return agent
         if agent.workbench is None:
             agent.workbench = OmpWorkbenchRuntime(agent)

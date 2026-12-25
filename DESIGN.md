@@ -29,8 +29,19 @@ is the product reference. This file records **what we are building and why**,
 
 - One installation = one named mind + one active memory store. Every read, turn,
   capture and recovery operation is bound to the active store.
-- Core cards are frozen configurations: changing a model setting means a clone or
-  a new card. Archive is a soft hide with provenance; cards are never hard-deleted.
+- Core cards are freely editable until sealed; **sealing is voluntary and
+  reversible** — unseal the card to edit it again, or clone it for an independent
+  editable copy — freezing every setting but the name so every later run and memory
+  stays at the sealed configuration. Archive is a soft hide
+  with provenance; cards are never hard-deleted. An unsealed card may change between
+  runs, so each execution records whether its card was sealed at that time — a
+  capability observation from an unsealed card may not describe the current one.
+  A card may pin a **reasoning effort** on any route that names a model (endpoint,
+  CLI or both); unset means the runtime's own default, and the host applies the chosen
+  level wherever the runtime can carry it and never replaces an explicit setting with
+  a default. An Oh My Pi card may also **delegate** individual roles to other sealed
+  cards; sealing freezes those bindings with everything else, and each delegate runs
+  at its own card's model, limits and effort.
 - **Production runs a pinned checkout, never a working tree.** The pin is the
   `stable` branch, checked out at `/home/aomukai/Control-Room-stable`; the systemd
   drop-in points `ExecStart` at that checkout's `run.sh`.

@@ -140,6 +140,29 @@ class ConfiguredAgentRuntimeTest(unittest.TestCase):
         self.assertEqual(plain_model["maxTokens"], DEFAULT_MODEL["maxTokens"])
         self.assertEqual(plain_metadata["contextWindow"], DEFAULT_MODEL["contextWindow"])
 
+    def test_a_pinned_card_effort_lands_as_the_model_thinking_default(self):
+        provider_id = self.providers.configure(
+            {"name": "Local Qwen", "baseUrl": "http://127.0.0.1:18081/v1",
+             "models": ["qwen4-35b"]})["id"]
+        catalog = OmpCatalog([], str(self.tmp), self.providers)
+        row, _ = catalog.card_profile(provider_id, "qwen4-35b", effort="medium")
+        model = json.loads(Path(row["settings"]["/profile/.omp/agent/models.yml"]).read_text())[
+            "providers"][provider_id]["models"][0]
+        # Oh My Pi's own catalog shape: reasoning plus thinking.mode=effort, with the
+        # operator's level as defaultLevel and the runtime's vocabulary as efforts.
+        self.assertTrue(model["reasoning"])
+        self.assertEqual(model["thinking"]["mode"], "effort")
+        self.assertEqual(model["thinking"]["defaultLevel"], "medium")
+        self.assertIn("minimal", model["thinking"]["efforts"])
+        # Oh My Pi's schema has no "none": listing it rejects the whole models.yml.
+        self.assertNotIn("none", model["thinking"]["efforts"])
+        # A card with no pinned effort leaves the runtime's own default in charge.
+        plain, _ = catalog.card_profile(provider_id, "qwen4-35b")
+        plain_model = json.loads(Path(plain["settings"]["/profile/.omp/agent/models.yml"]).read_text())[
+            "providers"][provider_id]["models"][0]
+        self.assertNotIn("thinking", plain_model)
+        self.assertNotIn("reasoning", plain_model)
+
     def test_delegation_binding_limits_override_delegate_model_defaults(self):
         main_id = self.providers.configure(
             {"name": "Local Qwen", "baseUrl": "http://127.0.0.1:18081/v1",
@@ -158,6 +181,32 @@ class ConfiguredAgentRuntimeTest(unittest.TestCase):
         delegate = document["providers"]["card-" + delegate_id]["models"][0]
         self.assertEqual((delegate["contextWindow"], delegate["maxTokens"]), (32768, 1024))
         self.assertEqual(metadata["delegations"], bindings)
+
+    def test_a_delegate_runs_at_its_own_card_effort_and_limits(self):
+        main_id = self.providers.configure(
+            {"name": "Local Qwen", "baseUrl": "http://127.0.0.1:18081/v1",
+             "models": ["qwen4-35b"]})["id"]
+        sub_id = self.providers.configure(
+            {"name": "OpenRouter", "baseUrl": "https://openrouter.ai/api/v1",
+             "apiKey": "sk-or", "models": ["openai/gpt-5.2"]})["id"]
+        first, second = "d" * 32, "e" * 32
+        bindings = {"smol": {"endpoint": sub_id, "model": "openai/gpt-5.2", "effort": "high",
+                             "contextWindow": 65536, "maxTokens": 2048,
+                             "delegateId": first, "delegateName": "GPT-5.2 high"},
+                    "task": {"endpoint": sub_id, "model": "openai/gpt-5.2", "effort": "low",
+                             "delegateId": second, "delegateName": "GPT-5.2 low"}}
+        catalog = OmpCatalog([], str(self.tmp), self.providers,
+                             delegations=lambda card_id: bindings if card_id == "c" * 32 else {})
+        row, _ = catalog.card_profile(main_id, "qwen4-35b", card_id="c" * 32)
+        config = json.loads(Path(row["settings"]["/profile/.omp/agent/config.yml"]).read_text())
+        # Two delegates on one model at different efforts stay distinct by the
+        # selector's :level thinking suffix, and the parent's own roles are intact.
+        self.assertEqual(config["modelRoles"]["smol"], f"card-{first}/openai/gpt-5.2:high")
+        self.assertEqual(config["modelRoles"]["task"], f"card-{second}/openai/gpt-5.2:low")
+        self.assertEqual(config["modelRoles"]["default"], f"{main_id}/qwen4-35b")
+        document = json.loads(Path(row["settings"]["/profile/.omp/agent/models.yml"]).read_text())
+        smol = document["providers"]["card-" + first]["models"][0]
+        self.assertEqual((smol["contextWindow"], smol["maxTokens"]), (65536, 2048))
 
     def test_delegation_bindings_add_provider_and_override_only_their_role(self):
         import json

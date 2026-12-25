@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from memories import InputError
 from provider_templates import ProviderTemplates
@@ -50,6 +51,21 @@ class ProviderTemplatesTest(unittest.TestCase):
             self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
         document = json.loads(path.read_text())
         self.assertNotIn("apiKey", json.dumps(document))
+
+    def test_caps_are_configurable_and_keep_the_file_check(self):
+        from provider_templates import max_file, max_templates
+        with patch.dict(os.environ, {"CONTROL_ROOM_PROVIDER_TEMPLATES_MAX": "1"}):
+            self.assertEqual(max_templates(), 1)
+            self.store.create({"name": "One", "baseUrl": "https://one.example/v1"})
+            with self.assertRaises(InputError):
+                self.store.create({"name": "Two", "baseUrl": "https://two.example/v1"})
+        # The saved file's byte cap is configurable too; the owner-private check stays.
+        with patch.dict(os.environ, {"CONTROL_ROOM_PROVIDER_TEMPLATE_FILE_MAX": "1"}):
+            self.assertEqual(max_file(), 1)
+            with self.assertRaises(InputError):
+                ProviderTemplates(self.root)
+        with patch.dict(os.environ, {"CONTROL_ROOM_PROVIDER_TEMPLATES_MAX": "0"}):
+            self.assertEqual(max_templates(), 64)  # invalid values fall back
 
     def test_shipped_template_file_is_data_only(self):
         document = json.loads(Path(__file__).resolve().parents[1].joinpath("provider-templates.json").read_text())

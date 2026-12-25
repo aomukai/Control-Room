@@ -54,9 +54,7 @@ def read_settings(data_root):
         return dict(DEFAULTS)
     return {
         "yolo": data.get("yolo") is True,
-        "sandbox": not (type(data.get("version")) is int and data["version"] == 2
-                        and type(data.get("yolo")) is bool and data.get("sandbox") is False
-                        and data.get("nativeAcknowledged") is True),
+        "sandbox": data.get("sandbox") is not False,
     }
 
 
@@ -65,17 +63,15 @@ def yolo_enabled(data_root):
 
 
 def sandbox_enabled(data_root):
-    """Only explicitly acknowledged writable IDE turns may run natively."""
+    """Whether new writable IDE turns run confined (the operator's default)."""
     if data_root is None:
         return True
     return read_settings(data_root)["sandbox"] is True
 
 
-def write_settings(data_root, *, yolo=None, sandbox=None, nativeAcknowledged=False):
+def write_settings(data_root, *, yolo=None, sandbox=None):
     if any(type(flag) is not bool for flag in (yolo, sandbox) if flag is not None):
         raise ValueError("Expected boolean settings.")
-    if sandbox is False and nativeAcknowledged is not True:
-        raise ValueError("Acknowledge native host access before disabling sandboxing.")
     with _WRITE_LOCK:
         current = read_settings(data_root)
         return _save(data_root, current["yolo"] if yolo is None else yolo,
@@ -88,8 +84,7 @@ def _save(data_root, yolo, sandbox):
     fd, tmp = mkstemp(prefix=".agent-settings-", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as file:
-            json.dump({"version": 2, "yolo": yolo, "sandbox": sandbox,
-                       "nativeAcknowledged": not sandbox}, file, separators=(",", ":"))
+            json.dump({"yolo": yolo, "sandbox": sandbox}, file, separators=(",", ":"))
             file.flush()
             os.fsync(file.fileno())
         os.chmod(tmp, 0o600)

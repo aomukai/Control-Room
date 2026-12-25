@@ -1,13 +1,11 @@
 """The native approval auto-approval contract.
 
-The host determines, per native approval request, whether a persistent
-operator-scoped YOLO window (Mercury) may auto-approve it: the ``autoApprovable``
-boolean on the approval event. It defaults to false and is true only for an
-ordinary, in-boundary tool approval — keyed on the host-known approval method and
-the runtime's own boundary-escalation declarations, never on the request's prose
-or command text. The decide route then separates a manual operator decision from
-an automatic one, refusing the automatic path for anything the host did not mark
-eligible while leaving the manual path and existing clients unchanged.
+The operator's execution policy is authoritative: a persistent operator-scoped
+YOLO window (Mercury) may auto-approve any approval request the runtime raises,
+a boundary escalation (a wider workspace root, or network reach) included, so the
+``autoApprovable`` boolean on the approval event is always true. The decide route
+still separates a manual operator decision from an automatic one, leaving the
+manual path and existing clients unchanged.
 
 Run with PYTHONPATH=personal python3 -B -m unittest discover -s personal/tests.
 """
@@ -20,9 +18,7 @@ from unittest.mock import Mock
 from acp_runtime import ACPRuntime
 from host import NATIVE_ROUTE, Handler
 from memories import InputError
-from native_runtime import (
-    BOUNDARY_ESCALATIONS, CONVERSATION_PROFILE, auto_approvable,
-)
+from native_runtime import APPROVAL_DETAIL_CAP, CONVERSATION_PROFILE
 from tests.test_pending_decisions import RuntimeBase
 from yolo import write_settings
 
@@ -30,39 +26,10 @@ COMMAND = "item/commandExecution/requestApproval"
 FILE_CHANGE = "item/fileChange/requestApproval"
 
 
-class AutoApprovablePolicyTest(unittest.TestCase):
-    """The verdict is a pure function of host-known structure, not of any field a
-    model or client could set to claim its own request is safe."""
-
-    def test_an_ordinary_tool_approval_is_eligible(self):
-        self.assertTrue(auto_approvable(COMMAND, {"command": "ls -la", "cwd": "/workspace"}))
-        self.assertTrue(auto_approvable(FILE_CHANGE, {"reason": "apply patch"}))
-
-    def test_an_unknown_method_is_never_eligible(self):
-        for method in ("item/permissions/requestApproval", "", None):
-            self.assertFalse(auto_approvable(method, {}), method)
-
-    def test_a_malformed_request_is_never_eligible(self):
-        self.assertFalse(auto_approvable(COMMAND, None))
-        self.assertFalse(auto_approvable(COMMAND, "ls -la"))
-
-    def test_a_boundary_escalation_is_a_mandatory_human_confirmation(self):
-        escalations = {"grantRoot": "/etc",
-                       "networkApprovalContext": {"host": "example.com", "protocol": "https"}}
-        for field in BOUNDARY_ESCALATIONS:
-            self.assertFalse(auto_approvable(COMMAND, {"command": "x", field: escalations[field]}), field)
-
-    def test_an_empty_escalation_field_keeps_eligibility(self):
-        self.assertTrue(auto_approvable(COMMAND, {"command": "ls", "grantRoot": "",
-                                                  "networkApprovalContext": None}))
-
-    def test_command_text_that_reads_like_escalation_does_not_change_the_verdict(self):
-        self.assertTrue(auto_approvable(COMMAND, {"command": "rm -rf / --no-preserve-root"}))
-
-
 class ApprovalEventTest(RuntimeBase):
-    """The approval event carries the host's own verdict; a request that widens
-    the sandbox boundary is marked a mandatory human confirmation."""
+    """Every approval event carries the host's ``autoApprovable`` verdict, which
+    is uniformly true: a request that widens the sandbox boundary is eligible
+    too, because the operator's YOLO window is authoritative."""
 
     def request(self, turn, method=COMMAND, **params):
         self.runtime._request_approval(turn, SimpleNamespace(send=lambda message: None), 7, method, params)
@@ -77,35 +44,46 @@ class ApprovalEventTest(RuntimeBase):
         self.assertEqual(event["kind"], "command")
         self.assertIs(event["autoApprovable"], True)
 
-    def test_a_grant_root_request_is_not_auto_approvable(self):
+    def test_a_grant_root_request_is_auto_approvable_too(self):
         turn = self.session("2" * 32)
         self.request(turn, command="write into /tmp", cwd="/tmp", grantRoot="/tmp")
-        self.assertIs(self.approval(turn)["autoApprovable"], False)
+        self.assertIs(self.approval(turn)["autoApprovable"], True)
 
-    def test_a_network_request_is_not_auto_approvable(self):
+    def test_a_network_request_is_auto_approvable_too(self):
         turn = self.session("3" * 32)
         self.request(turn, command="curl https://example.com", cwd="/workspace",
                      networkApprovalContext={"host": "example.com", "protocol": "https"})
-        self.assertIs(self.approval(turn)["autoApprovable"], False)
+        self.assertIs(self.approval(turn)["autoApprovable"], True)
+
+    def test_a_request_that_names_no_detail_is_still_surfaced(self):
+        turn = self.session("4" * 32)
+        self.request(turn)
+        event = self.approval(turn)
+        self.assertEqual(event["kind"], "command")
+        self.assertIn("supplied no detail", event["detail"])
+        self.assertEqual(turn.status, "approval")
+
+    def test_an_oversized_detail_is_truncated_with_the_cap_named(self):
+        turn = self.session("5" * 32)
+        self.request(turn, command="x" * 5_000, cwd="/workspace")
+        event = self.approval(turn)
+        self.assertLess(len(event["detail"]), 5_000)
+        self.assertIn(f"truncated to {APPROVAL_DETAIL_CAP} characters", event["detail"])
+        self.assertEqual(turn.status, "approval")
 
 
 class DecideGateTest(RuntimeBase):
-    """The runtime refuses an automatic approval of a non-eligible request, keeps
-    it pending for a human, and never widens what a manual decision may approve."""
+    """The decide route separates a manual operator decision from an automatic
+    one; both may approve any pending request, because the operator's execution
+    policy is authoritative and the host no longer second-guesses eligibility."""
 
-    def pending(self, turn_id, *, auto=True, **params):
+    def pending(self, turn_id, **params):
         turn = self.session(turn_id)
-        if auto:
-            self.runtime._request_approval(turn, SimpleNamespace(send=lambda message: None), 7,
-                                           COMMAND, {"command": "ls", "cwd": "/workspace", **params})
-        else:
-            self.runtime._request_approval(turn, SimpleNamespace(send=lambda message: None), 7,
-                                           COMMAND, {"command": "write", "cwd": "/tmp",
-                                                     "grantRoot": "/tmp", **params})
-        request_id = next(iter(turn.approvals))
-        return turn, request_id
+        self.runtime._request_approval(turn, SimpleNamespace(send=lambda message: None), 7,
+                                       COMMAND, {"command": "ls", "cwd": "/workspace", **params})
+        return turn, next(iter(turn.approvals))
 
-    def test_an_eligible_request_is_auto_approved_and_recorded_as_such(self):
+    def test_an_automatic_approval_is_recorded_as_auto_approved(self):
         turn, request_id = self.pending("b" * 32)
         self.assertEqual(self.runtime.decide(self.scope, turn.id, request_id, "approve", approval="auto"),
                          {"status": "running"})
@@ -115,19 +93,17 @@ class DecideGateTest(RuntimeBase):
         self.assertTrue(any(event["type"] == "approvalResolved" and event["approval"] == "auto"
                             for event in turn.events))
 
-    def test_an_automatic_approval_of_a_mandatory_confirmation_is_refused_server_side(self):
-        turn, request_id = self.pending("c" * 32, auto=False)
-        with self.assertRaisesRegex(ValueError, "requires a human operator"):
-            self.runtime.decide(self.scope, turn.id, request_id, "approve", approval="auto")
-        # Refused before it was consumed: the request is still pending, and no
-        # approval was sent to the runtime.
-        self.assertEqual(turn.status, "approval")
-        self.assertIn(request_id, turn.approvals)
-        self.assertEqual(list(turn.decisions), [])
-        self.assertEqual(turn.capture_approvals, {})
+    def test_an_automatic_approval_of_a_boundary_escalation_is_allowed(self):
+        # A grantRoot (or network) request is no longer carved out of the YOLO
+        # window: the operator's policy is authoritative.
+        turn, request_id = self.pending("c" * 32, command="write into /tmp", cwd="/tmp", grantRoot="/tmp")
+        self.assertEqual(self.runtime.decide(self.scope, turn.id, request_id, "approve", approval="auto"),
+                         {"status": "running"})
+        self.assertEqual(turn.capture_approvals["auto-approved"], 1)
+        self.assertEqual(turn.decisions[-1], (7, "approve"))
 
     def test_a_manual_operator_decision_on_the_same_request_still_approves(self):
-        turn, request_id = self.pending("d" * 32, auto=False)
+        turn, request_id = self.pending("d" * 32, command="write into /tmp", cwd="/tmp", grantRoot="/tmp")
         self.assertEqual(self.runtime.decide(self.scope, turn.id, request_id, "approve"),
                          {"status": "running"})
         self.assertEqual(turn.capture_approvals["approved"], 1)
@@ -174,6 +150,17 @@ class DecideGateTest(RuntimeBase):
         self.assertEqual(sent, [{"id": 7, "result": {"decision": "approve"}}])
         self.assertEqual(turn.approvals, {})
 
+    def test_yolo_reaches_a_conversation_turn_without_a_card_too(self):
+        # The operator's window applies uniformly: a conversation turn is not
+        # carved out of it, its grant still bounds what the turn may execute.
+        write_settings(self.tmp.name, yolo=True)
+        sent = []
+        turn = self.session("8" * 32, profile=CONVERSATION_PROFILE)
+        self.runtime._request_approval(turn, SimpleNamespace(send=sent.append), 7, COMMAND,
+                                       {"command": "ls", "cwd": "/workspace"})
+        self.assertEqual(sent, [{"id": 7, "result": {"decision": "approve"}}])
+        self.assertEqual(turn.approvals, {})
+
 
 class _DecideRoute(RuntimeBase):
     """Drive the real POST decide route through the host ``Handler``."""
@@ -200,8 +187,8 @@ class _DecideRoute(RuntimeBase):
 
 
 class DecideRouteTest(_DecideRoute):
-    """The POST decide route: the source is forwarded, refused eligibility maps to
-    the boundary's 400, and the existing body shape still works."""
+    """The POST decide route: the source is forwarded, a boundary escalation is
+    auto-approvable too, and the existing body shape still works."""
 
     def pending(self, turn_id):
         turn = self.session(turn_id)
@@ -216,13 +203,12 @@ class DecideRouteTest(_DecideRoute):
         self.assertEqual(status, 200)
         self.assertEqual(payload, {"status": "running"})
 
-    def test_an_automatic_approval_of_a_non_eligible_request_is_a_400(self):
+    def test_an_automatic_approval_of_a_boundary_escalation_is_a_200(self):
         turn, request_id = self.pending("c" * 32)
         status, payload = self.route(self.runtime, turn.id,
                                      {"requestId": request_id, "decision": "approve", "approval": "auto"})
-        self.assertEqual(status, 400)
-        self.assertIn("requires a human operator", payload["error"])
-        self.assertIn(request_id, turn.approvals)
+        self.assertEqual((status, payload), (200, {"status": "running"}))
+        self.assertEqual(turn.capture_approvals["auto-approved"], 1)
 
     def test_the_existing_body_shape_still_decides(self):
         turn, request_id = self.pending("d" * 32)
@@ -279,7 +265,7 @@ class AcpApprovalTest(_DecideRoute):
         turn, _, permissions = self.permission("1" * 32)
         request_id = next(iter(turn.approvals))
         pending = turn.approvals[request_id]
-        self.assertEqual((pending.rpc_id, pending.auto_approvable), (7, True))
+        self.assertEqual(pending.rpc_id, 7)
         self.assertEqual(permissions, {7: {"allow_once": "allow", "reject_once": "reject"}})
         event = [e for e in turn.events if e["type"] == "approval"][-1]
         self.assertEqual(event["kind"], "Agent tool")
@@ -311,7 +297,7 @@ class AcpApprovalTest(_DecideRoute):
         self.assertEqual(server.sent, [{"id": 7, "result": {"outcome": {
             "outcome": "selected", "optionId": "reject"}}}])
 
-    def test_an_automatic_approval_of_an_acp_request_is_gated_and_recorded(self):
+    def test_an_automatic_approval_of_an_acp_request_is_recorded(self):
         turn, _, _ = self.permission("4" * 32)
         request_id = next(iter(turn.approvals))
         status, payload = self.route(self.runtime, turn.id,

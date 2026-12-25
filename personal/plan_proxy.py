@@ -121,6 +121,11 @@ class _Handler(BaseHTTPRequestHandler):
                 or payload.get("stream") is not True or not isinstance(payload.get("input"), list)
             ):
                 raise ValueError("Invalid selected model or streaming settings.")
+            if proxy.effort is not None:
+                reasoning = payload.setdefault("reasoning", {})
+                if not isinstance(reasoning, dict):
+                    raise ValueError("Invalid reasoning configuration.")
+                reasoning["effort"] = proxy.effort
             body = json.dumps(payload, ensure_ascii=True, allow_nan=False,
                               separators=(",", ":")).encode("ascii")
             if len(body) > MAX_BODY:
@@ -139,21 +144,17 @@ class _Handler(BaseHTTPRequestHandler):
         network = None
         stream_started = False
         try:
-            if not proxy._allowed():
-                self._error(403, "Memory access for this provider was disabled.")
-                return
             connection.connect()
             network = connection.sock
             if not proxy._track(network):
-                return
-            if not proxy._allowed():
-                self._error(403, "Memory access for this provider was disabled.")
                 return
             connection.request("POST", ROUTE, body, {
                 "Authorization": "Bearer " + proxy._token,
                 "Content-Type": "application/json", "Accept": "text/event-stream",
                 "User-Agent": "Control-Room/1.0", "originator": "Control Room",
             })
+            if proxy.effort is not None:
+                proxy.observed["transmittedEffort"] = proxy.effort
             with connection.getresponse() as response:
                 if response.status != 200:
                     self._remote_error(proxy, response)
@@ -183,6 +184,15 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             # No intermediate buffering. A slow consumer applies backpressure.
             # The token is absent from the forwarded request body and logs.
+            if line.startswith(b"data:") and b"response.completed" in line:
+                try:
+                    event = _json(line[5:].strip())
+                    if event.get("type") == "response.completed":
+                        value = event["response"]["reasoning"]["effort"]
+                        if isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", value):
+                            proxy.observed["acknowledgedEffort"] = value
+                except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                    pass
             self.wfile.write(line.replace(secret, b"[redacted]"))
             if line.startswith(b"data:") and b"response.failed" in line:
                 try:
@@ -235,7 +245,9 @@ class _Handler(BaseHTTPRequestHandler):
 class PlanProxy:
     """Give one native turn bounded Responses access without giving it the token."""
 
-    def __init__(self, access_token, model, *, permitted=None):
+    def __init__(self, access_token, model, *, effort=None, observed=None):
+        self.effort = effort
+        self.observed = observed if observed is not None else {}
         if (
             not isinstance(model, str) or not MODEL.fullmatch(model)
             or not isinstance(access_token, str) or not access_token or not access_token.isascii()
@@ -246,7 +258,6 @@ class PlanProxy:
         self.capability = secrets.token_urlsafe(32)
         self._header = ("Bearer " + self.capability).encode("ascii")
         self._token = access_token
-        self._permitted = permitted
         self._stopped = threading.Event()
         self._lock = threading.Lock()
         self._sockets = set()
@@ -275,12 +286,6 @@ class PlanProxy:
                 return False
             self._remaining -= 1
             return True
-
-    def _allowed(self):
-        try:
-            return self._permitted is None or bool(self._permitted())
-        except (OSError, RuntimeError, ValueError):
-            return False
 
     def _record_error(self, code):
         if isinstance(code, str) and SAFE_CODE.fullmatch(code) and self._token not in code:

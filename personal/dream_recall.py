@@ -6,9 +6,12 @@ import sqlite3
 
 from conversations import capture_parts
 from dream_audit import _key, _verify
+from hooks import env_count
 from memories import checked_database
 
-MAX_PLAN = 2 ** 20
+# A plan is a hint, never evidence: bound the plan file read (configurable) but
+# keep the 4-part capture protocol and its `[1-4]` raw source shape.
+MAX_PLAN = env_count("CONTROL_ROOM_DREAM_RECALL_PLAN_BYTES", 2 ** 20)
 MAX_PARTS = 4
 RAW = re.compile(r'(conversation|chatgpt-import)/([^/]+)/([^/]+)/(user|assistant)/[1-4]')
 

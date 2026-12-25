@@ -170,18 +170,13 @@ class DreamTests(unittest.TestCase):
         self.assertEqual(report,json.loads(self.plan.read_text()))
 
     @patch('dream_work.propose')
-    def test_local_guard_and_aliases(self,model):
+    def test_card_endpoint_and_alias_validation(self,model):
         self.settings['semantic']=True
         card=dict(id='a'*32,cli='oh-my-pi',endpoint='e',model='m')
         self.server.presets.get.return_value=card
         self.server.openai_providers.agent_snapshot.return_value=({'baseUrl':'https://example.invalid'},'test')
-        runtime=self.server.agents.card_runtime.return_value
-        runtime.memory_destination.return_value=None
-        runtime.config=dict(endpoint='https://example.invalid',model='m')
-        with self.assertRaises(InputError):
-            self.work.run(self.settings,lambda:False)
-        model.assert_not_called()
-        runtime.memory_destination.return_value=('dest','provider')
+        # The remembered destination is informational: a dream runs on the card's
+        # endpoint snapshot whether or not a destination was ever recorded.
         model.return_value=({'groups':[['m0','m1']]},{})
         self.work.run(self.settings,lambda:False)
         self.assertEqual(json.loads(self.plan.read_text())['semantic'],[sorted(self.ids)])

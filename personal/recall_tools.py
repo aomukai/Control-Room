@@ -9,7 +9,12 @@ import threading
 from typing import Any, Callable, Optional, cast
 
 from assistant_provider import memory_excerpts
+from hooks import env_count
 from memories import clean_text
+
+# How many memories one recall tool call returns; the excerpt shape carries the
+# truncation markers, so an over-long result is reported, never clipped silently.
+RECALL_PLAN_LIMIT = env_count("CONTROL_ROOM_RECALL_PLAN_LIMIT", 4)
 
 
 def _tool(name, description, field):
@@ -49,7 +54,8 @@ class RecallTools:
             query = arguments["query"]
             if query != "":
                 query = clean_text(query, label="Search query", max_bytes=1024)
-            matches = self.recent() if self.recent and not query else self.library.memories(self.scope, query, limit=4)
+            matches = (self.recent() if self.recent and not query
+                       else self.library.memories(self.scope, query, limit=RECALL_PLAN_LIMIT))
             self.on_recall([row["id"] for row in matches], name)
             return {"memories": memory_excerpts(matches)}
         if name == "inspect_memory" and set(arguments) == {"id"}:

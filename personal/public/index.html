@@ -317,7 +317,7 @@
                       <div class="settings-columns">
                       <section class="scope-panel" id="core-settings-content" aria-labelledby="core-preset-heading">
                         <h2 id="core-preset-heading">Core cards</h2>
-                        <p class="status">Core cards are sealed so runs and memories stay attributed to the model and settings that produced them. To change settings, clone a card. Archiving retires it from new runs while keeping its history.</p>
+                        <p class="status">Core cards stay editable until you seal them. Sealing freezes a card’s settings — endpoint, model, CLI, internet access, its limits and its delegations — so runs and memories stay attributed to the model and settings that produced it; afterwards only its name stays editable until you unseal the card, and cloning makes an independent editable copy. Archiving retires a card from new runs while keeping its history.</p>
                         <label for="core-preset-select">Active core</label>
                         <select id="core-preset-select">
                           <option value="">Manual selection</option>
@@ -381,6 +381,7 @@
                           <label for="openai-provider-url">Base URL</label>
                           <input id="openai-provider-url" required autocomplete="off" spellcheck="false"
                                  placeholder="https://openrouter.ai/api/v1">
+                          <label class="settings-checkbox"><input type="checkbox" id="openai-provider-insecure">Allow plaintext http for this provider — the API key is sent unencrypted</label>
                           <label for="openai-provider-key">API key</label>
                           <input id="openai-provider-key" type="password" autocomplete="off" spellcheck="false">
                           <label for="openai-provider-models">Agent model IDs</label>
@@ -573,7 +574,7 @@
                         <p class="error" id="runtime-error" role="alert"></p>
                         <ul id="runtime-items" class="runtime-list"></ul>
                         <div class="actions">
-                          <button type="button" id="runtime-delete" disabled>Cleanup disabled</button>
+                          <button type="button" id="runtime-delete" disabled>Clean up inactive items</button>
                           <button type="button" id="runtime-reload">Reload</button>
                         </div>
                       </div>

@@ -17,8 +17,28 @@ RUNTIME_ID = re.compile(r"[a-z0-9-]{1,48}")
 COMMAND_NAME = re.compile(r"[a-zA-Z0-9._+-]+")
 RESERVED = {"codex", "oh-my-pi", "omp-acp", "opencode", "gemini"}
 MAX_CUSTOM = 24
+MAX_CUSTOM_ENV = "CONTROL_ROOM_MAX_CUSTOM_RUNTIMES"
 MAX_REGISTRY_BYTES = 256 * 1024
+MAX_REGISTRY_BYTES_ENV = "CONTROL_ROOM_MAX_REGISTRY_BYTES"
 _WINDOWS = sys.platform == "win32"
+
+
+def max_custom():
+    """The custom-runtime count cap: ``CONTROL_ROOM_MAX_CUSTOM_RUNTIMES`` or the default."""
+    try:
+        value = int(os.environ.get(MAX_CUSTOM_ENV, ""))
+    except (TypeError, ValueError):
+        return MAX_CUSTOM
+    return value if value >= 0 else MAX_CUSTOM
+
+
+def max_registry_bytes():
+    """The settings-file byte cap: ``CONTROL_ROOM_MAX_REGISTRY_BYTES`` or the default."""
+    try:
+        value = int(os.environ.get(MAX_REGISTRY_BYTES_ENV, ""))
+    except (TypeError, ValueError):
+        return MAX_REGISTRY_BYTES
+    return value if value > 0 else MAX_REGISTRY_BYTES
 
 
 def executable(command):
@@ -138,17 +158,19 @@ class RuntimeSettings:
                 flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
             else:
                 flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            limit = max_registry_bytes()
             with os.fdopen(os.open(self.path, flags), "rb") as file:
                 info = os.fstat(file.fileno())
                 if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                         or (not windows and (info.st_mode & 0o077 or info.st_uid != os.geteuid()))
-                        or info.st_size > MAX_REGISTRY_BYTES):
+                        or info.st_size > limit):
                     raise ValueError("Invalid private agent runtime settings file.")
-                rows = json.loads(file.read(MAX_REGISTRY_BYTES + 1))
+                rows = json.loads(file.read(limit + 1))
         except FileNotFoundError:
             rows = []
-        if not isinstance(rows, list) or len(rows) > MAX_CUSTOM:
-            raise ValueError("Invalid saved agent runtime settings.")
+        if not isinstance(rows, list) or len(rows) > max_custom():
+            raise ValueError(f"Invalid saved agent runtime settings: at most {max_custom()} "
+                             "custom runtimes are configured.")
         self.rows = {}
         for row in rows:
             clean = custom_row(row, existing=True)
@@ -157,12 +179,14 @@ class RuntimeSettings:
             self.rows[clean["id"]] = clean
 
     def add(self, row):
-        if len(self.rows) >= MAX_CUSTOM:
-            raise InputError("This Control Room already has the maximum number of custom ACP runtimes.")
+        if len(self.rows) >= max_custom():
+            raise InputError("This Control Room already has the maximum number of custom ACP "
+                             f"runtimes ({max_custom()}).")
         rows = {**self.rows, row["id"]: row}
         payload = json.dumps(list(rows.values()), ensure_ascii=True).encode("ascii")
-        if len(payload) > MAX_REGISTRY_BYTES:
-            raise InputError("The saved agent runtime settings are too large.")
+        if len(payload) > max_registry_bytes():
+            raise InputError(f"The saved agent runtime settings are too large "
+                             f"(limit {max_registry_bytes()} bytes).")
         fd, temp = mkstemp(prefix=".agent-runtimes-", dir=self.path.parent)
         try:
             with os.fdopen(fd, "wb") as file:

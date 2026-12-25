@@ -17,7 +17,7 @@ class HookBusTest(unittest.TestCase):
         return {"session": self.session, "now": now, "deadline": deadline,
                 "warning_active": True, "timed_out": now >= deadline, "recoverable": True, **overrides}
 
-    def test_warning_recovery_and_timeout_are_audited(self):
+    def test_warning_recovery_and_expiry_are_audited(self):
         actions = self.bus.emit("turn.time", self.context(100, 1000, timed_out=False))
         self.assertEqual([action.kind for action in actions], ["warning"])
         self.assertEqual(self.session.timeout_warned, 1)
@@ -31,12 +31,21 @@ class HookBusTest(unittest.TestCase):
 
         self.session.turn_deadline = 1000
         actions = self.bus.emit("turn.time", self.context(3000, 1000, recoverable=False))
-        self.assertEqual([action.kind for action in actions], ["timeout"])
+        self.assertEqual([action.kind for action in actions], ["expired"])
+        self.assertIn("still running", actions[0].detail["message"])
+        # The advisory notice is emitted once; an exhausted budget never ends the turn.
+        self.assertEqual(self.bus.emit("turn.time", self.context(3001, 1000, recoverable=False)), [])
 
         audit = self.bus.audit()
-        self.assertEqual([entry["kind"] for entry in audit], ["warning", "recover", "timeout"])
+        self.assertEqual([entry["kind"] for entry in audit], ["warning", "recover", "expired"])
         self.assertTrue(all(entry["point"] == "turn.time" for entry in audit))
         self.assertTrue(all(entry["handler"] == "time-budget" for entry in audit))
+
+    def test_an_unacknowledged_interrupt_still_ends_the_turn(self):
+        self.session.interrupt_deadline = 500
+        actions = self.bus.emit("turn.time", self.context(3000, 500, recoverable=False))
+        self.assertEqual([action.kind for action in actions], ["timeout"])
+        self.assertTrue(actions[0].detail["interrupted"])
 
     def test_hook_exception_is_audited_without_breaking_the_turn(self):
         def broken(_context):

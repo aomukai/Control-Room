@@ -285,8 +285,6 @@ class ReadOnlyWorkspaceTest(unittest.TestCase):
     def test_readonly_grant_cannot_write_through_an_extra_mount(self):
         import subprocess
         from unittest.mock import patch
-        from yolo import write_settings
-        write_settings(self.root, sandbox=False, nativeAcknowledged=True)
         self.owner = own_data_root(self.root)
         mounts = [(str(self.workspace), "/alias", "rw")]
         with patch("agent_sandbox.resolve_mounts", return_value=(mounts, {})):
@@ -302,10 +300,9 @@ class ReadOnlyWorkspaceTest(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "linux", "Linux agents")
 class NativeBoundaryTest(unittest.TestCase):
-    """A granted IDE turn is native only where the boundary allows it: a
-    personal-dashboard host (the mind's own agentic execution) or the operator's
-    own sandbox-off consent. A conversation, a scopeless turn and a continuation
-    of a confined turn never gain it."""
+    """A granted IDE turn runs natively exactly when the operator turned the
+    sandbox off. A conversation and a scopeless turn never gain it whatever the
+    setting says."""
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -314,18 +311,13 @@ class NativeBoundaryTest(unittest.TestCase):
         os.mkdir(self.workspace)
         self.on, self.off = {"sandbox": True}, {"sandbox": False}
 
-    def test_an_agentic_host_is_native_without_the_sandbox_consent(self):
-        self.assertTrue(native_allowed(self.on, "ide", self.workspace, None, agentic_host=True))
-        self.assertFalse(native_allowed(self.on, "ide", self.workspace, None))
+    def test_the_operator_sandbox_setting_decides_a_granted_ide_turn(self):
+        self.assertFalse(native_allowed(self.on, "ide", self.workspace))
+        self.assertTrue(native_allowed(self.off, "ide", self.workspace))
 
     def test_only_a_granted_ide_turn_can_be_native(self):
-        self.assertFalse(native_allowed(self.on, "conversation", self.workspace, None, agentic_host=True))
-        self.assertFalse(native_allowed(self.on, "ide", None, None, agentic_host=True))
-
-    def test_a_confined_turn_never_gains_native_access(self):
-        confined = SimpleNamespace(native=False)
-        self.assertFalse(native_allowed(self.off, "ide", self.workspace, confined))
-        self.assertTrue(native_allowed(self.off, "ide", self.workspace, None))
+        self.assertFalse(native_allowed(self.off, "conversation", self.workspace))
+        self.assertFalse(native_allowed(self.off, "ide", None))
 
 
 class SessionEnvironmentTest(unittest.TestCase):
@@ -349,6 +341,59 @@ class SessionEnvironmentTest(unittest.TestCase):
                          {"XDG_RUNTIME_DIR": "/run/user/1000"})
 
     socket = os.path.join("/run/user/1000", "bus")
+
+
+@unittest.skipUnless(sys.platform == "linux", "Linux agents")
+class RuntimeCapConfigTest(unittest.TestCase):
+    """The custom-runtime caps are operator-configurable; the settings file stays
+    private to the owner."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def _env(self, name, value):
+        previous = os.environ.get(name)
+        os.environ[name] = value
+        self.addCleanup(lambda: os.environ.__setitem__(name, previous)
+                        if previous is not None else os.environ.pop(name, None))
+
+    def test_the_count_cap_is_configurable_and_names_the_limit(self):
+        from memories import InputError
+        from runtime_discovery import RuntimeSettings, max_custom
+
+        self._env("CONTROL_ROOM_MAX_CUSTOM_RUNTIMES", "1")
+        self.assertEqual(max_custom(), 1)
+        settings = RuntimeSettings(self.root)
+        settings.add({"id": "custom-1", "name": "One", "command": "one", "args": []})
+        with self.assertRaisesRegex(InputError, "maximum number of custom ACP runtimes \\(1\\)"):
+            settings.add({"id": "custom-2", "name": "Two", "command": "two", "args": []})
+
+    def test_the_settings_size_cap_is_configurable(self):
+        from runtime_discovery import RuntimeSettings, max_registry_bytes
+
+        self._env("CONTROL_ROOM_MAX_REGISTRY_BYTES", "64")
+        self.assertEqual(max_registry_bytes(), 64)
+        file = self.root / "agent-runtimes.json"
+        file.write_text("[]")
+        file.chmod(0o600)
+        self.assertEqual(RuntimeSettings(self.root).rows, {})
+        file.write_text(json.dumps([{"id": "custom-1", "name": "n" * 80,
+                                     "command": "true", "args": []}]))
+        with self.assertRaisesRegex(ValueError, "Invalid private agent runtime settings file"):
+            RuntimeSettings(self.root)
+
+    def test_a_settings_file_readable_by_others_is_refused(self):
+        from runtime_discovery import RuntimeSettings
+
+        file = self.root / "agent-runtimes.json"
+        file.write_text("[]")
+        file.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, "Invalid private agent runtime settings file"):
+            RuntimeSettings(self.root)
+        file.chmod(0o600)
+        self.assertEqual(RuntimeSettings(self.root).rows, {})
 
 
 if __name__ == "__main__":

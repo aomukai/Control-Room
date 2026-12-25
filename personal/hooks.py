@@ -8,14 +8,38 @@ policy decision can be inspected without adding another log file.
 
 from collections import defaultdict, deque
 from dataclasses import dataclass
+import os
 import threading
 import time
 
 
-TIMEOUT_EXTENSION = 30 * 60
-MAX_TIMEOUT_RECOVERIES = 2
-TIME_WARNING_SECONDS = 15 * 60
-TIME_FINAL_WARNING_SECONDS = 5 * 60
+def env_seconds(name, default):
+    """A positive number of seconds read from ``name``, or ``default``."""
+    try:
+        value = int(os.environ.get(name, ""))
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+def env_count(name, default):
+    """A non-negative count read from ``name``, or ``default``."""
+    try:
+        value = int(os.environ.get(name, ""))
+    except (TypeError, ValueError):
+        return default
+    return value if value >= 0 else default
+
+
+TIMEOUT_EXTENSION = env_seconds("CONTROL_ROOM_TURN_TIMEOUT_EXTENSION", 30 * 60)
+MAX_TIMEOUT_RECOVERIES = env_count("CONTROL_ROOM_TURN_TIMEOUT_RECOVERIES", 2)
+TIME_WARNING_SECONDS = env_seconds("CONTROL_ROOM_TURN_WARNING", 15 * 60)
+TIME_FINAL_WARNING_SECONDS = env_seconds("CONTROL_ROOM_TURN_FINAL_WARNING", 5 * 60)
+TIMEOUT_EXPIRED_NOTICE = (
+    "Control Room time notice: this turn has passed its configured time limit and is still "
+    "running. Nothing was terminated; the runtime finishes the turn on its own. Press Stop to "
+    "end it now."
+)
 TIMEOUT_WARNING = (
     "Control Room timeout recovery: the previous turn reached the runtime time limit "
     "and timed out. Continue from the work already in progress; do not restart from scratch "
@@ -126,7 +150,14 @@ def time_budget_hook(context):
                 "message": warning, "stage": "timeout",
                 "recovery": session.timeout_recoveries, "deadline": deadline,
             })
-        return HookAction("turn.time", "time-budget", "timeout", {
-            "interrupted": session.interrupt_deadline is not None,
-        })
+        if session.interrupt_deadline is not None and now > session.interrupt_deadline:
+            return HookAction("turn.time", "time-budget", "timeout", {"interrupted": True})
+        # The turn deadline is advisory: an exhausted budget informs the operator
+        # and the runtime keeps running its turn; only Stop ends it.
+        if not getattr(session, "timeout_expired", False):
+            session.timeout_expired = True
+            return HookAction("turn.time", "time-budget", "expired", {
+                "message": TIMEOUT_EXPIRED_NOTICE, "stage": "timeout",
+            })
+        return None
     return None

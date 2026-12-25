@@ -412,11 +412,17 @@ class RegistryHost(TestCase):
         self.assertEqual((session.provider, session.model), ("configured", None))
         self.assertEqual(session.resume["core_preset"]["registry"], "main")
         self.assertEqual(session.resume["core_preset"]["digest"], digest)
-        self.assertEqual(self.provenance(report["conversationId"], report["sessionId"])["corePreset"], {
+        provenance = self.provenance(report["conversationId"], report["sessionId"])
+        self.assertEqual(provenance["corePreset"], {
             "id": self.shared["id"], "name": "Shared OMP", "runtimeId": self.local_endpoint["id"],
             "provider": "openai-compatible", "model": MODEL, "effort": None, "internet": True,
             "contextWindow": None, "maxTokens": None, "registry": "main", "digest": digest,
+            "sealedAt": None, "sealOrigin": None,
         })
+        # The registry card is unsealed, and that state is recorded with the turn
+        # under the card's own name so a later reader can judge staleness.
+        self.assertEqual(provenance["core"], "Shared OMP")
+        self.assertIs(provenance["coreSealed"], False)
         # The refresh the client is asked for by a change is the same resolution.
         self.assertFalse(agent.registry is None)
         self.assertEqual(agent.registry.resolve(self.shared["id"], registry="main")["digest"], digest)

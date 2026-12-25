@@ -121,6 +121,35 @@ class DelegationCaptureTest(unittest.TestCase):
         self.assertEqual({item["role"] for item in outbox}, {"user", "assistant"})
         self.assertTrue(all(item["state"] == "queued" for item in outbox))
         self.assertEqual(self.processing.enqueued, [expected_turn])
+        # No seal state on the record: unknown, never invented.
+        self.assertNotIn("coreSealed", snapshot)
+
+    def _provenance(self, execution):
+        _chat, turn = delegation_ids(execution)
+        with closing(sqlite3.connect(self.root / f"chat-{SCOPE}.sqlite3")) as db, db:
+            db.row_factory = sqlite3.Row
+            row = db.execute("SELECT snapshot FROM turn_provenance WHERE turn=?", (turn,)).fetchone()
+        return json.loads(row["snapshot"])
+
+    def test_a_delegate_seal_state_is_recorded_with_the_experience(self):
+        self.conversations.record_delegation(
+            SCOPE, "c" * 32, "b" * 32, {**_record("ExecSeal"), "coreSealed": True},
+            question="q", answer="a")
+        snapshot = self._provenance("ExecSeal")
+        self.assertIs(snapshot["coreSealed"], True)
+        self.assertEqual(snapshot["coreId"], "d" * 32)
+
+    def test_a_delegate_config_and_seal_state_are_recorded_with_the_experience(self):
+        self.conversations.record_delegation(
+            SCOPE, "c" * 32, "b" * 32,
+            {**_record("ExecConfig"), "configuredEffort": "high", "coreSealed": True,
+             "coreSealedAt": "2026-12-01 00:00:00", "coreSealOrigin": "seal"},
+            question="q", answer="a")
+        snapshot = self._provenance("ExecConfig")
+        self.assertEqual(snapshot["configuredEffort"], "high")
+        self.assertIs(snapshot["coreSealed"], True)
+        self.assertEqual(snapshot["coreSealedAt"], "2026-12-01 00:00:00")
+        self.assertEqual(snapshot["coreSealOrigin"], "seal")
 
     def test_repeated_execution_id_never_duplicates(self):
         record = _record("ExecBeta")

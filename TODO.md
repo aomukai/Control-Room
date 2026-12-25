@@ -6,6 +6,50 @@ development, VM qualification, filesystem cleanup.
 
 ## Landed
 
+- **Reasoning-effort transmission is never a turn gate — committed locally and deployed
+  (2026-12-25).**
+  A turn is no longer invalidated, truncated or refused because transmission of the selected
+  effort could not be confirmed. The configured level is still sent and recorded
+  (`configuredEffort` + whatever `transmittedEffort`/`acknowledgedEffort` a route makes
+  available; `effectiveEffort` stays `unknown`), and no default is substituted. Removed:
+  `Runtime._effort_status` and both call sites, the plan proxy's `effort_conflict`/SSE early
+  return and its `_allowed` clause, `ChatGPTPlan.validate_effort` and the `ask` mismatch raise,
+  the processing-provider mismatch raise, the SSH `reasoningEffort` capability check, the
+  native `PLAN_LEVELS`/`validate_effort` start gate and the ACP subscription-catalogue level
+  gate. Fixes the operator-reported "Could not confirm transmission of the selected reasoning
+  effort" failure on Oh My Pi with a pinned effort. **Deployed 2026-12-25
+  (`control-room.service` MainPID 1697530, 12:00:41 JST); not published.**
+  Evidence: `STATUS.md` → *Reasoning-effort transmission is never a turn gate* and
+  `docs/architecture/CORE-REASONING-EFFORT.md`.
+
+- **Reasoning effort on every card and reversible unseal — committed locally, not
+  deployed (2026-12-25).** A core card may now pin a **Reasoning effort** on any route that
+  names a model — an endpoint, a CLI or both — and a sealed card can be **unsealed** to edit
+  it again; both reverse earlier rules. The editor offers the runtime's published vocabulary
+  for CLI/IDE cards and a typed **Other…** level elsewhere, the host stores the choice and
+  sends it (`reasoning_effort.level`/`chat_parameters`, Codex `_selected_effort`,
+  Oh My Pi `thinking.defaultLevel`), and it never silently substitutes a default for an
+  explicit level — a destination the host cannot verify is no longer refused. `unseal()`
+  clears `sealed_at` under a write lock and is idempotent (`PUT
+  /api/core-presets/<id>/unseal`, dashboard write); the editor gains an **Unseal core**
+  button and the seal/unseal copy is corrected. This reverses the earlier "sealing is
+  permanent" rule. **Not deployed and not published.** Evidence: `STATUS.md` →
+  *Reasoning effort on every card and reversible unseal* and
+  `docs/architecture/CORE-REASONING-EFFORT.md`.
+
+- **Delegated roles run at their own card; sealing freezes the bindings — committed
+  locally, not deployed (2026-12-25).** A binding carries its delegate card's `effort`,
+  and the generated Oh My Pi profile appends `:level` to the role selector, so each
+  delegate runs at its own card's model, reasoning effort and limits; the old refusal of an
+  effort-carrying delegate is removed. `set_delegations()` refuses a sealed card and points
+  to cloning, so a sealed card's bindings are frozen with the rest of it while a clone stays
+  editable and archive still works. `GET /api/version` advertises
+  `{"capabilities":{"capabilityVersion":1,"effort":{"policy":1}}}` for a trusted registry's
+  client, and each delegated execution records the bound card's `configuredEffort`,
+  `coreSealed`, `coreSealedAt` and `coreSealOrigin`. **Not deployed and not published.**
+  Evidence: `STATUS.md` → *Delegated roles run at their own card; sealing freezes the
+  bindings* and `docs/architecture/CORE-REASONING-EFFORT.md`.
+
 - **Vesta cutover (Mercury).** The authoritative Vesta store is migrated to
   `/mnt/data/mycelium/vesta` and `mercury-mycelium.service` is reconfigured with
   `--mycelium-root /mnt/data/mycelium/vesta`; recall of pre-migration memories and
@@ -99,6 +143,51 @@ development, VM qualification, filesystem cleanup.
   2026-12-25 08:56 JST), and published on `origin/stable` and `origin/main`. Verified
   with the focused suites and the whole `personal/tests` suite (**623 passed, 150
   skipped**). Evidence: `STATUS.md` → *Per-core context window and max output tokens*.
+- **Voluntary core-card sealing — committed locally, not deployed (2026-12-25).**
+  A core card no longer seals itself through saving, use or cloning; it stays editable
+  until the operator seals it. Saving a new card offers a non-mandatory **Seal this core?**
+  popup (**Keep editable** / **Seal core**) with a **Do not show this again** preference
+  (`localStorage["control-room.core-seal-prompt.v1"]`), and a permanent **Seal core**
+  action stays on the card. Sealing is permanent and idempotent (`PUT
+  /api/core-presets/<id>/seal`, `CorePresets.seal()`), an editable card accepts its full
+  validated definition, a sealed card still freezes its connection, and a clone is a new
+  editable card that leaves the original and its history intact; existing sealed cards are
+  preserved. Committed on `stable`; **not deployed and not published** — Python needs a
+  `control-room.service` restart, while `presets.js` loads per request from the worktree.
+  Verified with the focused suites and `node --check`. Evidence: `STATUS.md` →
+  *Voluntary core-card sealing*.
+- **Sealing state in provenance and recalled memories — committed locally (2026-12-25).**
+  Each attributed turn records whether its card was sealed at execution time: a top-level
+  `coreSealed` boolean plus the card's `sealedAt`/`sealOrigin` inside `corePreset`, set by
+  the card-chat, native and plan builders (native also names the card under `core`). The
+  delegation path carries the delegate's seal state into each delegated experience. Recall
+  excerpts now include `core`/`coreSealed` (so the mind can judge staleness) and
+  `personal/omp_memory_skill.md` explains the interpretation; a projection without
+  `sealedAt`, and older records, leave the state unknown, and a later seal never rewrites
+  an earlier capture. **Not deployed and not published.** Verified with the focused suites
+  and `node --check personal/public/app.js`. Evidence: `STATUS.md` → *Sealing state in
+  execution provenance and recalled memories*.
+- **Sealed cards freeze everything but the name — committed locally (2026-12-25).**
+  A sealed card now keeps only its name editable: endpoint, model, CLI, internet access
+  and the context-window/max-output-token limits are all frozen, and
+  `CorePresets.configure()` refuses any other field on a sealed row; changing anything
+  else means cloning the card. The sealed editor disables the connection and limit fields
+  and its **Save** sends only a rename; the **Seal this core?** prompt, the card note and
+  the README/DESIGN/AGENTS.md/index.html copy say the name alone stays editable. Revises
+  the earlier rule where a sealed card's limits stayed settable. **Not deployed and not
+  published.** Verified with `test_core_presets.py`, `test_workspace_card_routes.py` and
+  `node --check personal/public/presets.js`. Evidence: `STATUS.md` → *Sealed cards freeze
+  everything but the name*.
+- **Per-card reasoning effort — integrated locally (2026-12-25).** Cherry-picked `599de8f`
+  onto `stable` (`bb6db30`): a core card can pin a reasoning effort, validated against the
+  endpoint or connected-account catalog at save and at every request; the wizard exposes the
+  levels, unset means **Runtime default**, a sealed card freezes it, and the level rides the
+  Responses/Chat Completions request, the Codex `turn/start.effort`, the plan proxy and the
+  ACP `thinking.defaultLevel`. A delegated role card that carries an effort is refused
+  because OMP role models cannot express it, and each run records
+  `configuredEffort`/`transmittedEffort`/`acknowledgedEffort`. **Not deployed and not
+  published.** Evidence: `STATUS.md` → *Per-card reasoning effort* and
+  `docs/architecture/CORE-REASONING-EFFORT.md`.
 
 ## Now
 

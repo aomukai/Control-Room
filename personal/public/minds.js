@@ -161,6 +161,7 @@
       if (anomaly.kind === "unregistered" && anomaly.hasStore) {
         actions.append(actionButton("Restore", () => openRestore(anomaly)));
       }
+      actions.append(actionButton("Delete", () => deleteAnomaly(anomaly)));
       item.append(itemInfo(name, meta), actions);
       list.append(item);
     }
@@ -180,6 +181,28 @@
       return;
     }
     await openMindsDialog();
+  }
+
+  async function deleteAnomaly(anomaly) {
+    const label = anomalyLabels[anomaly.kind] || anomaly.kind;
+    const detail = anomaly.path || anomaly.id;
+    if (!window.confirm(`Delete ${label} “${detail}”? This removes the leftover memory store and cannot be undone.`)) return;
+    show("mind-anomalies-error");
+    try {
+      await request("/api/minds/delete", {
+        body: anomaly.path ? { id: anomaly.id, path: anomaly.path } : { id: anomaly.id },
+      });
+      currentAnomalies = currentAnomalies.filter((item) => item !== anomaly);
+      if (!currentAnomalies.length) {
+        if (anomaliesDialog.open) anomaliesDialog.close();
+        await resumeAfterResolution();
+      } else {
+        renderAnomalies();
+        if (!anomaliesDialog.open) anomaliesDialog.showModal();
+      }
+    } catch (error) {
+      show("mind-anomalies-error", error.message);
+    }
   }
 
   function openRestore(anomaly) {

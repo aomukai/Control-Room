@@ -5,9 +5,12 @@ import re
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler
 
+from hooks import env_count
+
 
 # Match the composer's 2 MiB inline budget, including base64 padding.
-MAX_INLINE_IMAGE_BASE64 = ((2 * 1024 * 1024 + 2) // 3) * 4
+MAX_INLINE_IMAGE_BASE64 = env_count("CONTROL_ROOM_CHAT_INLINE_IMAGE_BASE64",
+                                    ((2 * 1024 * 1024 + 2) // 3) * 4)
 _INLINE_IMAGE = re.compile(r"!\[[^\]\n]{0,256}\]\(data:(image/[A-Za-z0-9.+-]{1,120});base64,([A-Za-z0-9+/=]+)\)")
 
 
@@ -24,8 +27,8 @@ def _split_inline_images(text):
     return _INLINE_IMAGE.sub(lift, text), images
 
 
-MAX_MEMORIES = 12
-MAX_EXCERPT_CHARS = 2_000
+MAX_MEMORIES = env_count("CONTROL_ROOM_CHAT_EXCERPT_COUNT", 12)
+MAX_EXCERPT_CHARS = env_count("CONTROL_ROOM_CHAT_EXCERPT_CHARS", 2_000)
 
 
 class _NoRedirect(HTTPRedirectHandler):

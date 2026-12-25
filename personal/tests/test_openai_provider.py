@@ -13,6 +13,7 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 from conversations import SCHEMA
@@ -112,6 +113,30 @@ class StoreTest(unittest.TestCase):
         with self.assertRaises(InputError):
             self.store.configure({"name": "X", "baseUrl": "https://openrouter.ai/api/v1", "apiKey": " "})
 
+    def test_insecure_http_requires_a_per_provider_opt_in(self):
+        remote = "http://192.168.1.5:8000/v1"
+        with self.assertRaises(InputError):
+            self.store.configure({"name": "LAN", "baseUrl": remote, "apiKey": "k"})
+        with self.assertLogs("openai_provider", level="WARNING"):
+            created = self.store.configure({"name": "LAN", "baseUrl": remote, "apiKey": "k",
+                                            "allowInsecure": True})
+        self.assertTrue(created["allowInsecure"])
+        self.assertEqual(self.store.credentials(created["id"])[0], remote)
+        # The opt-in survives a reload and an update that omits it.
+        self.assertTrue(OpenAICompatible(self.root).get(created["id"])["allowInsecure"])
+        kept = self.store.configure({"id": created["id"], "name": "LAN 2", "baseUrl": remote})
+        self.assertTrue(kept["allowInsecure"])
+        # Withdrawing the opt-in while the endpoint stays plaintext http is refused.
+        with self.assertRaises(InputError):
+            self.store.configure({"id": created["id"], "name": "LAN", "baseUrl": remote,
+                                  "allowInsecure": False})
+        # The opt-in never bypasses the shape rules.
+        with self.assertRaises(InputError):
+            self.store.configure({"name": "X", "baseUrl": "http://192.168.1.5:8000/chat",
+                                  "allowInsecure": True})
+        with self.assertRaises(InputError):
+            self.store.configure({"name": "X", "baseUrl": remote, "allowInsecure": "yes"})
+
     @unittest.skipIf(sys.platform == "win32", "POSIX permission bits")
     def test_file_is_owner_private(self):
         self.store.configure({"name": "OpenRouter", "baseUrl": "https://openrouter.ai/api/v1", "apiKey": "k"})
@@ -120,6 +145,29 @@ class StoreTest(unittest.TestCase):
         os.chmod(path, 0o644)
         with self.assertRaises(InputError):
             OpenAICompatible(self.root)
+
+    def test_field_caps_are_configurable_and_still_reject_malformed_input(self):
+        from openai_provider import max_key, max_name, max_models
+        with patch.dict(os.environ, {"CONTROL_ROOM_PROVIDER_KEY_MAX": "8",
+                                     "CONTROL_ROOM_PROVIDER_NAME_MAX": "4",
+                                     "CONTROL_ROOM_PROVIDER_MODELS_MAX": "2"}):
+            self.assertEqual((max_key(), max_name(), max_models()), (8, 4, 2))
+            self.assertEqual(OpenAICompatible.check_key("abcdefgh"), "abcdefgh")
+            with self.assertRaises(InputError):
+                OpenAICompatible.check_key("abcdefghi")   # over the configured key cap
+            with self.assertRaises(InputError):
+                OpenAICompatible.check_key("abc def")     # whitespace stays rejected
+            self.assertEqual(OpenAICompatible.check_name("abcd"), "abcd")
+            with self.assertRaises(InputError):
+                OpenAICompatible.check_name("abcde")      # over the configured name cap
+            with self.assertRaises(InputError):
+                OpenAICompatible.check_name("a\x01b")     # control characters stay rejected
+            self.assertEqual(OpenAICompatible.check_models(["a", "b"]), ["a", "b"])
+            with self.assertRaises(InputError):
+                OpenAICompatible.check_models(["a", "b", "c"])
+        # A malformed or non-positive value falls back to the shipped default.
+        with patch.dict(os.environ, {"CONTROL_ROOM_PROVIDER_KEY_MAX": "nope"}):
+            self.assertEqual(max_key(), 4096)
 
 
 class CatalogServer:
@@ -348,9 +396,12 @@ class MemoryModelsChatTest(unittest.TestCase):
         self.assertFalse(body["stream"])
         self.assertEqual([m["role"] for m in body["messages"]], ["system", "user"])
 
-    def test_consent_required_and_unknown_provider(self):
-        with self.assertRaises(ValueError):
-            self.models.execute("writer", self.preset, {"exchange": {}})
+    def test_unapproved_destination_runs_and_unknown_provider_is_rejected(self):
+        # Destination consent is recorded, not enforced: an unapproved exchange
+        # still runs, so a never-reviewed destination must not raise.
+        self.assertEqual(self.models.execute("writer", self.preset, {"exchange": {}}),
+                         {"claims": [{"role": "user", "text": "Likes tea"},
+                                     {"role": "assistant", "text": "Acknowledged"}]})
         unknown = {**self.preset, "runtimeId": uuid4().hex}
         with self.assertRaises(InputError):
             self.models.binding(unknown)

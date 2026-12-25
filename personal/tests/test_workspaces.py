@@ -1,10 +1,13 @@
 """Run with PYTHONPATH=personal python3 -m unittest discover -s personal/tests."""
 
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from memories import InputError
+import workspaces
 from workspaces import Workspaces, browse
 from tests.support import symlinks_available
 
@@ -61,6 +64,68 @@ class WorkspaceAddTest(unittest.TestCase):
             spaces = Workspaces([])
             with self.assertRaises(InputError):
                 spaces.add(str(link))
+
+
+class WorkspaceVisibilityTest(unittest.TestCase):
+    def test_files_and_reads_reach_dotfiles_and_often_ignored_directories(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            (root / ".git").mkdir(parents=True)
+            (root / ".git" / "config").write_text("[core]\n")
+            (root / "node_modules" / "pkg").mkdir(parents=True)
+            (root / "node_modules" / "pkg" / "index.js").write_text("x")
+            (root / "build").mkdir()
+            (root / ".env").write_text("SECRET=1\n")
+            (root / "src").mkdir()
+            spaces = Workspaces([str(root)])
+            key = spaces.list()[0]["id"]
+            self.assertEqual({row["name"] for row in spaces.files(key)},
+                             {".git", "build", "node_modules", "src", ".env"})
+            self.assertEqual([row["path"] for row in spaces.files(key, "node_modules/pkg")],
+                             ["node_modules/pkg/index.js"])
+            self.assertEqual(spaces.read(key, ".git/config")["text"], "[core]\n")
+
+    def test_parts_still_rejects_empty_zero_byte_and_non_string_paths(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            spaces = Workspaces([str(root)])
+            key = spaces.list()[0]["id"]
+            for bad in ("src//file", "src/\x00file", "src\\file"):
+                with self.assertRaises(InputError):
+                    spaces.read(key, bad)
+
+
+class WorkspaceFileCapTest(unittest.TestCase):
+    def _workspace(self, directory):
+        root = Path(directory) / "repo"
+        root.mkdir()
+        spaces = Workspaces([str(root)])
+        return spaces, spaces.list()[0]["id"]
+
+    def test_default_cap_is_256_kib(self):
+        self.assertEqual(workspaces.max_file(), 256 * 1024)
+
+    def test_configured_cap_bounds_writes_and_reads_and_names_itself(self):
+        with TemporaryDirectory() as directory:
+            spaces, key = self._workspace(directory)
+            with patch.dict(os.environ, {"CONTROL_ROOM_WORKSPACE_MAX_FILE": "2048"}):
+                self.assertEqual(workspaces.max_file(), 2048)
+                spaces.create(key, "ok.txt", "x" * 2048)
+                with self.assertRaises(InputError) as caught:
+                    spaces.create(key, "big.txt", "x" * 2049)
+                self.assertIn("2 KiB", str(caught.exception))
+                (Path(spaces.root(key)) / "on-disk.txt").write_text("x" * 2049)
+                with self.assertRaises(InputError) as caught:
+                    spaces.read(key, "on-disk.txt")
+                self.assertIn("2 KiB", str(caught.exception))
+            self.assertEqual(workspaces.max_file(), 256 * 1024)
+
+    def test_invalid_or_non_positive_cap_falls_back_to_the_default(self):
+        with patch.dict(os.environ, {"CONTROL_ROOM_WORKSPACE_MAX_FILE": "0"}):
+            self.assertEqual(workspaces.max_file(), 256 * 1024)
+        with patch.dict(os.environ, {"CONTROL_ROOM_WORKSPACE_MAX_FILE": "nonsense"}):
+            self.assertEqual(workspaces.max_file(), 256 * 1024)
 
 
 class BrowseTest(unittest.TestCase):

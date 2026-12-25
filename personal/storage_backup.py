@@ -577,7 +577,13 @@ def preview(lib, scope, archive, digest=None):
         row = indexed(lib, scope, archive)
         require(digest is None or digest == row["sha256"])
         digest = row["sha256"]
-    require(isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest), "Supply a trusted SHA-256.")
+    if digest is None:
+        # The archive on hand is its own anchor: validate() recomputes every
+        # member's digest and the recovery proof from the bytes, so a caller's
+        # digest binds the archive to an out-of-band record, it is not a
+        # prerequisite for restoring a file the operator already has.
+        digest = file_digest(checked_database(Path(archive)))
+    require(isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest), "Invalid archive digest.")
     with TemporaryDirectory(dir=lib.root) as work:
         meta = validate(lib, scope, Path(archive), Path(work), digest, mind)
         if mind:

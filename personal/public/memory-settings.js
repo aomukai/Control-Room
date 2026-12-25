@@ -82,10 +82,10 @@
     show("memory-writer-core-details", enabled.checked ? coreDescription(selectedWriter) : "");
     show("memory-reviewer-core-details", enabled.checked && review.checked ? coreDescription(selectedReviewer) : "");
     element("memory-processing-fields").disabled = busy || !settings;
-    const approvalNeeded = Object.values(settings?.roles || {}).some((role) => role?.requiresConsent && !role.approved);
+    // Pending destination approval is a notice, never a gate: Save is enabled
+    // whenever there are edits, and the approval surface is offered on save.
     const saveButton = element("memory-processing-save");
-    saveButton.disabled = busy || !settings || (!dirty && !approvalNeeded);
-    saveButton.textContent = !dirty && approvalNeeded ? "Review memory destinations" : "Save memory settings";
+    saveButton.disabled = busy || !settings || !dirty;
     element("memory-processing-reload").disabled = busy || loading;
   }
 
@@ -164,7 +164,7 @@
     });
   }
 
-  async function save(scope, draft) {
+  async function save(scope, draft, { review = true } = {}) {
     if (busy || view !== scope) return false;
     busy = true;
     show("memory-processing-error");
@@ -172,11 +172,14 @@
     try {
       const preview = await request(`${endpoint(scope)}/preview`, { body: draft, signal: scope.controller.signal });
       if (view !== scope) return false;
+      // Destinations that still need permission are offered for review, but the
+      // answer never gates the save: declining just leaves them unapproved and
+      // the server surfaces the notice.
       const waiting = Object.entries(preview.roles || {}).filter(([, role]) =>
         role?.requiresConsent && !role.approved && role.binding);
-      if (waiting.length && !await approve(waiting)) return false;
-      if (view !== scope) return false;
-      const approvals = Object.fromEntries(waiting.map(([key, role]) => [key, role.binding]));
+      const approvals = review && waiting.length && await approve(waiting)
+        ? Object.fromEntries(waiting.map(([key, role]) => [key, role.binding]))
+        : {};
       const saved = await request(endpoint(scope), {
         method: "PUT", body: { ...draft, approvals },
       });
@@ -196,7 +199,7 @@
     return save(scope, {
       enabled: true, writerPresetId: null, reviewEnabled: false,
       reviewerPresetId: null, processingHost: null, revision: state.revision,
-    });
+    }, { review: false });
   };
 
   function syncScope() {

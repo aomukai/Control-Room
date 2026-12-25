@@ -33,8 +33,7 @@ JOB_STATE = """CASE WHEN processing_jobs.state='ready' AND NOT EXISTS (
    SELECT 1 FROM outbox JOIN memory_derivations ON memory_derivations.outbox=outbox.id
    WHERE outbox.turn=processing_jobs.turn AND outbox.state!='sealed'
 ) THEN 'stored' ELSE processing_jobs.state END"""
-MAX_CLAIMS = 64
-MAX_TOTAL_CLAIMS = MAX_CLAIMS * 8  # Runaway-model safety ceiling; normal overflow is batched, not dropped.
+MAX_CLAIMS = 64  # Reviewer batch size: the writer's overflow is paginated, never sliced away.
 SSH_ALIAS = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}")
 
 
@@ -83,7 +82,6 @@ def _claims(result, exchange):
     rows = result["claims"]
     if not isinstance(rows, list):
         raise InputError("The memory writer returned an invalid result.")
-    rows = rows[:MAX_TOTAL_CLAIMS]
     output = []
     for row in rows:
         if not isinstance(row, dict) or set(row) != {"role", "text"}:
@@ -209,13 +207,15 @@ class MemoryProcessing:
         return {"roles": roles}
 
     def approve(self, scope):
-        """Grant consent for every role that requires it, at its CURRENT binding.
+        """Record consent for every role that requires it, at its CURRENT binding.
 
-        Reuses the configured core selection: for each role whose destination
-        requires consent, record its current binding key as approved. Persisted
-        the same way ``configure`` does (the approvals column), then the
-        queued/blocked jobs are re-checked. Returns the fresh settings so the
-        caller sees writer (and reviewer, under review) as approved.
+        Consent is a recorded preference, not a gate: nothing is refused while a
+        destination is unapproved (see ``_allowed``). Reuses the configured core
+        selection: for each role whose destination requires consent, record its
+        current binding key as approved. Persisted the same way ``configure``
+        does (the approvals column), then the queued/blocked jobs are re-checked.
+        Returns the fresh settings so the caller sees writer (and reviewer, under
+        review) as approved.
         """
         self._active(scope)
         with self.conversations.db(scope) as db:
@@ -263,12 +263,9 @@ class MemoryProcessing:
                     binding[role] = saved if same_host and saved and saved[0] == preset_id else [preset_id, None]
         config["_binding"] = binding
         approvals = {}
-        for role, role_info in roles.items():
-            if role in submitted and (
-                not role_info or not role_info.get("requiresConsent")
-                or role_info.get("binding") != submitted[role]
-            ):
-                raise InputError("The memory destination changed. Review where the exchange will be sent.")
+        # A submitted approval whose binding no longer matches is simply dropped:
+        # consent is a recorded preference and never refuses the save.
+        for role in roles:
             key = (binding.get(role) or [None, None])[1]
             if key and (old.get(role) == key or submitted.get(role) == key):
                 approvals[role] = key
@@ -330,9 +327,19 @@ class MemoryProcessing:
 
     @staticmethod
     def _allowed(config, roles):
-        return bool(config["enabled"] and (roles.get("writer") or {}).get("approved") and (
-            not config["reviewEnabled"] or (roles.get("reviewer") or {}).get("approved")
-        ))
+        # Availability, not consent: consent is a recorded preference (see
+        # ``approve``) and never gates an exchange. A role blocks only when its
+        # core could not be resolved.
+        if not config["enabled"]:
+            return False
+        writer = roles.get("writer") or {}
+        if not writer or writer.get("error"):
+            return False
+        if config["reviewEnabled"]:
+            reviewer = roles.get("reviewer") or {}
+            if not reviewer or reviewer.get("error"):
+                return False
+        return True
 
     def retry(self, scope, turn_id=None):
         self._active(scope)
@@ -363,9 +370,6 @@ class MemoryProcessing:
             if prior and current and prior == [current[0], None]:
                 expected[role] = current
         if not self._allowed(config, roles):
-            for role, info in roles.items():
-                if info and info.get("requiresConsent") and not info.get("approved"):
-                    raise ProcessingBlocked(f"Approve the destination for the memory {role} in Memory settings.")
             raise ProcessingBlocked("A memory processing core is unavailable. Its transcript is saved.")
         if expected != actual:
             raise ProcessingBlocked("The settings or permission for this exchange changed. Its transcript is saved.")

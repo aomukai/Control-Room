@@ -1,8 +1,11 @@
-"""Local storage prerequisites. Filesystem type is a filter, not a durability test."""
+"""Local storage prerequisites. The filesystem type is a warning filter, not a refusal."""
+import logging
 import os
 from pathlib import Path
 import shutil
 import sys
+
+logger = logging.getLogger(__name__)
 
 
 def capacity(path):
@@ -44,17 +47,19 @@ def check_folder(path, *, backup=False):
         kind = filesystem(path)
     except OSError as error:
         raise InputError("Cannot inspect storage. Reconnect the volume and check folder permissions.") from error
-    if kind == "exfat" and backup:
-        # Only private Linux mounts. The ordinary marker and inode checks still apply.
-        if not sys.platform.startswith("linux"):
-            raise InputError("exFAT backup requires a private Linux mount with stable file identities.")
-    elif kind == "tmpfs":
-        raise InputError("Volatile tmpfs cannot preserve minds or archives. Choose a persistent local disk.")
-    elif kind not in {"ext4", "ext3", "xfs", "btrfs", "zfs", "overlay", "ntfs"}:
-        raise InputError(f"Unsupported {'backup' if backup else 'live SQLite'} filesystem {kind}. "
-                         "Choose a private local disk. exFAT is for backups only.")
-    if sys.platform == "win32" and backup:
-        raise InputError("Windows archive publication requires directory durability qualification. Use Linux.")
     if not path.stat().st_mode & 0o222 or not os.access(path, os.W_OK):
         raise InputError("Read-only storage. Check mount options and folder permissions.")
+    # The allowlist is advice: a filesystem outside it is reported, never refused,
+    # so an operator can accept the risk. Only a target that cannot be inspected,
+    # measured or written is refused.
+    mode = "backup" if backup else "live"
+    if kind == "exfat" and backup:
+        if not sys.platform.startswith("linux"):
+            logger.warning("exFAT %s storage %s may lack stable file identities. Continuing at the operator's risk.", mode, path)
+    elif kind == "tmpfs":
+        logger.warning("Volatile %s storage %s is tmpfs and may not survive a reboot. Continuing at the operator's risk.", mode, path)
+    elif kind not in {"ext4", "ext3", "xfs", "btrfs", "zfs", "overlay", "ntfs"}:
+        logger.warning("Unsupported %s filesystem %s at %s. Continuing at the operator's risk.", mode, kind, path)
+    if sys.platform == "win32" and backup:
+        logger.warning("Windows archive publication at %s is not durability-qualified. Continuing at the operator's risk.", path)
     return kind
