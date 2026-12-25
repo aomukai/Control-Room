@@ -786,3 +786,38 @@ on its `main`.
 - The store has been written since publication (mtime 2026-12-23 20:41 JST), and the
   manifest's `store.integrity` pins the file as published — compare it against the
   archive, not against the live store.
+
+## Stale-turn reconciliation fix deployed to both hosts (2026-12-25)
+- Fix commit 0f63cc6717 on stable ("fix(acp): end the turn when the runtime reports no live turn
+  (promptRequired)"): personal/acp_runtime.py and tests/test_rollover.py. Oh My Pi answers
+  _session/steering with promptRequired when joinActiveTurn finds nothing to join, so the
+  session/prompt response the loop waits on never arrives and the turn stayed running until an
+  operator steer or ripcord arrived; the fix records turn.reconciled reason=promptRequired and
+  ends the turn. Unit tests: tests.test_rollover.UnansweredPromptTest is red on the base
+  (both tests fail with status failed != completed) and green on the fix.
+- Deploy revision: personal/acp_runtime.py mtime 2026-12-25T23:36:03.215451+09:00
+  (sha256 171cc3c3b6c2dc21209710649b9706bf9dfd820b8cba43f50dfd92ae07905676). Both units exec
+  that module, so both must be restarted to load it.
+- Vesta (mercury-mycelium.service, port 8877): restart 1761685 -> 2296620,
+  started Fri 2026-12-25 23:44:16 JST. Verdict PASS. Store size 518381568 inode null mtime 2026-12-25T22:55:39.861106+09:00.
+- Ninereeds (control-room.service, port 8765): restart 1769182 -> 2297933,
+  started Fri 2026-12-25 23:47:48 JST. Verdict PASS. Store size 546508800 inode 51642381 mtime 2026-12-25T23:46:59.578044+09:00.
+  The restart also ended the omp session that armed it (the session lives in the
+  control-room.service cgroup) and two stray test-environment gateways from conversation
+  bfcce476 (pids 2206716, 2208751); DISCORD_BOT_TOKEN is held by mercury-next.service,
+  which is outside that cgroup and unaffected.
+- Checks: MainPID changed on both hosts and each process start time is after the module mtime;
+  authenticated GET /api/workshop names Ninereeds/2369150e28ed41c6b5573cfcf77e6896 at /home/aomukai/Control-Room/workshops/ninereeds on 8765 and Vesta/59733dfb61c64179a76447754278e401 at /home/aomukai/Control-Room/workshops/vesta on 8877;
+  /api/personal-ai resolves each mind;
+  the mind stores were not recreated (Vesta: size and mtime unchanged; Ninereeds: dev+inode
+  unchanged); ExecStart still names --mycelium-root /mnt/data/mycelium/ninereeds and
+  /mnt/data/mycelium/vesta; tracebacks since the Ninereeds restart: 0.
+  /api/storage/summary answers only on the authoritative host (8765), as before.
+- Residual exposure: the fix is proven by unit test plus start-time-vs-mtime loading evidence;
+  a live promptRequired has not been observed on either host yet. No silent-turn watchdog was
+  added on purpose (a quiet runtime with no steering traffic is indistinguishable from a long
+  legitimate tool run), so a lost prompt response with no steering traffic still stalls until a
+  steer or ripcord arrives.
+- Evidence: workshops/ninereeds/stale-turn-deploy/evidence/ (pre/post JSON, report.txt,
+  verdict.txt, ninereeds-deploy.log). Local stable and origin/stable have diverged
+  (origin/stable 781bbd0 is not a descendant of 73f3cda); nothing was pushed.
