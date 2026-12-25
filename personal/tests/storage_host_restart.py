@@ -200,7 +200,7 @@ def exercise(base, url, command):
 
 
 def main():
-    source = Path(os.environ.get("CONTROL_ROOM_MYCELIUM_SOURCE", Path.home() / "Ninereeds/Mycelium"))
+    source = Path(os.environ.get("CONTROL_ROOM_MYCELIUM_SOURCE", Path.home() / "Mycelium"))
     if not (source / "mycelium/store.py").is_file():
         raise SystemExit("Set CONTROL_ROOM_MYCELIUM_SOURCE to a Mycelium checkout.")
     if not Path("/usr/bin/firefox").exists():
