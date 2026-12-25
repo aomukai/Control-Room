@@ -1,6 +1,7 @@
 """ACP v1 stdio client for explicitly configured local coding agents."""
 
 import json
+import logging
 import os
 import sys
 import re
@@ -30,6 +31,8 @@ from native_runtime import (Runtime, _AppServer, DISPLAY_MESSAGE_CHARS, MAX_EVEN
                             _Approval)
 from runtime_discovery import RUNTIME_ID, RuntimeSettings, custom_row, discovered, executable
 from transcript import render_records, transcript_records
+
+logger = logging.getLogger(__name__)
 
 # Mid-turn steering extension (claude-agent-acp / codex-acp; ACP spec proposal
 # `session/inject`, still open). Advertised via top-level `_meta.steering.supported`
@@ -1215,6 +1218,7 @@ class ACPRuntime(Runtime):
             if session.interrupt_deadline:
                 status = "cancelled"
         except (KeyError, RuntimeError, TypeError, ValueError, OSError, sqlite3.Error) as error:
+            logger.exception("ACP turn failed")
             with self._lock:
                 if session.closing or session.status == "cancelling":
                     status = "cancelled"

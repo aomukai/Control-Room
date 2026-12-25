@@ -369,7 +369,7 @@ def build_parser():
     parser.add_argument("--data-root", default=str(default_root()),
                         help="registered data root (default: $CONTROL_ROOM_DATA_ROOT or the XDG data root)")
     parser.add_argument("--mycelium-source", default=os.environ.get("CONTROL_ROOM_MYCELIUM_SOURCE")
-                        or str(Path.home() / "Ninereeds/Mycelium"),
+                        or str(Path.home() / "Mycelium"),
                         help="native Mycelium source checkout (default: $CONTROL_ROOM_MYCELIUM_SOURCE)")
     commands = parser.add_subparsers(dest="command", required=True)
     status_parser = commands.add_parser("status", help="read-only journal, root and archive inventory")

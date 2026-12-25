@@ -21,7 +21,7 @@ from backup_scheduler import BackupScheduler
 from host import DASHBOARD_WRITES, Handler
 from memories import Library
 
-SOURCE = Path(os.environ.get("CONTROL_ROOM_MYCELIUM_SOURCE", Path.home() / "Ninereeds/Mycelium"))
+SOURCE = Path(os.environ.get("CONTROL_ROOM_MYCELIUM_SOURCE", Path.home() / "Mycelium"))
 INDEX = Path(__file__).resolve().parent.parent / "public" / "index.html"
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
 

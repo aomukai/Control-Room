@@ -17,6 +17,7 @@ workspace would let a sandboxed agent grant itself mounts on a later turn.
 
 from contextlib import ExitStack
 import json
+import logging
 import os
 from hashlib import sha256
 from pathlib import Path
@@ -25,6 +26,8 @@ import stat
 import sys
 
 from storage_authority import reserve_mounts
+
+logger = logging.getLogger(__name__)
 
 # The legacy/global extra-mounts list is deployment configuration, not code. It
 # is read from a JSON file next to this module (or the path named by the
@@ -269,14 +272,33 @@ class NativeLaunch(ExitStack):
         mounts, self.environment = resolve_mounts(workspace_id or workspace_id_for(workspace), data_root=data_root)
         # Toolchain aliases translate path arguments and environment values only.
         # Only sandbox_command grants filesystem access and reserves mount sources.
-        self.paths = {target: str(Path(source).resolve(strict=True)) for source, target, _ in mounts}
+        self.paths = {}
+        for source, target, _ in mounts:
+            resolved = self._resolve_optional(source)
+            if resolved is not None:
+                self.paths[target] = resolved
         self.paths.update({"/workspace": self.cwd, "/profile": str(profile)})
         self.settings = []
         for source, target in settings:
             if target.startswith("/profile/"):
                 self.settings.append((Path(source), Path(target).relative_to("/profile")))
             else:
-                self.paths[target] = str(Path(source).resolve(strict=True))
+                resolved = self._resolve_optional(source)
+                if resolved is not None:
+                    self.paths[target] = resolved
+
+    @staticmethod
+    def _resolve_optional(source):
+        """Resolve a declared mount source, or return ``None`` when it is absent.
+
+        Host configuration may name a toolchain cache that has since been
+        removed; a missing source drops only its own alias instead of failing
+        every native launch."""
+        try:
+            return str(Path(source).resolve(strict=True))
+        except OSError:
+            logger.warning("Sandbox mount source is missing; skipping alias: %s", source)
+            return None
 
     def argument(self, value):
         option, equal, operand = value.partition("=")

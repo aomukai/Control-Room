@@ -19,7 +19,7 @@ import unittest
 from memories import InputError, Library, file_digest
 from storage_migration import relocate, relocate_finish
 
-SOURCE = Path(os.environ.get("CONTROL_ROOM_MYCELIUM_SOURCE", Path.home() / "Ninereeds/Mycelium"))
+SOURCE = Path(os.environ.get("CONTROL_ROOM_MYCELIUM_SOURCE", Path.home() / "Mycelium"))
 
 
 class _Interrupted(Library):

@@ -32,7 +32,7 @@ from simple_chat import SCHEMA as SIMPLE_CHAT
 
 REPO = Path(__file__).resolve().parents[2]
 PERSONAL = REPO / "personal"
-SOURCE = Path(os.environ.get("CONTROL_ROOM_MYCELIUM_SOURCE", Path.home() / "Ninereeds/Mycelium"))
+SOURCE = Path(os.environ.get("CONTROL_ROOM_MYCELIUM_SOURCE", Path.home() / "Mycelium"))
 SCRATCH = Path("/tmp/control-room-phase9a-6e50f9e/StorageLifecycle")
 
 # A child host (the real Library in a separate process) that dies with SIGKILL
