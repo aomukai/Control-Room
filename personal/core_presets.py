@@ -30,7 +30,7 @@ import workshops
 
 DIRECT_PLAN = "chatgpt-plan"
 TASKS = ("conversation", "coding")
-FIELDS = {"name", "endpoint", "model", "cli", "internet", "contextWindow", "maxTokens", "effort"}
+FIELDS = {"name", "endpoint", "model", "cli", "harness", "internet", "contextWindow", "maxTokens", "effort"}
 # The only field an operator may still set on a sealed card: the name. Every other
 # field — connection, limits and reasoning effort — is frozen at seal time, so a run
 # stays attributable to one model and one set of limits. Clone the card to change them.
@@ -128,6 +128,7 @@ class CorePresets:
                 if not db.execute("SELECT 1 FROM pragma_table_info('presets') WHERE name='effort'").fetchone():
                     db.execute("ALTER TABLE presets ADD COLUMN effort TEXT")
                 db.commit()
+            self._harness_schema(db)
             with db:
                 yield db
 
@@ -170,6 +171,22 @@ class CorePresets:
                 db.execute('ALTER TABLE presets ADD COLUMN context_window INTEGER')
             if 'max_tokens' not in existing:
                 db.execute('ALTER TABLE presets ADD COLUMN max_tokens INTEGER')
+
+    @staticmethod
+    def _harness_schema(db):
+        """Add the per-card harness column in place.
+
+        A card's harness is the runtime that executes it, independent of the
+        endpoint and model. NULL means the field is not yet first-class on this
+        row: it reads through to the legacy ``cli`` (see ``_preset``), so every
+        card saved before this column existed keeps resolving exactly as it did.
+        """
+        if db.execute("SELECT 1 FROM pragma_table_info('presets') WHERE name='harness'").fetchone():
+            return
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT 1 FROM pragma_table_info('presets') WHERE name='harness'").fetchone():
+                db.execute("ALTER TABLE presets ADD COLUMN harness TEXT")
 
     @staticmethod
     def _scope_names(db):
@@ -298,6 +315,10 @@ class CorePresets:
         if row is None:
             raise KeyError("Unknown core preset.")
         endpoint, model, cli = row["endpoint"], row["model"], row["cli"]
+        # The runtime that executes the card. A row saved before the field was
+        # first-class (harness NULL) reads through to its legacy CLI, so every
+        # existing card keeps resolving to exactly the runtime it named.
+        harness = (row["harness"] if "harness" in row.keys() else None) or cli
         vision = self._vision(endpoint, model)
         # Compatibility projection for the chat/IDE surfaces that still route by
         # a (runtimeId, provider) pair. Derived, never stored.
@@ -313,7 +334,7 @@ class CorePresets:
             runtime_id, provider = None, None
         return {
             "id": row["id"], "name": row["name"],
-            "endpoint": endpoint, "model": model, "cli": cli,
+            "endpoint": endpoint, "model": model, "cli": cli, "harness": harness,
             "internet": bool(row["internet"]),
             "contextWindow": row["context_window"], "maxTokens": row["max_tokens"],
             "parentId": row["parent_id"], "archived": bool(row["archived"]),
@@ -385,6 +406,16 @@ class CorePresets:
         endpoint = self._optional(settings.get("endpoint"), "endpoint")
         model = self._optional(settings.get("model"), "model")
         cli = self._optional(settings.get("cli"), "CLI")
+        harness = self._optional(settings.get("harness"), "harness")
+        # ``harness`` is the first-class runtime field; ``cli`` is its legacy
+        # spelling. A caller may name either: an explicit harness is canonical and
+        # mirrors onto the CLI so every legacy reader keeps working, while an old
+        # caller's CLI fills the harness, and a card that names neither leaves both
+        # unset. The two never disagree once a card is saved.
+        if harness is not None:
+            cli = harness
+        else:
+            harness = cli
         if model is not None and MODEL.fullmatch(model) is None:
             raise InputError("Enter a valid model ID, for example deepseek/deepseek-v4.1-flash.")
         if old and old.get("runtimeId") == "chatgpt-plan-omp" and "endpoint" not in row and cli == "oh-my-pi":
@@ -394,7 +425,7 @@ class CorePresets:
                 raise InputError("Choose a subscription model and Oh My Pi.")
         elif endpoint is not None and not self._known_endpoint(endpoint):
             raise InputError("Choose a saved OpenAI-compatible endpoint.")
-        if cli is not None and not self._known_cli(cli):
+        if harness is not None and not self._known_cli(harness):
             raise InputError("Choose an available CLI runtime.")
         internet = settings.get("internet")
         if internet is None:
@@ -416,7 +447,8 @@ class CorePresets:
                 raise InputError(str(error)) from error
         context_window = self._limit(settings.get("contextWindow"), "context window")
         max_tokens = self._limit(settings.get("maxTokens"), "maximum output tokens")
-        return name, name_key(name), endpoint, model, cli, internet, context_window, max_tokens, effort
+        return (name, name_key(name), endpoint, model, cli, harness, internet,
+                context_window, max_tokens, effort)
 
     def list(self):
         with self._db() as db:
@@ -449,9 +481,9 @@ class CorePresets:
                 # seals it (see seal()). A clone of a sealed card is likewise a new
                 # editable card, so the original's history stays attributable.
                 db.execute("""INSERT INTO presets
-                    (id,name,name_key,endpoint,model,cli,internet,context_window,max_tokens,
+                    (id,name,name_key,endpoint,model,cli,harness,internet,context_window,max_tokens,
                      effort,parent_id)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (preset_id, *settings, parent and parent['id']))
                 return self._preset(db.execute("SELECT * FROM presets WHERE id=?", (preset_id,)).fetchone())
         except sqlite3.IntegrityError:
@@ -505,11 +537,12 @@ class CorePresets:
                 sql = "UPDATE presets SET name=?, name_key=? WHERE id=?"
                 values = (name, name_key(name), preset_id)
             else:
-                name, key, endpoint, model, cli, internet, context_window, max_tokens, effort = self._validate(
-                    row, self._preset(current))
-                sql = ("UPDATE presets SET name=?, name_key=?, endpoint=?, model=?, cli=?, internet=?,"
-                       " context_window=?, max_tokens=?, effort=? WHERE id=?")
-                values = (name, key, endpoint, model, cli, internet, context_window, max_tokens, effort, preset_id)
+                (name, key, endpoint, model, cli, harness, internet, context_window, max_tokens,
+                 effort) = self._validate(row, self._preset(current))
+                sql = ("UPDATE presets SET name=?, name_key=?, endpoint=?, model=?, cli=?, harness=?,"
+                       " internet=?, context_window=?, max_tokens=?, effort=? WHERE id=?")
+                values = (name, key, endpoint, model, cli, harness, internet, context_window,
+                          max_tokens, effort, preset_id)
             try:
                 db.execute(sql, values)
             except sqlite3.IntegrityError:

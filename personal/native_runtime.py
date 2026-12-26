@@ -603,6 +603,12 @@ class Runtime:
         self._plan = plan
         self._runtime_name = runtime_name
         self._runtime_id = runtime_id
+        # A card-bound runtime (see AgentRuntimes.codex_card_runtime) carries its
+        # own endpoint binding — (endpoint, model, effort) and the bearer key —
+        # instead of reading the host environment. A plain runtime leaves both
+        # unset and behaves exactly as before.
+        self._binding = None
+        self._binding_key = None
         # Desktop notification of host lifecycle facts, resolved per delivery
         # (see _notify): an explicit one for a test, else the host's process one.
         self.notifier = notifier
@@ -789,10 +795,16 @@ class Runtime:
         # environment's own default for this runtime.
         effort = session.effort or effort
         if endpoint:
+            fields = ('{ name="Control Room localhost", '
+                      f'base_url={json.dumps(endpoint)}, wire_api="responses", requires_openai_auth=false')
+            if self._binding_key:
+                # A card-bound endpoint keeps its key out of argv, in the child's
+                # environment, exactly as the plan provider carries ACCESS_TOKEN.
+                env["CONTROL_ROOM_CODEX_LOCAL_KEY"] = self._binding_key
+                fields += ', env_key="CONTROL_ROOM_CODEX_LOCAL_KEY"'
             args += [
                 "-c", 'model_provider="control_room_local"',
-                "-c", 'model_providers.control_room_local={ name="Control Room localhost", '
-                f'base_url={json.dumps(endpoint)}, wire_api="responses", requires_openai_auth=false }}',
+                "-c", f"model_providers.control_room_local={fields} }}",
             ]
         # A configured Codex (no local endpoint) runs on its own ~/.codex
         # configuration and login, mounted above.
@@ -803,8 +815,17 @@ class Runtime:
         stderr_path = agent_stderr.capture(self._data_root, self._runtime_id, session.conversation)
         return _AppServer(args, env, native=native, stderr_path=stderr_path)
 
+    def _provider_settings(self):
+        """The (endpoint, model, effort) this runtime drives.
+
+        A card-bound Codex runtime carries its own binding; every other runtime
+        reads the host environment, exactly as before."""
+        if self._binding is not None:
+            return self._binding
+        return self._env_provider_settings()
+
     @staticmethod
-    def _provider_settings():
+    def _env_provider_settings():
         endpoint = os.environ.get("CONTROL_ROOM_CODEX_MODEL_URL", "").strip()
         model = os.environ.get("CONTROL_ROOM_CODEX_MODEL", "").strip()
         effort = os.environ.get("CONTROL_ROOM_CODEX_REASONING_EFFORT", "").strip()
@@ -835,8 +856,15 @@ class Runtime:
 
     def _selected_effort(self, provider, model, effort, core_preset):
         if core_preset is not None:
-            if (
-                not isinstance(core_preset, dict) or core_preset.get("runtimeId") != self._runtime_id
+            if not isinstance(core_preset, dict):
+                raise ValueError("The selected core preset does not match this runtime.")
+            if self._binding is not None:
+                # A card-bound runtime owns its endpoint, model and level, so the
+                # card projection (which reports its endpoint as runtimeId) is not
+                # matched field-for-field here; its pinned effort is taken as-is.
+                pass
+            elif (
+                core_preset.get("runtimeId") != self._runtime_id
                 or core_preset.get("provider") != provider or core_preset.get("model") != model
                 or (effort is not None and core_preset.get("effort") != effort)
             ):

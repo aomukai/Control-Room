@@ -22,7 +22,7 @@ from acp_runtime import AgentRuntimes, ACPRuntime
 from core_presets import CorePresets
 from host import NATIVE_ROUTE, Handler
 from memory_access import MemoryAccess
-from native_runtime import Runtime
+from native_runtime import Runtime, _Session
 from openai_provider import OpenAICompatible
 
 
@@ -252,6 +252,60 @@ class WorkspaceCards(TestCase):
         self.assertNotIn(agent._runtime_id, self.agents.catalog)
         with self.assertRaises(ValueError):
             self.agents.history(agent._runtime_id, SCOPE, 'project', self.path)
+
+    def test_codex_card_binds_its_own_endpoint_and_level(self):
+        # A card naming the Codex harness runs on a native Codex runtime bound to
+        # the card's own loopback endpoint, model and level — not on the default
+        # runtime and not from the host environment.
+        local = self.providers.configure({'name': 'Local', 'baseUrl': 'http://127.0.0.1:18081/v1',
+                                          'apiKey': 'strata-proxy', 'models': ['vendor/exact']})
+        card = self.cards.create({'name': 'Local', 'endpoint': local['id'], 'model': 'vendor/exact',
+                                  'cli': 'codex', 'effort': 'high'})
+        self.assertEqual((card['harness'], card['provider']), ('codex', 'openai-compatible'))
+        runtime, config = self.route(card)
+        agent = self.agents.card_items[runtime]
+        self.assertIsInstance(agent, Runtime)
+        self.assertIsNot(agent, self.codex)
+        self.assertTrue(runtime.startswith('codex-card-'))
+        self.assertEqual(agent._provider_settings(), ('http://127.0.0.1:18081/v1', 'vendor/exact', 'high'))
+        self.assertEqual(agent._binding_key, 'strata-proxy')
+        self.assertEqual((config['provider'], config['model'], config['effort']), ('configured', None, 'high'))
+        # The projection reports the endpoint as its runtimeId, not the runtime's
+        # own id; a bound runtime owns endpoint, model and level, so its pinned
+        # effort is taken as-is rather than matched field-for-field.
+        self.assertEqual(agent._selected_effort('configured', None, 'high', card), 'high')
+        # The same card resolves to the same bound runtime on every lookup.
+        self.assertIs(self.agents.card_items[runtime], agent)
+        # A non-loopback endpoint is refused, never silently run remotely.
+        remote = self.providers.configure({'name': 'Remote', 'baseUrl': 'https://example.invalid/v1'})
+        with self.assertRaises(ValueError):
+            self.route(self.cards.create({'name': 'Remote', 'endpoint': remote['id'],
+                                          'model': 'vendor/exact', 'cli': 'codex'}))
+
+    def test_codex_card_launch_keeps_its_key_out_of_argv(self):
+        local = self.providers.configure({'name': 'Local', 'baseUrl': 'http://127.0.0.1:18081/v1',
+                                          'apiKey': 'strata-proxy', 'models': ['vendor/exact']})
+        card = self.cards.create({'name': 'Local', 'endpoint': local['id'], 'model': 'vendor/exact',
+                                  'cli': 'codex', 'effort': 'high'})
+        agent = self.agents.card_runtime(card)
+        session = _Session('turn', SCOPE, 'project', str(self.path), 'c' * 32, None,
+                           provider='configured', model='vendor/exact', effort='high')
+        server = Mock()
+        with patch('native_runtime._AppServer', return_value=server) as launch, \
+                patch('native_runtime.sandbox_command', return_value=['/bin/true', 'app-server']), \
+                patch('native_runtime.mcp_server', return_value=None), \
+                patch('native_runtime.agent_stderr.capture', return_value=None), \
+                patch.object(Path, 'home', return_value=self.path):
+            self.assertIs(agent._launch(session, '/bin/true'), server)
+        args, env = launch.call_args.args
+        self.assertEqual(env['CONTROL_ROOM_CODEX_LOCAL_KEY'], 'strata-proxy')
+        self.assertIn('model_provider="control_room_local"', args)
+        self.assertIn('model_providers.control_room_local={ name="Control Room localhost", '
+                      'base_url="http://127.0.0.1:18081/v1", wire_api="responses", '
+                      'requires_openai_auth=false, env_key="CONTROL_ROOM_CODEX_LOCAL_KEY" }', args)
+        self.assertNotIn('strata-proxy', args)
+        self.assertIn('model="vendor/exact"', args)
+        self.assertIn('model_reasoning_effort="high"', args)
 
     def test_card_consent_isolated_and_destination_bound(self):
         first, second = self.card(), self.card('Two')

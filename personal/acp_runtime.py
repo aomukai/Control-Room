@@ -20,7 +20,7 @@ import agent_stderr
 import rollover
 from agent_sandbox import NativeLaunch, sandbox_command
 from yolo import yolo_enabled
-from assistant_provider import _split_inline_images, MAX_INLINE_IMAGE_BASE64
+from assistant_provider import _split_inline_images, MAX_INLINE_IMAGE_BASE64, loopback_base_url
 from memories import InputError, checked_path, clean_text, MAX_MESSAGE_BYTES
 from omp_catalog import OmpCatalog
 from omp_tunnel import prepare_tunnel
@@ -1524,13 +1524,35 @@ def plan_omp(card):
                 and card.get("cli") == "oh-my-pi" and not card.get("endpoint") and card.get("model"))
 
 
+def card_harness(card):
+    """The runtime that executes a card: its stored harness, else the legacy CLI.
+
+    ``harness`` is the first-class field; ``cli`` is its legacy spelling, so a
+    card saved before the field existed (harness NULL) still resolves to the CLI
+    it named (see ``CorePresets._preset``)."""
+    if not card:
+        return None
+    return card.get("harness") or card.get("cli")
+
+
 def omp_card(card):
     if plan_omp(card):
         return True
     if not card or not card.get("endpoint") or not card.get("model"):
         return False
-    cli = card.get("cli") or ""
-    return cli == "oh-my-pi" or bool(re.fullmatch(r"omp-model-[a-f0-9]{24}", cli))
+    harness = card_harness(card) or ""
+    return harness == "oh-my-pi" or bool(re.fullmatch(r"omp-model-[a-f0-9]{24}", harness))
+
+
+def codex_card(card):
+    """Whether a card resolves to the native Codex harness on its own endpoint.
+
+    Codex already speaks an OpenAI-compatible endpoint (see
+    ``native_runtime.Runtime._launch``); this only lets a card name that pairing
+    instead of being forced onto Oh My Pi."""
+    if not card or not card.get("endpoint") or not card.get("model"):
+        return False
+    return card_harness(card) == "codex"
 
 
 class AgentRuntimes:
@@ -1542,6 +1564,10 @@ class AgentRuntimes:
         # starts re-resolves a registry card through this, so a caller cannot
         # execute a card this host never resolved.
         self.registry = registry
+        # The saved OpenAI-compatible providers back a card's own endpoint: an
+        # Oh My Pi profile reads them through OmpCatalog, a Codex card through
+        # agent_snapshot (see codex_card_runtime).
+        self.providers = providers
         self.items = {"codex": codex}
         codex.continuation = self.continue_turn
         codex.registry = registry
@@ -1710,12 +1736,16 @@ class AgentRuntimes:
             return self.choices()
 
     def card_runtime(self, card, *, required=True):
-        # A saved OMP CLI is a harness, not the endpoint/model selection. Keep
-        # card profiles out of the manually selectable registry and its defaults.
+        # A card names the harness that executes it. Oh My Pi builds a per-card
+        # OMP profile; Codex binds the card's own endpoint on the command line.
+        # Keep card profiles out of the manually selectable registry and defaults.
         with self.lock:
+            if codex_card(card):
+                return self.codex_card_runtime(card, required=required)
             if not omp_card(card) or card["cli"] in self.custom.rows or (
                     card["cli"] in self.configured and card["cli"] not in self.omp_ids):
-                raise InputError("Choose Oh My Pi and a saved endpoint and model for this workspace.")
+                raise InputError("Choose a supported harness and a saved endpoint and model "
+                                 "for this workspace.")
             if plan_omp(card):
                 row = {"name": ("ChatGPT · " + card["model"])[:64], "command": "omp", "args": ["acp"],
                        "modelBinding": ["chatgpt-plan", card["model"]]}
@@ -1760,8 +1790,38 @@ class AgentRuntimes:
                 agent._plan = self.items["codex"]._plan
             return agent
 
+    def codex_card_runtime(self, card, *, required=True):
+        """A native Codex runtime bound to one card's own endpoint, model and effort.
+
+        Codex is not Oh My Pi: it takes its endpoint binding on the command line
+        (``-c model_providers.control_room_local``), so this runtime carries the
+        binding instead of reading a generated profile. The endpoint is validated
+        here as a loopback Responses endpoint (see ``loopback_base_url``); a card
+        naming a remote endpoint is refused rather than silently run elsewhere.
+        """
+        if self.providers is None:
+            raise InputError("Choose a saved OpenAI-compatible endpoint.")
+        entry, key = self.providers.agent_snapshot(card["endpoint"])
+        try:
+            endpoint = loopback_base_url(entry.get("baseUrl"))
+        except ValueError as error:
+            raise InputError(str(error)) from error
+        model, effort = card["model"], card.get("effort")
+        binding = json.dumps([card["id"], endpoint, model, effort]).encode()
+        runtime_id = "codex-card-" + sha256(binding).hexdigest()[:24]
+        agent = self.card_items.get(runtime_id)
+        if agent is None:
+            agent = Runtime(self.root, conversations=self.conversations, plan=self.items["codex"]._plan,
+                            runtime_name=("Codex · " + model)[:64], runtime_id=runtime_id)
+            agent.continuation = self.continue_turn
+            agent.registry = self.registry
+            self.card_items[runtime_id] = agent
+        agent._binding = (endpoint, model, effort)
+        agent._binding_key = key or None
+        return agent
+
     def _workspace_agent(self, runtime_id, workspace, path, card, *, scopeless=False):
-        if not omp_card(card):
+        if not (omp_card(card) or codex_card(card)):
             return None
         # A scopeless conversation names its card but no workspace; the card
         # runtime is resolved all the same (its selection is still validated),
@@ -1801,7 +1861,7 @@ class AgentRuntimes:
             # A scopeless card conversation must stay on the card's own ACP
             # runtime: its grant, thread and continuity live in that runtime's
             # database, so it is never diverted to the workspace-less Workbench.
-            scopeless = options.get("profile") == CONVERSATION_PROFILE and omp_card(card)
+            scopeless = options.get("profile") == CONVERSATION_PROFILE and (omp_card(card) or codex_card(card))
             agent = self._workspace_agent(runtime_id, workspace, path, card, scopeless=scopeless)
             if agent is None:
                 agent = self.items.get(runtime_id)
@@ -1930,7 +1990,7 @@ class AgentRuntimes:
             card = resume.get("core_preset")
             # A restarted card conversation resolves the same way it started:
             # scopeless, on the card's own runtime, never the Workbench.
-            scopeless = resume.get("profile") == CONVERSATION_PROFILE and omp_card(card)
+            scopeless = resume.get("profile") == CONVERSATION_PROFILE and (omp_card(card) or codex_card(card))
             agent = self._workspace_agent(runtime_id, workspace, path, card, scopeless=scopeless)
             if agent is None:
                 agent = self.items.get(runtime_id)
