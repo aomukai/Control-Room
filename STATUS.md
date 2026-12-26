@@ -898,3 +898,31 @@ on its `main`.
 - Evidence: workshops/ninereeds/verify-2026-12-27/{stage2d_proof.py, stage2d-result.json}
   (the isolated host data root /home/aomukai/ninereeds-iso2d was removed after the run).
 - Verdict: PASS.
+
+## Stage 1 recovery: a pending continuation outlives a host restart (2026-12-27)
+- PR #63, "feat(recovery): continue the checkpoint a restart outlived (Stage 1)", head 9925d50,
+  merged into `main` as merge commit 6ad2e5c; local `main` == `origin/main` == 6ad2e5c, tree
+  clean. The change: a conversation-profile turn on a custom ACP runtime whose ripcord handover
+  is accepted with `continuation="resume"` and no blockers writes a durable
+  `continuation='pending'` row plus a checkpoint snapshot, and the host keeps the successor
+  himself; `AgentRuntimes.adopt_pending()` re-arms that row at host startup, so a pending
+  continuation outlives the process that created it.
+- Stage 1 proof on an isolated host (:8796, data root `/home/aomukai/ninereeds-iso1` outside the
+  repo, venv python, custom runtime `stage1-fake`): PASS, 19/19 checks. The harness watched the
+  predecessor row and, the instant it read `continuation='pending'` with a snapshot, SIGSTOPped
+  the host and asserted the conversation still held exactly one turn (it won that freeze
+  window); then SIGKILL + restart on the same root and port. The restarted host started exactly
+  one successor (9b3a37ac) whose `predecessor` is the frozen turn (88e72eba), whose question is
+  exactly "Resume from your verified checkpoint.", and whose prompt carried the checkpoint
+  payload (objective/verified/outstanding/next_action markers) with no operator marker; the
+  predecessor's lifecycle was exactly ["checkpoint.accepted","continuation.started"] with no
+  continuation.failed and no pending_decisions row; `GET /api/version` answered after the
+  restart.
+- The effective production `ExecStart` is the drop-in `control-room.service.d/override.conf` →
+  `/usr/bin/env -C /home/aomukai/Control-Room /home/aomukai/Control-Room/run.sh …`, so
+  restarting the unit deploys the current checkout; the table rows near the top of this file
+  that name `/home/aomukai/Control-Room-stable` are stale (that path no longer exists).
+- Evidence: workshops/ninereeds/stage1-proof/{stage1_proof.py, fake_acp_agent.py,
+  stage1-result.json, SPEC.md, evidence/run.log}; isolated data root
+  `/home/aomukai/ninereeds-iso1` kept for inspection (outside the repo).
+- Verdict: PASS.
