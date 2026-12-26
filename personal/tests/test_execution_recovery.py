@@ -9,6 +9,7 @@ continuation stays re-adoptable and the startup path arms it through the registr
 Run with: PYTHONPATH=personal python3 -B -m unittest tests.test_execution_recovery
 """
 
+import json
 import threading
 import unittest
 import uuid
@@ -95,6 +96,34 @@ class PendingContinuationSurvivesRestart(unittest.TestCase):
         self.assertEqual(row["continuation"], "pending",
                          "a restart failed a continuation the host could still re-adopt")
         self.assertIsNone(row["continuation_error"])
+
+    def test_a_pending_snapshot_survives_its_resolution_and_ignores_a_caller(self):
+        """The bounded snapshot is written with the pending continuation, is read
+        back by a fresh store, and is never cleared by the resolution that
+        follows it. A caller-owned continuation is never listed: its caller
+        starts it, never the host."""
+        snapshot = {"digest": "ab" * 32, "owner": "host", "workspaceId": "ws",
+                    "path": "/tmp/project", "resume": {"runtime_id": "codex"}}
+        self.store.seed(self.chat, self.turn, state="running")
+        self.store.finish_native(self.scope, self.chat, self.turn, "complete", "answer",
+                                 continuation="pending", continuation_snapshot=snapshot)
+        caller = uuid.uuid4().hex
+        self.store.seed(self.chat, caller, owner="caller", state="running")
+        self.store.finish_native(self.scope, self.chat, caller, "complete", "answer",
+                                 continuation="pending", continuation_snapshot=snapshot)
+        pending = self.store.pending_continuations(self.scope)
+        self.assertEqual(pending, [{"turnId": self.turn, "conversationId": self.chat,
+                                    "snapshot": snapshot}])
+        # A second store on the same directory rebuilds the same snapshot.
+        self.assertEqual(Store(self.tmp.name, self.scope).pending_continuations(self.scope), pending)
+        # Resolution moves the continuation on, and keeps the snapshot it was
+        # adopted from: the same turn is never left without a way back.
+        self.store.set_continuation(self.scope, self.chat, self.turn, "started", session_id="s" * 32)
+        with self.store.db(self.scope) as db:
+            stored = db.execute("SELECT continuation_snapshot FROM turns WHERE id=?",
+                                (self.turn,)).fetchone()["continuation_snapshot"]
+        self.assertEqual(json.loads(stored), snapshot)
+        self.assertEqual(self.store.pending_continuations(self.scope), [])
 
     def test_startup_records_no_continuation_failure_event(self):
         """No lifecycle event may claim a continuation failed merely because the

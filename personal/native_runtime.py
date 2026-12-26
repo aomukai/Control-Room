@@ -1407,23 +1407,18 @@ class Runtime:
             raise ValueError("Unknown turn for this conversation.")
         return session
 
-    def _recovered_predecessor(self, mycelium_id, conversation_id, decision_id):
-        """Rebuild the paused turn a restart left without a live session.
+    def _rebuilt_predecessor(self, mycelium_id, conversation_id, turn_id, snapshot, *, waiting):
+        """Rebuild a predecessor turn a restart left without a live session.
 
-        Only the durable decision and its continuation snapshot survive, so the
-        result is a synthetic completed checkpoint: enough to replay the same
-        answer path (claim, start, settle), never a session that emits events.
-        ``decision_id`` may be None for a browser reply that names no decision."""
-        if self._conversations is None:
-            return None
-        try:
-            recovered = self._conversations.recoverable_decision(mycelium_id, conversation_id)
-        except (OSError, sqlite3.Error, ValueError, KeyError):
-            return None
-        if recovered is None:
-            return None
-        decision, snapshot = recovered["decision"], recovered["snapshot"]
-        if decision_id is not None and decision["id"] != decision_id:
+        Only the bounded continuation snapshot survives, so the result is a
+        synthetic completed checkpoint: enough to replay the same start path
+        (verify the seal, start the successor, settle), never a session that
+        emits events. The snapshot's digest, binding and profile are validated
+        against the durable conversation row, so a rebuilt turn is never the one
+        a default would guess. ``waiting`` is the difference between the two
+        pauses: a decision waits for the user's reply, a pending continuation
+        waits only for its sealed checkpoint to be armed."""
+        if self._conversations is None or not isinstance(snapshot, dict):
             return None
         digest, resume = snapshot.get("digest"), snapshot.get("resume")
         if (not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
@@ -1450,13 +1445,45 @@ class Runtime:
         else:
             return None
         owner = snapshot.get("owner")
-        session = _Session(decision["turnId"], mycelium_id, workspace, path, conversation_id, row[3])
+        session = _Session(turn_id, mycelium_id, workspace, path, conversation_id, row[3])
         session.status, session.rollover_enabled, session.rollover_saved = "completed", True, True
-        session.ripcord_wait = True
+        session.ripcord_wait = waiting
         session.ripcord_digest = digest
         session.continuation_owner = owner if owner in ("host", "caller") else "host"
         session.profile = profile
         session.resume = dict(resume)
+        return session
+
+    def _recovered_predecessor(self, mycelium_id, conversation_id, decision_id):
+        """Rebuild the paused turn a restart left without a live session, from
+        its durable decision and continuation snapshot. ``decision_id`` may be
+        None for a browser reply that names no decision."""
+        if self._conversations is None:
+            return None
+        try:
+            recovered = self._conversations.recoverable_decision(mycelium_id, conversation_id)
+        except (OSError, sqlite3.Error, ValueError, KeyError):
+            return None
+        if recovered is None:
+            return None
+        decision, snapshot = recovered["decision"], recovered["snapshot"]
+        if decision_id is not None and decision["id"] != decision_id:
+            return None
+        return self._rebuilt_predecessor(mycelium_id, conversation_id, decision["turnId"],
+                                         snapshot, waiting=True)
+
+    def _adopted_continuation(self, mycelium_id, conversation_id, turn_id, snapshot):
+        """Rebuild the checkpoint a restart left with its continuation pending.
+
+        The returned session is waiting to be armed through the registry
+        (``_schedule_continuation``); it is never started here. The same waiter
+        that arms a live checkpoint verifies the seal and starts the successor,
+        so adoption adds no second start path."""
+        session = self._rebuilt_predecessor(mycelium_id, conversation_id, turn_id, snapshot,
+                                            waiting=False)
+        if session is None:
+            return None
+        session.continuation = "waiting"
         return session
 
     def rollover_ready(self, scope, turn, workspace, *, resume=False):
@@ -2165,7 +2192,9 @@ class Runtime:
                 if session.server is not None:
                     session.server.terminate()
         for session in sessions:
-            if session.worker.is_alive():
+            # A checkpoint re-adopted after a restart is rebuilt from its snapshot
+            # and never spawned a worker of its own; only live ones are joined.
+            if session.worker is not None and session.worker.is_alive():
                 session.worker.join(timeout=12)
 
     def _turn_recall(self, session):
@@ -2481,7 +2510,12 @@ class Runtime:
                 saved = bool(checkpoint(answer))
             else:
                 saved = False
-            pending = saved and self._can_arm_continuation(session)
+            # The bounded snapshot written with the row is what a restart
+            # rebuilds the turn from (see AgentRuntimes.adopt_pending), so only
+            # arm a continuation a snapshot can actually describe: a pending
+            # continuation with no way back would be a lie.
+            snapshot = self._continuation_snapshot(session)
+            pending = saved and self._can_arm_continuation(session) and snapshot is not None
             session.capture_messages.clear()
         try:
             work = bool(session.capture_tools) or session.capture_size > 0 or bool(handoff)
@@ -2491,6 +2525,7 @@ class Runtime:
                 state, answer, activity=activity, error=error, observed=session.observed,
                 capture=work, delegations=delegations or None,
                 continuation="pending" if pending else None,
+                continuation_snapshot=snapshot if pending else None,
             )
         except (KeyError, OSError, RuntimeError, ValueError, sqlite3.Error):
             with self._lock:

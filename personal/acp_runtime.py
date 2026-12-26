@@ -1959,6 +1959,30 @@ class AgentRuntimes:
                             })
             return found
 
+    def _restart_transport(self, snapshot):
+        """Resolve the runtime a restart must use for the turn in ``snapshot``.
+
+        The live selection is gone, so the recorded binding alone decides: a
+        card on its own runtime (scopeless for a conversation), a configured
+        runtime, or the workspace-less Workbench. The resolution mirrors the
+        ordinary start exactly, never a first or any available runtime."""
+        resume = snapshot.get("resume") if isinstance(snapshot.get("resume"), dict) else {}
+        runtime_id = resume.get("runtime_id")
+        workspace, path = snapshot.get("workspaceId"), snapshot.get("path")
+        with self.lock:
+            self._refresh()
+            card = resume.get("core_preset")
+            # A restarted card conversation resolves the same way it started:
+            # scopeless, on the card's own runtime, never the Workbench.
+            scopeless = resume.get("profile") == CONVERSATION_PROFILE and (omp_card(card) or codex_card(card))
+            agent = self._workspace_agent(runtime_id, workspace, path, card, scopeless=scopeless)
+            if agent is None:
+                agent = self.items.get(runtime_id)
+                if agent is None or not self.catalog.get(runtime_id, {}).get("available"):
+                    raise InputError("The runtime that started this checkpoint is no longer available. "
+                                     "Cancel the decision, or start a new turn.")
+            return agent if scopeless else self._transport(agent, workspace, path)
+
     def answer_decision(self, scope, turn, decision_id, answer):
         """Answer a paused checkpoint whether or not its turn still lives.
 
@@ -1982,23 +2006,44 @@ class AgentRuntimes:
         if not isinstance(snapshot, dict):
             raise InputError("The runtime session for this checkpoint did not survive the restart. "
                              "Cancel the decision, or start a new turn.")
-        resume = snapshot.get("resume") if isinstance(snapshot.get("resume"), dict) else {}
-        runtime_id = resume.get("runtime_id")
-        workspace, path = snapshot.get("workspaceId"), snapshot.get("path")
-        with self.lock:
-            self._refresh()
-            card = resume.get("core_preset")
-            # A restarted card conversation resolves the same way it started:
-            # scopeless, on the card's own runtime, never the Workbench.
-            scopeless = resume.get("profile") == CONVERSATION_PROFILE and (omp_card(card) or codex_card(card))
-            agent = self._workspace_agent(runtime_id, workspace, path, card, scopeless=scopeless)
-            if agent is None:
-                agent = self.items.get(runtime_id)
-                if agent is None or not self.catalog.get(runtime_id, {}).get("available"):
-                    raise InputError("The runtime that started this checkpoint is no longer available. "
-                                     "Cancel the decision, or start a new turn.")
-            runtime = agent if scopeless else self._transport(agent, workspace, path)
-        return runtime.answer_decision(scope, turn, decision_id, answer)
+        return self._restart_transport(snapshot).answer_decision(scope, turn, decision_id, answer)
+
+    def adopt_pending(self):
+        """Re-arm the continuations a restart left pending.
+
+        A pending continuation's sealed checkpoint is still durable and its
+        bounded snapshot is enough to rebuild the turn, so the host adopts it at
+        startup exactly as it would have armed it live: the same waiter verifies
+        the seal and starts the single successor, with no operator prompt.
+        Best effort and idempotent: one scope or one turn that cannot be rebuilt
+        is left pending, never raised, and a second call starts nothing."""
+        try:
+            scopes = self.conversations.stored_scopes()
+        except (OSError, sqlite3.Error, ValueError, KeyError):
+            return
+        for scope in scopes:
+            try:
+                pending = self.conversations.pending_continuations(scope)
+            except (OSError, sqlite3.Error, ValueError, KeyError):
+                continue
+            for turn in pending:
+                try:
+                    self._adopt_one(scope, turn)
+                except (InputError, OSError, RuntimeError, sqlite3.Error, ValueError, KeyError):
+                    continue
+
+    def _adopt_one(self, scope, turn):
+        """Adopt one pending continuation, or leave it pending. Never raises."""
+        snapshot = turn["snapshot"]
+        runtime = self._restart_transport(snapshot)
+        session = runtime._adopted_continuation(scope, turn["conversationId"], turn["turnId"], snapshot)
+        if session is None:
+            return
+        with runtime._lock:
+            if session.id in runtime._sessions:
+                return  # already live or already adopted: one successor per turn
+            runtime._sessions[session.id] = session
+        runtime._schedule_continuation(session)
 
     def for_turn(self, scope, session_id):
         runtime = self.owns(scope, session_id)

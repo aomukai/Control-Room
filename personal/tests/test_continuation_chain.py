@@ -18,6 +18,7 @@ import threading
 import unittest
 import uuid
 from contextlib import closing, contextmanager
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
@@ -160,6 +161,10 @@ class ContinuationChainTest(Base):
             turn.remember_message("answer", "the reply")  # the agent's captured answer
         for key, value in fields.items():
             setattr(turn, key, value)
+        if turn.ripcord_payload is not None:
+            # A real acceptance records the handover's own digest. Without it the
+            # turn has no bounded continuation snapshot and cannot be re-adopted.
+            turn.ripcord_digest = sha256(turn.ripcord_payload.encode()).hexdigest()
         self.runtime._sessions[turn.id] = turn
         return turn
 
@@ -225,16 +230,23 @@ class ContinuationChainTest(Base):
         self.assertTrue(recorded["terminal"])
         self.assertEqual(self.started, [])
 
-    def test_a_pending_continuation_left_by_a_restart_resolves_in_the_read_path(self):
+    def test_a_pending_continuation_left_by_a_restart_stays_pending_in_the_read_path(self):
+        """The read path never resolves a pending continuation a restart left:
+        the checkpoint is durable and re-adoptable, so a reader is never shown a
+        failure the host did not observe and no successor is started by reading."""
         self.store.seed(self.chat, self.turn_session.id)
         self.finish(self.turn_session, arm=False)
         self.assertEqual(self.turn(self.turn_session.id)["continuation"]["state"], "pending")
         self.store.recovered_scope = None  # a restart: no waiter survived
         recovered = self.turn(self.turn_session.id)
         self.assertEqual(recovered["state"], "complete")
-        self.assertEqual(recovered["continuation"]["state"], "failed")
-        self.assertIn("restart", recovered["continuation"]["message"])
-        self.assertTrue(recovered["terminal"])
+        self.assertEqual(recovered["continuation"],
+                         {"state": "pending", "owner": "host", "sessionId": None, "message": None})
+        kinds = [event["kind"] for event in self.store.lifecycle(self.scope)["events"]]
+        self.assertNotIn("continuation.failed", kinds)
+        self.assertEqual(self.started, [])
+        self.assertEqual([entry["turnId"] for entry in self.store.pending_continuations(self.scope)],
+                         [self.turn_session.id])
 
     def test_cancel_stops_the_live_successor(self):
         self.store.seed(self.chat, self.turn_session.id)
@@ -435,6 +447,8 @@ class AcpContinuationTest(Base):
     def test_an_acp_turn_arms_and_records_the_same_continuation_chain(self):
         session = _Session(self.turn_id, self.scope, "ws", self.workspace_path, self.chat, None)
         session.rollover_enabled, session.ripcord_payload = True, PAYLOAD
+        session.ripcord_digest = sha256(PAYLOAD.encode()).hexdigest()
+        session.resume = {"runtime_id": self.runtime._runtime_id, "provider": "configured"}
         self.runtime._sessions[session.id] = session
         self.store.seed(self.chat, session.id)
         self.runtime._run(session, "true", "do the thing", [])
@@ -457,6 +471,8 @@ class AcpContinuationTest(Base):
     def test_an_acp_turn_with_a_pending_question_is_not_continued(self):
         session = _Session(self.turn_id, self.scope, "ws", self.workspace_path, self.chat, None)
         session.rollover_enabled, session.ripcord_payload = True, PAYLOAD
+        session.ripcord_digest = sha256(PAYLOAD.encode()).hexdigest()
+        session.resume = {"runtime_id": self.runtime._runtime_id, "provider": "configured"}
         session.ripcord_wait = True  # the handover stopped to ask a question
         self.runtime._sessions[session.id] = session
         self.store.seed(self.chat, session.id)
