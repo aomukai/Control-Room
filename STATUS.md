@@ -951,3 +951,28 @@ on its `main`.
   OK. PR CI: ubuntu PASS (both runs); the windows jobs fail with the same pre-existing
   environment artifacts PR #63 had.
 - Verdict: PASS.
+
+## Stage 1 deploy: control-room.service restarted onto f9afc6e (2026-12-27)
+- f9afc6e is live: the production unit (`~/.config/systemd/user/control-room.service`, ExecStart
+  `/usr/bin/env -C /home/aomukai/Control-Room run.sh --port 8765 --data-root
+  /home/aomukai/.local/share/control-room/personal --mycelium-source /home/aomukai/Mycelium
+  --workspace /home/aomukai/Control-Room --omp-model trainbox-qwen/qwen4-35b-a3b --service`) was
+  restarted by the detached unit `ninereeds-stage1-deploy` — a restart SIGKILLs the agent session
+  in the service cgroup, which is why the deploy records its own evidence. MainPID 2933889 →
+  2956264 at 03:15:17 JST, later than the newest edited module (STATUS.md, 03:15:06); HEAD
+  f9afc6e == origin/main, worktree clean.
+- The first pass left its verdict at FAIL for two checker bugs, not deployment bugs: it probed
+  `/api/version` unpaired (401 — the app answers only a paired browser) and counted the old
+  process's expected shutdown traceback (`RuntimeError: The runtime connection closed.` — the
+  restart killing its own agent) as a deploy failure. `stage1-deploy/deploy.sh` now pairs through
+  `host.py --print-launch-url` with the service's own `--data-root`/`--port`, and counts
+  tracebacks under the new MainPID only.
+- Re-verified on the running host with `STAGE1_DEPLOY_VERIFY_ONLY=1` (no second restart): PASS —
+  `GET /` → 200; paired `GET /api/version` → 200
+  `{"capabilities": {"capabilityVersion": 1, "effort": {"policy": 1}}}`; 0 tracebacks under the
+  new pid; HEAD f9afc6e == origin/main; worktree clean. The merged code is the code the running
+  host serves.
+- Evidence: workshops/ninereeds/stage1-deploy/evidence/{deploy.log, verdict.txt, journal.txt,
+  version.json, cookies.txt, status-section.md} for the verify-only pass, and
+  evidence/attempt-1/ for the restarting pass.
+- Verdict: PASS.
