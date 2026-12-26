@@ -75,6 +75,12 @@ CHECKPOINT_GROWTH_START = 256 * 1024
 # verifies, and gives up waiting (never resumes) after this bound.
 CONTINUATION_QUESTION = "Resume from your verified checkpoint."
 CONTINUATION_WAIT_SECONDS = 540
+# A turn's rollover depth counts the automatic continuations behind it; a user's
+# reply resets it. Past this bound the host stops arming successors by itself and
+# says so on the turn (see ``_continuation_block``). It never bounds the turn's
+# own durability: the checkpoint is still sealed, so work in flight survives the
+# bound and stays resumable (by the operator, or by the next turn that adopts it).
+MAX_CONTINUATION_DEPTH = 32
 RPC_TIMEOUT = 25
 from hooks import (HookAction, HookBus, MAX_TIMEOUT_RECOVERIES, TIMEOUT_EXTENSION,
                    TIMEOUT_WARNING, TIME_FINAL_WARNING_SECONDS, TIME_WARNING_SECONDS,
@@ -1320,8 +1326,12 @@ class Runtime:
                                # Rollover is a memory-driven thread rotation; a
                                # conversation may roll over without an execution
                                # scope, the IDE agent only inside a workspace.
+                               # The chain's depth bounds only the *automatic*
+                               # successor (``_continuation_block``): a turn at the
+                               # bound still seals its own checkpoint, so a long
+                               # automatic chain can never make a turn mortal.
                                rollover_enabled=bool(rollover and (execution_path or profile == CONVERSATION_PROFILE)
-                                                    and recall_enabled and depth < 8),
+                                                    and recall_enabled),
                                rollover_depth=depth,
                                provider=provider, model=model, effort=effort, identity_text=identity_text,
                                identity_name=identity["name"] if identity else None,
@@ -1551,6 +1561,9 @@ class Runtime:
             return "This checkpoint's continuation is owned by its caller."
         if not session.rollover_enabled:
             return "Rollover is disabled for this turn."
+        if session.rollover_depth >= MAX_CONTINUATION_DEPTH:
+            return (f"Automatic continuation is at its depth limit ({MAX_CONTINUATION_DEPTH}); "
+                    "this checkpoint is saved for a manual resume.")
         if not session.ripcord_payload:
             return "No verified checkpoint was accepted for this turn."
         if session.ripcord_wait:

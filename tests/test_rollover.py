@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 from acp_runtime import ACPRuntime, AgentRuntimes, OmpWorkbenchRuntime, SESSION_STEERING_METHOD
 from hooks import HookBus, time_budget_hook
-from native_runtime import CONTINUATION_QUESTION, _Session
+from native_runtime import CONTINUATION_QUESTION, MAX_CONTINUATION_DEPTH, _Session
 from rollover import MARKER, MAX_CHECKPOINT_BYTES, checkpoint
 
 
@@ -312,6 +312,46 @@ class HostContinuationTest(unittest.TestCase):
         self.assertEqual(predecessor.continuation, 'started')
         self.assertEqual(predecessor.continuation_session, successor_id)
         self.assertEqual(len(runtime._sessions), 2)
+
+    def started_successor(self, runtime, registry, predecessor_depth):
+        """Start the successor of a finished checkpoint at a given chain depth."""
+        predecessor = runtime._sessions[self.TURN]
+        predecessor.rollover_depth = predecessor_depth
+        self.external_start(registry)
+        successor_id = [key for key in runtime._sessions if key != self.TURN][0]
+        return runtime._sessions[successor_id]
+
+    def test_a_turn_at_the_depth_limit_still_seals_its_checkpoint(self):
+        """The depth bound stops the *automatic* successor, never the turn's own
+        durability: a chain that reaches the bound still seals a checkpoint out
+        of its handover, and the turn records why no successor was armed."""
+        runtime, registry, _ = self.build(None)
+        successor = self.started_successor(runtime, registry, MAX_CONTINUATION_DEPTH - 1)
+        self.assertEqual(successor.rollover_depth, MAX_CONTINUATION_DEPTH)
+        self.assertTrue(successor.rollover_enabled)
+        reason = (f'Automatic continuation is at its depth limit ({MAX_CONTINUATION_DEPTH}); '
+                  'this checkpoint is saved for a manual resume.')
+        self.assertEqual(runtime._continuation_block(successor), reason)
+        self.finish(runtime, successor)
+        self.assertTrue(successor.rollover_saved)
+        self.assertIsNone(successor.continuation)
+        skipped = [event for event in successor.events
+                   if event.get('stage') == 'continuation_skipped']
+        self.assertEqual([event['message'] for event in skipped], [reason])
+        recorded = [call for call in runtime._conversations.record_lifecycle.call_args_list
+                    if call.args[3] == 'continuation.skipped']
+        self.assertEqual([call.kwargs['detail'] for call in recorded], [{'reason': reason}])
+        self.assertIsNone(runtime._conversations.finish_native.call_args.kwargs['continuation'])
+
+    def test_below_the_depth_limit_the_successor_is_armed(self):
+        """The bound is the limit itself: one step below it, the saved checkpoint
+        still arms its own automatic successor."""
+        runtime, registry, _ = self.build(None)
+        successor = self.started_successor(runtime, registry, MAX_CONTINUATION_DEPTH - 2)
+        self.assertEqual(successor.rollover_depth, MAX_CONTINUATION_DEPTH - 1)
+        self.assertTrue(successor.rollover_enabled)
+        successor.ripcord_payload = BODY
+        self.assertIsNone(runtime._continuation_block(successor))
 
     def finish(self, runtime, predecessor, *, status='completed'):
         """Finish a turn whose checkpoint was saved, with the store mocked."""
