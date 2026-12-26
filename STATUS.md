@@ -926,3 +926,28 @@ on its `main`.
   stage1-result.json, SPEC.md, evidence/run.log}; isolated data root
   `/home/aomukai/ninereeds-iso1` kept for inspection (outside the repo).
 - Verdict: PASS.
+
+## Rollover depth no longer bounds durability (2026-12-27)
+- Found live while the host was still pre-merge: `rollover_enabled` carried `depth < 8`, so the
+  ninth automatic continuation of a chain ran with rollover **off** — `python …/ripcord.py`
+  answered `Ripcord is unavailable for this turn.`, no checkpoint could be sealed, and no
+  successor could ever start. A long chain silently became a session that a restart could only
+  destroy: the loss this operation exists to remove (a mind that rolls over mid-tool-call and
+  spends half its context redoing finished work).
+- PR #64, "fix(recovery): durability is never bounded by the rollover depth", head 1632258,
+  merged into `main` as merge commit 739ddfb; local `main` == `origin/main` == 739ddfb, tree
+  clean. The depth bound left `rollover_enabled` — a turn at any depth can seal its checkpoint —
+  and now lives in `_continuation_block` as `MAX_CONTINUATION_DEPTH = 32`: a turn past the bound
+  still seals, records `continuation.skipped` with that reason, and stays resumable by hand
+  (`rollover_ready(resume=True)` never consults the bound); only the automatic successor stops.
+  An operator reply still resets the depth, so working under one message keeps rolling over.
+- Red-first, then green: `tests/test_rollover.py::HostContinuationTest`
+  {`test_a_turn_at_the_depth_limit_still_seals_its_checkpoint`,
+  `test_below_the_depth_limit_the_successor_is_armed`} — both fail on the old expression, pass
+  now. Scoped suites: `tests.test_rollover tests.test_ripcord`
+  `personal.tests.{test_continuation_chain,test_ide_continuation,test_native_continuation,
+  test_execution_recovery,test_native_conversation_profile,test_pending_decisions,
+  test_lifecycle_events,test_ripcord_transport,test_timeout_recovery}` — 145 tests, 4 skipped,
+  OK. PR CI: ubuntu PASS (both runs); the windows jobs fail with the same pre-existing
+  environment artifacts PR #63 had.
+- Verdict: PASS.
