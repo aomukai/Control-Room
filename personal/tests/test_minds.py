@@ -71,14 +71,30 @@ class MindsTest(unittest.TestCase):
             self.library.restore_mind(beta["id"], "Beta Restored")
         self.assertEqual(self.library.personal_ai()["id"], self.scope)
 
-    def test_orphan_store_is_detected_and_preserved(self):
+    def test_orphan_store_is_detected_and_deleted_on_request(self):
         orphan = "a" * 32
-        shutil.copyfile(self.root / f"{self.scope}.sqlite3", self.root / f"{orphan}.sqlite3")
+        leftover = self.root / f"{orphan}.sqlite3"
+        shutil.copyfile(self.root / f"{self.scope}.sqlite3", leftover)
         anomalies = self.library.scan_anomalies()
         self.assertIn((orphan, "orphan"), [(item["id"], item["kind"]) for item in anomalies])
         with self.assertRaises(InputError):
-            self.library.delete_anomaly(orphan)
-        self.assertTrue((self.root / f"{orphan}.sqlite3").exists())
+            self.library.delete_anomaly(self.scope)  # The active mind is protected.
+        self.assertTrue((self.root / f"{self.scope}.sqlite3").is_file())
+        self.assertEqual(self.library.delete_anomaly(orphan), {"id": orphan, "deleted": [str(leftover)]})
+        self.assertFalse(leftover.exists())
+
+    def test_unregistered_manifest_directory_is_deleted_by_exact_path(self):
+        library = Library(self.root, SOURCE, mycelium_root=self.mycelium)
+        library.add_mind("Third")
+        stray = self.mycelium / "stray"
+        shutil.copytree(self.mycelium / "third", stray)
+        reported = [item for item in library.scan_anomalies() if item["kind"] == "manifest"]
+        self.assertEqual([item["path"] for item in reported], [str(stray)])
+        deleted = library.delete_anomaly(reported[0]["id"], reported[0]["path"])["deleted"]
+        self.assertIn(str(stray / "manifest.json"), deleted)
+        self.assertIn(str(stray / "store.sqlite3"), deleted)
+        self.assertFalse(stray.exists())
+        self.assertTrue((self.mycelium / "third" / "store.sqlite3").is_file())
 
     def test_manifest_layout_and_display_only_rename(self):
         # Acceptance 1: minds created before M is configured stay legacy; a mind
@@ -236,11 +252,7 @@ class MindsTest(unittest.TestCase):
             with tempfile.TemporaryDirectory(dir=shm) as shm_dir:
                 other = Path(shm_dir) / "mycelium"
                 other.mkdir(mode=0o700)
-                from storage_platform import filesystem
-                if filesystem(other) == "tmpfs":
-                    with self.assertRaisesRegex(InputError, "Volatile"):
-                        Library(Path(self._tmp.name) / "device-data", SOURCE, mycelium_root=other)
-                    return
+                # Even tmpfs is accepted (with a warning), so the volume is recorded.
                 probe = Library(Path(self._tmp.name) / "device-data", SOURCE, mycelium_root=other)
                 self.assertEqual(probe.storage_settings()["volumeDev"], other.stat().st_dev)
                 self.assertNotEqual(probe.storage_settings()["volumeDev"], self.root.stat().st_dev)

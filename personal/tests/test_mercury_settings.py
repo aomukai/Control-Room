@@ -239,6 +239,7 @@ class HostModeTest(unittest.TestCase):
     ALLOWED_READS = (
         ("GET", "/api/personal-ai"),
         ("GET", "/api/minds"),
+        ("GET", "/api/version"),
         ("GET", "/api/core-presets"),
         ("GET", f"/api/core-presets/{SCOPE}"),
         ("GET", "/api/openai-providers"),
@@ -277,6 +278,18 @@ class HostModeTest(unittest.TestCase):
     def test_host_mode_is_get_only(self):
         with self.assertRaises(KeyError):
             self.handler(True, command="POST").configuration("/api/host-mode")
+
+    def test_version_advertises_the_effort_capability(self):
+        # The one capability a trusted registry's client needs before it will run
+        # an effort-configured card here: capabilityVersion 1 + effort.policy 1.
+        handler = self.handler(False)
+        self.assertTrue(handler.configuration("/api/version"))
+        self.assertEqual(handler.json.call_args.args,
+                         (200, {"capabilities": {"capabilityVersion": 1, "effort": {"policy": 1}}}))
+
+    def test_version_is_get_only(self):
+        with self.assertRaises(KeyError):
+            self.handler(False, command="POST").configuration("/api/version")
 
     def test_personal_host_mode_refuses_the_lifecycle_core_and_provider_writes(self):
         for method, path in self.RESTRICTED:

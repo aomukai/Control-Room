@@ -35,6 +35,7 @@ from host import NATIVE_ROUTE, Handler
 from memories import InputError
 from native_runtime import CONTINUATION_QUESTION, CONVERSATION_PROFILE, _Session
 from tests.test_pending_decisions import Library, RuntimeBase
+from yolo import write_settings
 
 ENTRY = {"id": "e" * 32, "text": "Assistant: the granted workspace is personal/."}
 
@@ -155,6 +156,15 @@ class ProfileResolutionTest(RuntimeConversations):
         self.assertEqual(provenance["profile"], CONVERSATION_PROFILE)
         self.assertNotIn("workspace", provenance)
         self.assertNotIn("executionGrant", provenance)
+
+    def test_yolo_reaches_a_conversation_start_on_the_operator_setting_alone(self):
+        write_settings(self.tmp.name, yolo=True)
+        report = self.runtime.start(self.scope, None, None, None, "hello", [],
+                                    profile=CONVERSATION_PROFILE)
+        session = self.runtime._sessions[report["sessionId"]]
+        self.assertEqual(session.profile, CONVERSATION_PROFILE)
+        self.assertTrue(session.auto_approve)
+        self.assertTrue(self.runtime._auto_approve(session))
 
     def test_a_legacy_row_without_a_profile_still_resolves_to_the_ide_agent(self):
         report = self.runtime.start(self.scope, "ws", self.workspace_path, self.chat, "hello", [])
@@ -568,7 +578,7 @@ class ConversationWorkspaceCapabilityTest(RuntimeConversations):
 class _Capture:
     """A connection that records its launch argv instead of spawning a child."""
 
-    def __init__(self, argv, env):
+    def __init__(self, argv, env, *, native=None, stderr_path=None):
         self.argv, self.env = argv, env
 
 
@@ -633,16 +643,17 @@ class AcpConversationBoundaryTest(unittest.TestCase):
             with self.subTest(label=label):
                 self.assertEqual(self.bind(self.launch(runtime, session).argv), expected)
 
-    def test_a_conversation_never_inherits_yolo(self):
+    def test_yolo_applies_uniformly_to_every_profile(self):
         runtime = self.runtime(family="oh-my-pi")
         conversation = self.session(CONVERSATION_PROFILE, mode="read", path=self.path)
         ide = self.session("ide", path=self.path)
         with patch.object(acp_runtime, "yolo_enabled", return_value=True):
-            self.assertFalse(runtime._may_auto_approve(conversation))
+            self.assertTrue(runtime._may_auto_approve(conversation))
             self.assertTrue(runtime._may_auto_approve(ide))
-            self.assertEqual(runtime._approval_args(conversation), [])
+            self.assertEqual(runtime._approval_args(conversation), ["--approval-mode=yolo"])
             self.assertEqual(runtime._approval_args(ide), ["--approval-mode=yolo"])
         with patch.object(acp_runtime, "yolo_enabled", return_value=False):
+            self.assertEqual(runtime._approval_args(conversation), [])
             self.assertEqual(runtime._approval_args(ide), [])
 
 

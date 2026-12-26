@@ -17,6 +17,7 @@ workspace would let a sandboxed agent grant itself mounts on a later turn.
 
 from contextlib import ExitStack
 import json
+import logging
 import os
 from hashlib import sha256
 from pathlib import Path
@@ -25,6 +26,8 @@ import stat
 import sys
 
 from storage_authority import reserve_mounts
+
+logger = logging.getLogger(__name__)
 
 # The legacy/global extra-mounts list is deployment configuration, not code. It
 # is read from a JSON file next to this module (or the path named by the
@@ -246,21 +249,17 @@ def session_environment(environ=None, *, uid=None, is_socket=None):
     return environment
 
 
-def native_allowed(settings, profile, workspace, previous, *, agentic_host=False):
-    """Called after host workspace and checkpoint validation. Recovery defaults to confined.
+def native_allowed(settings, profile, workspace):
+    """Called after host workspace and checkpoint validation.
 
-    Native execution is a writable IDE turn on a host-granted workspace. On a
-    personal-dashboard host the mind owns its own agentic execution, so its
-    granted IDE turns run natively whatever the install-wide sandbox setting
-    says: filesystem access and ``systemctl --user`` come from the operator's own
-    session (see :func:`session_environment`), not a sandboxed profile. Anywhere
-    else the operator must have asked for it -- the sandbox setting is off -- and
-    a continuation of a confined turn never gains it. A conversation is never
-    native, and a recovery that names no host keeps the confined default."""
+    Native execution means native execution: with the operator's install-wide
+    sandbox setting off, every writable IDE turn on a host-granted workspace
+    runs under the operator's own session (see :func:`session_environment`)
+    instead of a confined profile. A conversation is never native -- its grant
+    is its authority -- and a turn with no workspace stays confined."""
     return (sys.platform == "linux" and profile == "ide" and bool(workspace)
             and os.access(workspace, os.W_OK | os.X_OK)
-            and (agentic_host or (settings["sandbox"] is False
-                                  and (previous is None or previous.native))))
+            and settings["sandbox"] is False)
 
 
 class NativeLaunch(ExitStack):
@@ -273,14 +272,33 @@ class NativeLaunch(ExitStack):
         mounts, self.environment = resolve_mounts(workspace_id or workspace_id_for(workspace), data_root=data_root)
         # Toolchain aliases translate path arguments and environment values only.
         # Only sandbox_command grants filesystem access and reserves mount sources.
-        self.paths = {target: str(Path(source).resolve(strict=True)) for source, target, _ in mounts}
+        self.paths = {}
+        for source, target, _ in mounts:
+            resolved = self._resolve_optional(source)
+            if resolved is not None:
+                self.paths[target] = resolved
         self.paths.update({"/workspace": self.cwd, "/profile": str(profile)})
         self.settings = []
         for source, target in settings:
             if target.startswith("/profile/"):
                 self.settings.append((Path(source), Path(target).relative_to("/profile")))
             else:
-                self.paths[target] = str(Path(source).resolve(strict=True))
+                resolved = self._resolve_optional(source)
+                if resolved is not None:
+                    self.paths[target] = resolved
+
+    @staticmethod
+    def _resolve_optional(source):
+        """Resolve a declared mount source, or return ``None`` when it is absent.
+
+        Host configuration may name a toolchain cache that has since been
+        removed; a missing source drops only its own alias instead of failing
+        every native launch."""
+        try:
+            return str(Path(source).resolve(strict=True))
+        except OSError:
+            logger.warning("Sandbox mount source is missing; skipping alias: %s", source)
+            return None
 
     def argument(self, value):
         option, equal, operand = value.partition("=")

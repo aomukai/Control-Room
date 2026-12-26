@@ -1,11 +1,11 @@
 """ACP v1 stdio client for explicitly configured local coding agents."""
 
 import json
+import logging
 import os
 import sys
 import re
 import shutil
-import socket
 import sqlite3
 import stat
 import time
@@ -16,20 +16,24 @@ from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
+import agent_stderr
 import rollover
 from agent_sandbox import NativeLaunch, sandbox_command
 from yolo import yolo_enabled
-from assistant_provider import _split_inline_images, MAX_INLINE_IMAGE_BASE64
+from assistant_provider import _split_inline_images, MAX_INLINE_IMAGE_BASE64, loopback_base_url
 from memories import InputError, checked_path, clean_text, MAX_MESSAGE_BYTES
 from omp_catalog import OmpCatalog
 from omp_tunnel import prepare_tunnel
+from zvec_grep import mcp_server as _zvec_grep_mcp
 from native_runtime import (Runtime, _AppServer, DISPLAY_MESSAGE_CHARS, MAX_EVENTS, TURN_TIMEOUT,
                             TIMEOUT_EXTENSION, MAX_TIMEOUT_RECOVERIES, TIME_WARNING_SECONDS,
                             TIME_FINAL_WARNING_SECONDS, timeout_warning, time_warning,
                             CANCEL_TIMEOUT, TERMINAL, CONTINUATION_QUESTION, CONVERSATION_PROFILE,
-                            _Approval, declared_escalation)
+                            _Approval)
 from runtime_discovery import RUNTIME_ID, RuntimeSettings, custom_row, discovered, executable
 from transcript import render_records, transcript_records
+
+logger = logging.getLogger(__name__)
 
 # Mid-turn steering extension (claude-agent-acp / codex-acp; ACP spec proposal
 # `session/inject`, still open). Advertised via top-level `_meta.steering.supported`
@@ -38,21 +42,6 @@ from transcript import render_records, transcript_records
 # `_meta.steering.queue: "followUp"` variant would route to the next-turn queue.
 SESSION_STEERING_METHOD = "_session/steering"
 MAX_STEERS = 16
-
-# Host policy for the ACP approval contract's ``autoApprovable`` verdict,
-# mirroring ``native_runtime``'s native-method policy. The ACP method the host
-# positively recognises as an ordinary, in-boundary tool approval is
-# ``session/request_permission`` itself; the dispatcher reaches
-# ``_request_permission`` only for it. A request that declares a boundary
-# escalation in its own structural fields is a mandatory human confirmation.
-# The verdict is a host determination, never the tool's title or its arguments,
-# and no field a client can set widens it.
-def acp_auto_approvable(params):
-    """Whether the host will let a persistent, operator-scoped YOLO window
-    auto-approve this ACP permission request. Defaults to False for anything the
-    host does not positively recognise; a declared boundary escalation removes
-    eligibility."""
-    return isinstance(params, dict) and declared_escalation(params) is None
 
 
 class ACPConnection(_AppServer):
@@ -119,30 +108,6 @@ def _tool_detail(update):
     elif isinstance(raw, str) and raw.strip():
         parts.append(raw.strip()[:800])
     return "\n".join(parts)[:1600]
-
-
-def _zvec_grep_mcp():
-    """The zvec-grep hybrid code-search MCP server, if its host daemon is running.
-
-    zg (ripgrep + BM25 + vector search) runs as a shared loopback daemon. The
-    sandbox shares the host network (bwrap ``--share-net``), so the agent reaches
-    it over HTTP — the same transport as ``mind_memory``. The server is only
-    advertised when the daemon actually answers a TCP connect, so a stopped
-    daemon never breaks session setup.
-    """
-    host = os.environ.get("CONTROL_ROOM_ZVEC_GREP_HOST", "127.0.0.1")
-    try:
-        port = int(os.environ.get("CONTROL_ROOM_ZVEC_GREP_PORT", "7999"))
-    except ValueError:
-        return None
-    if not (0 < port < 65536) or shutil.which("zg") is None:
-        return None
-    try:
-        with socket.create_connection((host, port), timeout=0.25):
-            pass
-    except OSError:
-        return None
-    return {"type": "http", "name": "zvec_grep", "url": f"http://{host}:{port}/mcp", "headers": []}
 
 
 def _task_items(raw):
@@ -593,7 +558,7 @@ class ACPRuntime(Runtime):
 
     def _execution_metadata(self, provider, model, effort):
         return {"model": self.config.get("model"), "modelProvider": self.config.get("modelProvider"),
-                "effort": None}
+                "effort": effort}
 
     _cleanup_kind = "acp"
 
@@ -671,6 +636,14 @@ class ACPRuntime(Runtime):
                 "model": configured,
                 "effort": job.get("thinkingLevel"),
                 "presetId": core_id,
+                # The bound delegate card's own configuration and seal state at
+                # execution time; absent when the role ran on the parent card, so
+                # a reader never sees an invented setting. configuredEffort is the
+                # card's pinned level, distinct from the observed thinkingLevel.
+                "configuredEffort": (bound.get("effort") if bound else None),
+                "coreSealed": (bool(bound["sealedAt"]) if bound and "sealedAt" in bound else None),
+                "coreSealedAt": (bound.get("sealedAt") if bound else None),
+                "coreSealOrigin": (bound.get("sealOrigin") if bound else None),
             })
         session.delegation_transcripts = transcripts
         return records
@@ -741,7 +714,11 @@ class ACPRuntime(Runtime):
         return "", "", ""
 
     def _uses_omp_memory_skill(self):
-        return (self.config["id"] == "oh-my-pi" or self.config.get("family") == "oh-my-pi") and self.config["args"][:1] == ["acp"]
+        # Every Oh My Pi entry point — the omp binary, the npm ACP adapter, a
+        # catalog entry or a workspace card — exposes memory through native
+        # skills. The adapter's command is node, so its OMP identity must come
+        # from the family marker, never from the argument list.
+        return self.config.get("family") == "oh-my-pi" or self.config["id"] == "oh-my-pi"
 
     def _omp_binary(self):
         for source, target in self.config["mounts"]:
@@ -776,15 +753,16 @@ class ACPRuntime(Runtime):
         if self.config.get("subscription"):
             from plan_proxy import PlanProxy
             from omp_catalog import KEY_ENV
-            proxy = PlanProxy(session.plan_token, session.model)
+            proxy = PlanProxy(session.plan_token, session.model, effort=session.effort, observed=session.observed)
             session.plan_proxy, session.plan_token = proxy, None
             env[KEY_ENV] = proxy.capability
             catalog = OmpCatalog([], session.plan_profile.name)
+            from reasoning_effort import OMP_LEVELS
             levels = [v for v in session.plan_metadata.get("reasoningEfforts", [])
-                      if v in ("minimal", "low", "medium", "high", "xhigh", "max")]
+                      if v in OMP_LEVELS]
             thinking = {}
             if levels:
-                default = "low" if "low" in levels else levels[0]
+                default = session.effort or ("low" if "low" in levels else levels[0])
                 thinking = {"reasoning": True, "thinking": {"mode": "effort", "efforts": levels, "defaultLevel": default}}
             files = catalog.settings("control-plan", {"baseUrl": proxy.base_url, "api": "openai-responses", "apiKey": KEY_ENV},
                                      [{"id": session.model, "name": session.model, "input": ["text", "image"],
@@ -848,11 +826,15 @@ class ACPRuntime(Runtime):
             if self._uses_omp_memory_skill() and not any(
                     arg.partition("=")[0] == "--session-dir" for arg in self.config["args"]):
                 argv.append(f"--session-dir={profile / '.omp/agent/sessions/--workspace--'}")
-            return ACPConnection([*argv, *self._approval_args(session)], env, native=native)
+            stderr_path = agent_stderr.capture(self._data_root, self.config["id"], session.conversation)
+            return ACPConnection([*argv, *self._approval_args(session)], env, native=native,
+                                 stderr_path=stderr_path)
         args = sandbox_command(profile, session.path, command, "/agent", settings=settings,
                                workspace_id=session.workspace or None, data_root=self._data_root,
                                readonly=readonly)
-        return ACPConnection([*args, *argv_prefix, *self.config["args"], *self._approval_args(session)], env)
+        stderr_path = agent_stderr.capture(self._data_root, self.config["id"], session.conversation)
+        return ACPConnection([*args, *argv_prefix, *self.config["args"], *self._approval_args(session)], env,
+                             stderr_path=stderr_path)
 
     def _identity_bridge(self, session, settings, env):
         """Route a conversation turn through a host-owned identity bridge.
@@ -910,13 +892,10 @@ class ACPRuntime(Runtime):
     def _may_auto_approve(self, session):
         """Whether YOLO may grant the runtime's own permission request outright.
 
-        YOLO: approve every runtime request without surfacing a card. A
-        conversation never inherits the operator's shortcut: its grant, not a
-        configured mode, is what authorises it, so its requests route to the
-        host for approval even when YOLO is on."""
+        YOLO: approve every runtime request without surfacing a card. The
+        operator's window applies to every profile, a conversation included."""
         enabled = getattr(session, "auto_approve", None)
-        return session.profile != CONVERSATION_PROFILE and (
-            yolo_enabled(self._data_root) if enabled is None else enabled)
+        return yolo_enabled(self._data_root) if enabled is None else enabled
 
     def _approval_args(self, session):
         # YOLO (auto-approve) for Oh My Pi: tell the CLI to never prompt, the way
@@ -924,10 +903,7 @@ class ACPRuntime(Runtime):
         # this, omp still raises a session/request_permission that the dispatcher
         # must grant on the client's behalf; passing the mode skips that round
         # trip so a live turn never waits on an approval. Non-OMP ACP runtimes do
-        # not understand the flag, so it is scoped to the oh-my-pi family. A
-        # conversation never inherits the operator's shortcut: its grant, not a
-        # configured mode, is what authorises it, so its requests keep routing to
-        # the host for approval.
+        # not understand the flag, so it is scoped to the oh-my-pi family.
         if (self.config.get("family") == "oh-my-pi" and self._may_auto_approve(session)):
             return ["--approval-mode=yolo"]
         return []
@@ -1027,12 +1003,16 @@ class ACPRuntime(Runtime):
                     if method == "session/update" and session.started_turn and params.get("sessionId") == session.thread_id:
                         update = params.get("update") or {}
                         self._update(session, update)
+                        # Any runtime that advertises steering and reports usage can
+                        # be offered a checkpoint tier. OMP needs its JSONL meter
+                        # (built below) because ACP emits usage only at agent_end;
+                        # other ACP agents report usage_update themselves.
                         if (update.get("sessionUpdate") == "usage_update" and session.status == "running"
                                 and not session.closing and getattr(session, "rollover_enabled", False)
                                 and (session.workspace and session.path
                                      or session.profile == CONVERSATION_PROFILE)
                                 and self._approval_supported
-                                and session.steering_supported and self._uses_omp_memory_skill()):
+                                and session.steering_supported):
                             used, size = update.get("used"), update.get("size")
                             level = rollover.tier(used, size)
                             if level > offered_tier and not session.ripcord_payload:
@@ -1106,6 +1086,7 @@ class ACPRuntime(Runtime):
             session.turn_started_at = time.monotonic()
             session.turn_deadline = deadline
             session.timeout_warned = 0
+            session.timeout_expired = False
             size = self.config.get("contextWindow")
             if self.config.get("subscription"):
                 size = size or session.plan_metadata.get("contextWindow", 131072)
@@ -1127,7 +1108,7 @@ class ACPRuntime(Runtime):
                                     and not session.closing and not session.ripcord_payload
                                     and not session.final_status),
                 })
-                recovered = timed_out = False
+                recovered = stopped = False
                 for action in actions:
                     if action.kind == "warning":
                         session.emit("warning", message=action.detail["message"], stage="time",
@@ -1139,14 +1120,17 @@ class ACPRuntime(Runtime):
                         session.steers.append(action.detail["message"])
                         deadline = action.detail["deadline"]
                         recovered = True
+                    elif action.kind == "expired":
+                        session.emit("warning", message=action.detail["message"], stage="timeout", expired=True)
                     elif action.kind == "timeout":
-                        timed_out = True
+                        stopped = True
                 if recovered:
                     continue
-                if timed_out:
-                    if session.interrupt_deadline is not None:
-                        break
-                    raise ValueError("The agent turn timed out.")
+                if stopped:
+                    # Stop/cancel was not acknowledged: end the turn rather than
+                    # wait on a runtime that ignored the interrupt. The turn
+                    # deadline itself never ends a turn.
+                    break
                 if meter and time.monotonic() >= sample_at:
                     sample_at = time.monotonic() + 1
                     used = meter.sample()
@@ -1181,10 +1165,19 @@ class ACPRuntime(Runtime):
                 if "method" not in message and session.ripcord_sent is not None and message.get("id") == session.ripcord_sent:
                     result = message.get("result")
                     if not isinstance(result, dict) or result.get("outcome") != "injected":
+                        outcome = result.get("outcome") if isinstance(result, dict) else None
                         with self._lock:
                             session.ripcord_sent = None
                             session.ripcord_requested = False
-                            session.emit("rollover", stage="failed")
+                        if outcome == "promptRequired":
+                            session.emit("rollover", stage="failed", message=(
+                                "The checkpoint request arrived after the agent had already finished the "
+                                "turn; the turn ended on its own with no handoff."))
+                            status = self._end_unanswered_turn(session, "ripcord")
+                            return
+                        session.emit("rollover", stage="failed", message=(
+                            "The runtime did not accept the checkpoint request"
+                            + (f" ({outcome})." if outcome else ".")))
                     continue
                 if "method" not in message and message.get("id") in rollover_requests:
                     used, size = rollover_requests.pop(message["id"])
@@ -1193,6 +1186,9 @@ class ACPRuntime(Runtime):
                         with self._lock:
                             session.rollover_offered = True
                             session.emit("rollover", stage="offered", used=used, size=size)
+                    elif "error" not in message and isinstance(result, dict) and result.get("outcome") == "promptRequired":
+                        status = self._end_unanswered_turn(session, "rollover")
+                        return
                     continue
                 if "method" not in message and message.get("id") in session.steer_requests:
                     text = session.steer_requests.pop(message["id"])
@@ -1203,6 +1199,9 @@ class ACPRuntime(Runtime):
                     # 'injected' is delivery, anything else is not.
                     self._record_lifecycle(session, "steer.delivered" if outcome == "injected"
                                            else "steer.failed", state=outcome)
+                    if outcome == "promptRequired":
+                        status = self._end_unanswered_turn(session, "steer")
+                        return
                     continue
                 if "method" not in message and message.get("id") == prompt:
                     if "error" in message:
@@ -1223,6 +1222,7 @@ class ACPRuntime(Runtime):
             if session.interrupt_deadline:
                 status = "cancelled"
         except (KeyError, RuntimeError, TypeError, ValueError, OSError, sqlite3.Error) as error:
+            logger.exception("ACP turn failed")
             with self._lock:
                 if session.closing or session.status == "cancelling":
                     status = "cancelled"
@@ -1258,15 +1258,33 @@ class ACPRuntime(Runtime):
                     # runtime: the capture above recorded it, this arms it.
                     self._schedule_continuation(session)
 
+    def _end_unanswered_turn(self, session, request):
+        """End a turn on the runtime's own report that no turn is live.
+
+        Oh My Pi answers ``_session/steering`` with ``promptRequired`` when its
+        ``joinActiveTurn`` finds nothing to join, so the ``session/prompt``
+        response this loop waits on is never coming. Without this, the turn
+        stays "running" until the operator or host closes it: the deadline only
+        warns (it never ends a turn) and the UI freezes on the last tool event.
+        Returns the status ``_run`` publishes for the turn."""
+        status = ("cancelled" if session.status == "cancelling" or session.closing
+                  or session.interrupt_deadline else "completed")
+        if request == "steer":
+            session.emit("warning", stage="stale", message=(
+                "That message was not delivered: the agent had already finished the turn. "
+                "The turn ended on its own; send the message again to continue."))
+        self._record_lifecycle(session, "turn.reconciled", state=status,
+                               detail={"reason": "promptRequired", "request": request})
+        return status
+
     def _request_permission(self, session, server, message, permissions):
         """Answer an ACP ``session/request_permission`` request.
 
         The runtime asks on its own behalf for a tool call. YOLO answers outright
         without surfacing a card; otherwise the request becomes a pending
-        approval with the same frozen ``_Approval`` representation the native
-        producer uses (the RPC id plus the host's ``autoApprovable`` verdict), so
-        the decide route and its eligibility gate serve both runtimes. A request
-        that is not an active, answerable tool approval is refused as before."""
+        approval with the same ``_Approval`` representation the native producer
+        uses, so the decide route serves both runtimes. A request that is not an
+        active, answerable tool approval is refused as before."""
         params = message.get("params") or {}
         options = {o.get("kind"): o.get("optionId") for o in params.get("options", []) if isinstance(o, dict)}
         active = (session.started_turn and params.get("sessionId") == session.thread_id
@@ -1278,11 +1296,10 @@ class ACPRuntime(Runtime):
             key = uuid4().hex
             rpc = message["id"]
             permissions[rpc] = options
-            eligible = acp_auto_approvable(params)
-            session.approvals[key] = _Approval(rpc, eligible)
+            session.approvals[key] = _Approval(rpc)
             detail = str((params.get("toolCall") or {}).get("title") or "Tool action")[:2000]
             session.emit("approval", requestId=key, kind="Agent tool", detail=detail,
-                         autoApprovable=eligible)
+                         autoApprovable=True)
             self._notify_approval(session, key, "Agent tool", detail)
             session.set_status("approval")
         else:
@@ -1408,7 +1425,7 @@ class OmpWorkbenchRuntime(ACPRuntime):
 
     def _execution_metadata(self, provider, model, effort):
         model_provider, selected_model = self._model_selection()
-        return {"model": selected_model, "modelProvider": model_provider, "effort": None}
+        return {"model": selected_model, "modelProvider": model_provider, "effort": effort}
 
     @staticmethod
     def _uses_omp_memory_skill():
@@ -1507,13 +1524,35 @@ def plan_omp(card):
                 and card.get("cli") == "oh-my-pi" and not card.get("endpoint") and card.get("model"))
 
 
+def card_harness(card):
+    """The runtime that executes a card: its stored harness, else the legacy CLI.
+
+    ``harness`` is the first-class field; ``cli`` is its legacy spelling, so a
+    card saved before the field existed (harness NULL) still resolves to the CLI
+    it named (see ``CorePresets._preset``)."""
+    if not card:
+        return None
+    return card.get("harness") or card.get("cli")
+
+
 def omp_card(card):
     if plan_omp(card):
         return True
     if not card or not card.get("endpoint") or not card.get("model"):
         return False
-    cli = card.get("cli") or ""
-    return cli == "oh-my-pi" or bool(re.fullmatch(r"omp-model-[a-f0-9]{24}", cli))
+    harness = card_harness(card) or ""
+    return harness == "oh-my-pi" or bool(re.fullmatch(r"omp-model-[a-f0-9]{24}", harness))
+
+
+def codex_card(card):
+    """Whether a card resolves to the native Codex harness on its own endpoint.
+
+    Codex already speaks an OpenAI-compatible endpoint (see
+    ``native_runtime.Runtime._launch``); this only lets a card name that pairing
+    instead of being forced onto Oh My Pi."""
+    if not card or not card.get("endpoint") or not card.get("model"):
+        return False
+    return card_harness(card) == "codex"
 
 
 class AgentRuntimes:
@@ -1525,6 +1564,10 @@ class AgentRuntimes:
         # starts re-resolves a registry card through this, so a caller cannot
         # execute a card this host never resolved.
         self.registry = registry
+        # The saved OpenAI-compatible providers back a card's own endpoint: an
+        # Oh My Pi profile reads them through OmpCatalog, a Codex card through
+        # agent_snapshot (see codex_card_runtime).
+        self.providers = providers
         self.items = {"codex": codex}
         codex.continuation = self.continue_turn
         codex.registry = registry
@@ -1559,7 +1602,7 @@ class AgentRuntimes:
         self._load_omp_catalog()
         self._refresh()
 
-    def _prepare(self, row, *, required=True, mounts=(), env=None):
+    def _prepare(self, row, *, required=True, mounts=(), env=None, family=None):
         fields = {"id", "name", "command", "args", "settings", "modelBinding"}
         if not isinstance(row, dict) or set(row) - fields:
             raise ValueError("Invalid agent runtime configuration.")
@@ -1590,9 +1633,12 @@ class AgentRuntimes:
         resolved = str(program) if program else None
         # Preserve the original executable alias in existing configured chat bindings.
         binding_command = shutil.which(command) if program else None
-        return {"id": key, "name": name, "command": resolved, "args": args, "settings": settings,
-                "env": env or {}, "mounts": mounts,
-                "binding": [binding_command, args, row.get("modelBinding", files)]}
+        config = {"id": key, "name": name, "command": resolved, "args": args, "settings": settings,
+                  "env": env or {}, "mounts": mounts,
+                  "binding": [binding_command, args, row.get("modelBinding", files)]}
+        if family is not None:
+            config["family"] = family
+        return config
 
     def _agent_runtime(self, config):
         """One ACP runtime that reports saved checkpoints back to this registry."""
@@ -1640,7 +1686,8 @@ class AgentRuntimes:
             config = None
             if values:
                 row = {"id": key, "name": name, "command": values["command"], "args": values["args"]}
-                config = self._prepare(row, required=False, mounts=values.get("mounts", ()), env=values.get("env"))
+                config = self._prepare(row, required=False, mounts=values.get("mounts", ()),
+                                       env=values.get("env"), family=values.get("family"))
                 if config["mounts"]:
                     config["binding"].append([[str(source), target] for source, target in config["mounts"]])
             self._set_entry(key, name, "discovered", config)
@@ -1689,12 +1736,16 @@ class AgentRuntimes:
             return self.choices()
 
     def card_runtime(self, card, *, required=True):
-        # A saved OMP CLI is a harness, not the endpoint/model selection. Keep
-        # card profiles out of the manually selectable registry and its defaults.
+        # A card names the harness that executes it. Oh My Pi builds a per-card
+        # OMP profile; Codex binds the card's own endpoint on the command line.
+        # Keep card profiles out of the manually selectable registry and defaults.
         with self.lock:
+            if codex_card(card):
+                return self.codex_card_runtime(card, required=required)
             if not omp_card(card) or card["cli"] in self.custom.rows or (
                     card["cli"] in self.configured and card["cli"] not in self.omp_ids):
-                raise InputError("Choose Oh My Pi and a saved endpoint and model for this workspace.")
+                raise InputError("Choose a supported harness and a saved endpoint and model "
+                                 "for this workspace.")
             if plan_omp(card):
                 row = {"name": ("ChatGPT · " + card["model"])[:64], "command": "omp", "args": ["acp"],
                        "modelBinding": ["chatgpt-plan", card["model"]]}
@@ -1710,7 +1761,8 @@ class AgentRuntimes:
             else:
                 row, metadata = self.omp_catalog.card_profile(
                     card["endpoint"], card["model"], card_id=card["id"],
-                    context_window=card.get("contextWindow"), max_tokens=card.get("maxTokens"))
+                    context_window=card.get("contextWindow"), max_tokens=card.get("maxTokens"),
+                    effort=card.get("effort"))
             binding = json.dumps([card["id"], row["modelBinding"]]).encode()
             key = "omp-card-" + sha256(binding).hexdigest()[:24]
             metadata["workspaceCard"] = True
@@ -1738,8 +1790,38 @@ class AgentRuntimes:
                 agent._plan = self.items["codex"]._plan
             return agent
 
+    def codex_card_runtime(self, card, *, required=True):
+        """A native Codex runtime bound to one card's own endpoint, model and effort.
+
+        Codex is not Oh My Pi: it takes its endpoint binding on the command line
+        (``-c model_providers.control_room_local``), so this runtime carries the
+        binding instead of reading a generated profile. The endpoint is validated
+        here as a loopback Responses endpoint (see ``loopback_base_url``); a card
+        naming a remote endpoint is refused rather than silently run elsewhere.
+        """
+        if self.providers is None:
+            raise InputError("Choose a saved OpenAI-compatible endpoint.")
+        entry, key = self.providers.agent_snapshot(card["endpoint"])
+        try:
+            endpoint = loopback_base_url(entry.get("baseUrl"))
+        except ValueError as error:
+            raise InputError(str(error)) from error
+        model, effort = card["model"], card.get("effort")
+        binding = json.dumps([card["id"], endpoint, model, effort]).encode()
+        runtime_id = "codex-card-" + sha256(binding).hexdigest()[:24]
+        agent = self.card_items.get(runtime_id)
+        if agent is None:
+            agent = Runtime(self.root, conversations=self.conversations, plan=self.items["codex"]._plan,
+                            runtime_name=("Codex · " + model)[:64], runtime_id=runtime_id)
+            agent.continuation = self.continue_turn
+            agent.registry = self.registry
+            self.card_items[runtime_id] = agent
+        agent._binding = (endpoint, model, effort)
+        agent._binding_key = key or None
+        return agent
+
     def _workspace_agent(self, runtime_id, workspace, path, card, *, scopeless=False):
-        if not omp_card(card):
+        if not (omp_card(card) or codex_card(card)):
             return None
         # A scopeless conversation names its card but no workspace; the card
         # runtime is resolved all the same (its selection is still validated),
@@ -1779,7 +1861,7 @@ class AgentRuntimes:
             # A scopeless card conversation must stay on the card's own ACP
             # runtime: its grant, thread and continuity live in that runtime's
             # database, so it is never diverted to the workspace-less Workbench.
-            scopeless = options.get("profile") == CONVERSATION_PROFILE and omp_card(card)
+            scopeless = options.get("profile") == CONVERSATION_PROFILE and (omp_card(card) or codex_card(card))
             agent = self._workspace_agent(runtime_id, workspace, path, card, scopeless=scopeless)
             if agent is None:
                 agent = self.items.get(runtime_id)
@@ -1827,7 +1909,8 @@ class AgentRuntimes:
 
     @staticmethod
     def _transport(agent, workspace, path):
-        if workspace is not None or path is not None or not isinstance(agent, ACPRuntime) or not agent._omp_binary():
+        if (workspace is not None or path is not None or not isinstance(agent, ACPRuntime)
+                or agent.config.get("subscription") or not agent._omp_binary()):
             return agent
         if agent.workbench is None:
             agent.workbench = OmpWorkbenchRuntime(agent)
@@ -1907,7 +1990,7 @@ class AgentRuntimes:
             card = resume.get("core_preset")
             # A restarted card conversation resolves the same way it started:
             # scopeless, on the card's own runtime, never the Workbench.
-            scopeless = resume.get("profile") == CONVERSATION_PROFILE and omp_card(card)
+            scopeless = resume.get("profile") == CONVERSATION_PROFILE and (omp_card(card) or codex_card(card))
             agent = self._workspace_agent(runtime_id, workspace, path, card, scopeless=scopeless)
             if agent is None:
                 agent = self.items.get(runtime_id)

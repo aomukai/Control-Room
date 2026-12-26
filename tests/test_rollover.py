@@ -103,15 +103,104 @@ class AdaptiveTest(unittest.TestCase):
         self.assertEqual(len(self.turn([80, 25, 51])[0]), 1)
 
     def test_ineligible(self):
-        for options in ({'enabled': False}, {'steering': False}, {'workbench': True}, {'omp': False}):
+        for options in ({'enabled': False}, {'steering': False}, {'workbench': True}):
             self.assertEqual(self.turn([90], **options), ([], []))
         self.assertEqual(self.turn([None, True, '90', -1, 24]), ([], []))
 
+    def test_other_steering_agent_gets_tiers(self):
+        # The ladder is offered for any ACP agent that advertises steering and
+        # reports usage, not only for Oh My Pi.
+        prompts, offers = self.turn([90], omp=False)
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(offers, [('offered', 90, 100)])
+        self.assertIn('No more ordinary actions', prompts[0])
+
     def test_no_ack_no_eligibility(self):
-        for ack in ({'error': {}}, {'result': {'outcome': 'promptRequired'}}, {'result': {}}):
+        for ack in ({'error': {}}, {'result': {}}, {'result': {'outcome': 'failed'}}):
             prompts, events = self.turn([75, 75], ack=ack)
             self.assertEqual(len(prompts), 1)
             self.assertEqual(events, [])
+
+
+class UnansweredPromptTest(unittest.TestCase):
+    """The runtime finished its turn but never answered ``session/prompt``.
+
+    Oh My Pi's ``_session/steering`` answers ``promptRequired`` when no turn is
+    live, so that reply is the only evidence the turn ended. Waiting on the
+    missing prompt response left the turn "running" for as long as the operator
+    left it (the turn deadline only warns), with ripcord and steering silently
+    discarded."""
+
+    def run_turn(self, *, ripcord=False, steer=None):
+        runtime = ACPRuntime.__new__(ACPRuntime)
+        runtime._lock = RLock()
+        runtime._data_root = Path('/nonexistent/control-room-stale-turn-test')
+        runtime._runtime_id = 'card'
+        runtime._runtime_name = 'Oh My Pi'
+        runtime._plan = None
+        runtime.hooks = HookBus()
+        runtime.config = {'id': 'card', 'family': 'oh-my-pi', 'args': ['acp']}
+        session = _Session('turn', 'mind', 'workspace', '/project', 'chat', 'sid')
+        session.rollover_enabled = True
+        if ripcord:
+            session.ripcord_requested = True
+        if steer is not None:
+            session.steers.append(steer)
+        server = Mock()
+        server.call.side_effect = [{'protocolVersion': 1, 'agentCapabilities': {'loadSession': True},
+                                    '_meta': {'steering': {'supported': True}}}, {}]
+        runtime._launch = Mock(return_value=server)
+        runtime._cancel_before_turn = Mock(return_value=False)
+        runtime._conversations = Mock()
+        for name in ('_start_recall', '_checkpoint_capture', '_finish_capture', '_close_recall'):
+            setattr(runtime, name, Mock())
+        queue = deque()
+        sent = []
+
+        def request(method, params):
+            sent.append(method)
+            rpc = len(sent)
+            if method != 'session/prompt':
+                queue.append({'id': rpc, 'result': {'outcome': 'promptRequired'}})
+            return rpc
+
+        server.request.side_effect = request
+        idle = []
+
+        def receive():
+            if queue:
+                return queue.popleft()
+            idle.append(1)
+            if len(idle) > 20:
+                raise RuntimeError('waiting on a prompt response that never comes')
+            return None
+
+        server.receive.side_effect = receive
+        with patch('acp_runtime.prepare_tunnel'), patch('acp_runtime._zvec_grep_mcp', return_value=None):
+            runtime._run(session, 'omp', 'task', [])
+        kinds = [call.args[3] for call in runtime._conversations.record_lifecycle.call_args_list]
+        return session, kinds, sent
+
+    def test_ripcord_after_the_turn_finished_ends_it(self):
+        session, kinds, sent = self.run_turn(ripcord=True)
+        self.assertEqual(sent, ['session/prompt', SESSION_STEERING_METHOD])
+        self.assertEqual(session.status, 'completed')
+        self.assertFalse(session.ripcord_requested)
+        failed = [e for e in session.events if e['type'] == 'rollover' and e['stage'] == 'failed']
+        self.assertEqual(len(failed), 1)
+        self.assertIn('already finished', failed[0]['message'])
+        self.assertEqual(kinds, ['turn.reconciled'])
+        self.assertEqual(session.events[-1]['type'], 'status')
+
+    def test_undelivered_steer_ends_the_turn_and_says_so(self):
+        session, kinds, _ = self.run_turn(steer='please stop')
+        self.assertEqual(session.status, 'completed')
+        self.assertEqual([e['status'] for e in session.events if e['type'] == 'steer'],
+                         ['sent', 'promptRequired'])
+        warning = [e for e in session.events if e['type'] == 'warning']
+        self.assertEqual(len(warning), 1)
+        self.assertIn('not delivered', warning[0]['message'])
+        self.assertEqual(kinds, ['steer.failed', 'turn.reconciled'])
 
 
 class HostContinuationTest(unittest.TestCase):
@@ -159,6 +248,7 @@ class HostContinuationTest(unittest.TestCase):
         runtime._runtime_name = 'Oh My Pi'
         runtime._plan = None
         runtime.hooks = HookBus()
+        runtime.notifier = None
         runtime.workbench = None
         runtime.config = {'id': 'card', 'name': 'Oh My Pi', 'command': '/bin/true',
                           'binding': ['omp', ['acp'], None], 'settings': []}
@@ -175,7 +265,7 @@ class HostContinuationTest(unittest.TestCase):
         predecessor.continuation = continuation
         predecessor.resume = {
             'runtime_id': 'card', 'provider': 'configured', 'model': None, 'effort': None,
-            'identity': self.identity, 'core_preset': None, 'memory_grant': None,
+            'identity': self.identity, 'core_preset': None,
             'continuation_owner': 'host',
         }
         runtime._sessions[self.TURN] = predecessor

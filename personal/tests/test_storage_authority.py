@@ -177,13 +177,23 @@ else:
 
     def test_paused_operations_and_incomplete_journal(self):
         for action in (lambda: self.lib.restore_backup(self.scope, "missing"),
-                       lambda: self.lib.prune_backups(self.scope), lambda: self.lib.delete_anomaly(self.scope)):
+                       lambda: self.lib.prune_backups(self.scope)):
             with self.assertRaisesRegex(InputError, "disabled"):
                 action()
         for state in ("copy", "invalid", "manifest", "switched"):
             self.lib._journal_write(self.scope, "migrate", state)
             self.assert_blocked(Library(self.data, SOURCE))
         self.assertTrue(self.path.is_file())
+
+    def test_delete_anomaly_protects_the_active_mind_and_removes_a_leftover(self):
+        with self.assertRaisesRegex(InputError, "active mind is protected"):
+            self.lib.delete_anomaly(self.scope)
+        self.assertTrue(self.path.is_file())
+        orphan = "a" * 32
+        leftover = self.root / f"{orphan}.sqlite3"
+        shutil.copyfile(self.path, leftover)
+        self.assertEqual(self.lib.delete_anomaly(orphan), {"id": orphan, "deleted": [str(leftover)]})
+        self.assertFalse(leftover.exists())
 
     def test_one_host_per_lease_and_mounts_respect_protected_roots(self):
         lease = HostLease(self.data)

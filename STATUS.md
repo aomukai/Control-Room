@@ -1,6 +1,6 @@
 # Status
 
-As of 2026-12-24. Facts below were verified against the live system and the git
+As of 2026-12-25. Facts below were verified against the live system and the git
 history; anything unverified is marked.
 
 ## Production
@@ -20,9 +20,10 @@ history; anything unverified is marked.
 tip.** The drop-in `ExecStart` `/home/aomukai/Control-Room-stable/run.sh` runs the
 worktree directly, and the host serves each static file by reading it per request
 (`personal/host.py:326`), so the process answers with whatever the worktree holds.
-The operator restarted the unit at `ActiveEnterTimestamp` 2026-12-23 23:27:17 JST
-(Main PID 1317738), which loaded the worktree at `71993da`; the read-only probes
-under *Publication and post-restart health* confirm the running process serves it.
+The latest restart, `ActiveEnterTimestamp` 2026-12-25 12:00:41 JST (Main PID 1697530),
+loaded the worktree at `ea1fbdf7f9`; Python is imported once at process start, so the restart
+is the load proof. An earlier restart, 2026-12-23 23:27:17 JST (Main PID 1317738), had loaded
+`71993da`, confirmed by the read-only probes under *Publication and post-restart health*.
 
 **The accepted tip is published.** `stable` carries `9d69378c0b` (the Settings
 storage UI and its tests), `97dc7ce` (the two-column Settings redesign) and
@@ -32,6 +33,136 @@ storage UI and its tests), `97dc7ce` (the two-column Settings redesign) and
 installations, a disposable systemd user unit and a disposable host on port 8899
 rather than by driving the production service; the production surface itself was
 probed read-only afterwards (see *Publication and post-restart health*).
+
+## Reasoning-effort transmission is never a turn gate (2026-12-25)
+
+Nothing about reasoning effort fails or truncates a turn. The host applies the configured
+level and records whatever each route makes available; it never substitutes a default for an
+explicit level. This reverses the verification-based enforcement added with the
+effort-on-every-card change.
+
+- **Turn status** (`personal/native_runtime.py`, `personal/acp_runtime.py`):
+  `Runtime._effort_status` and both call sites are gone, so a completed turn stays completed
+  whatever the route confirms about transmission; `effectiveEffort` stays `unknown`.
+- **Plan proxy and direct plan** (`personal/plan_proxy.py`, `personal/chatgpt_plan.py`):
+  `effort_conflict` and the SSE early return are removed and `_allowed` no longer consults it;
+  a reported level is recorded as `acknowledgedEffort` beside `transmittedEffort`, and a
+  differing level no longer raises. `ChatGPTPlan.validate_effort` is deleted.
+- **Processing and SSH** (`personal/memory_models.py`): the processing-provider mismatch raise
+  and the SSH `reasoningEffort` capability check are removed; only a missing processing model
+  is refused, and `_dispatch` no longer consults the account catalogue for a level.
+- **Pre-flight gates** (`personal/native_runtime.py`, `personal/acp_runtime.py`): the
+  `PLAN_LEVELS`/`validate_effort` start gate and the ACP subscription-catalogue level gate are
+  removed; the catalogue still shapes the offered `thinking.efforts`, but a stored level is
+  never refused for being absent from it. `reasoning_effort.level` (shape) is unchanged.
+
+Docs: `docs/architecture/CORE-REASONING-EFFORT.md` (updated).
+
+Status: **committed locally and deployed, not published** (2026-12-25). Committed as
+`ea1fbdf7f9` on `stable` (parent `045a7fff4c`), then deployed by restarting the unit — the
+change is Python only, imported once at process start, so the restart is the load proof:
+
+| Item | Value |
+|---|---|
+| `control-room.service` | MainPID **1697530**, `ActiveEnterTimestamp` 2026-12-25 12:00:41 JST (commit 12:00:38) |
+| Loopback | `GET /` 200 on 8765 |
+| Loaded code | the restart followed the `ea1fbdf` commit, and the worktree held it (`git status` clean) |
+
+Verified before the deploy with `test_reasoning_effort.py`, `test_pending_decisions.py` and
+`test_workspace_card_routes.py` (**69 passed, 1 skipped**), plus the runtime-adjacent batch
+recorded in the rollover. `origin/stable` is 9 commits behind local `stable`, so this is not
+published.
+
+## Reasoning effort on every card and reversible unseal (2026-12-25)
+
+A core card may now pin a **Reasoning effort** on any route that names a model — an
+endpoint, a CLI or both — and a sealed card can be **unsealed** to edit it again. Both
+reverse earlier rules; the first supersedes the "Runtime default only" row for unverified
+routes, the second the "sealing is permanent" rule.
+
+- **Effort is stored, never substituted** (`personal/reasoning_effort.py`,
+  `personal/core_presets.py`): `CorePresets._validate` no longer refuses a level because the
+  route is unverified; it checks only that the card names a model and that the token is a
+  level (`reasoning_effort.level`, its `LEVEL` shape). `chat_parameters` sends
+  `reasoning_effort` (OpenRouter: `reasoning.effort` + `provider.require_parameters`) to
+  every destination, including one the host cannot verify. `PLAN_LEVELS` stays the plan
+  proxy's vocabulary and `API_LEVELS` the editor's offered subset for the two documented
+  hosts; `RUNTIME_LEVELS` is the CLI/IDE vocabulary.
+- **CLI/IDE cards carry the level to the runtime** (`personal/native_runtime.py`,
+  `personal/omp_catalog.py`, `personal/acp_runtime.py`): `Runtime._selected_effort` applies a
+  card's level on the Codex profile and every route the runtime drives, and
+  `_model_definition` writes a pinned level as `reasoning: true` +
+  `thinking: {mode: "effort", efforts, defaultLevel}` on the generated Oh My Pi model entry.
+  `AgentRuntimes` passes `card["effort"]` into `OmpCatalog.card_profile`, and
+  `OmpWorkbenchRuntime._execution_metadata` returns the real effort instead of `None`.
+- **Endpoint cards resolve without the CLI guard** (`personal/host.py`): an OpenAI-compatible
+  card that pins an effort resolves to its own isolated OMP runtime — `native_configuration`
+  returns early, mirroring the subscription-Oh-My-Pi branch — instead of falling through to
+  the legacy `This CLI uses the provider and model in its own configuration` guard, which
+  rejects only a provider/model/effort override on a runtime the host did not resolve from a
+  card.
+- **Reversible unseal** (`personal/core_presets.py`, `personal/host.py`):
+  `CorePresets.unseal()` clears `sealed_at` under a write lock and is idempotent; an unknown
+  id raises. `PUT /api/core-presets/<id>/unseal` is a dashboard write. Provenance already
+  captured is untouched, so an earlier run is never re-described as unsealed, and a re-seal
+  takes a fresh time.
+- **UI** (`personal/public/presets.js`, `personal/public/index.html`): the editor shows an
+  **Unseal core** button on a sealed card, the wizard's effort control offers the runtime's
+  levels plus **Other…** (a free-text field) and is never hidden or disabled for lack of a
+  discovered list, and the seal-prompt, seal-note and Cores settings copy say sealing is
+  reversible.
+
+Docs: `docs/architecture/CORE-REASONING-EFFORT.md`, `README.md`, `DESIGN.md`, `AGENTS.md` §5.
+
+Status: **committed locally, not deployed and not published** (2026-12-25). A
+`control-room.service` restart loads the Python; `presets.js`/`index.html` are served per
+request from the worktree. Verified with `test_reasoning_effort.py`, `test_omp_catalog.py`,
+`test_core_presets.py`, `test_workspace_card_routes.py`, the whole `personal/tests` discover
+run and `node --test personal/tests/*.test.js`.
+
+## Delegated roles run at their own card; sealing freezes the bindings (2026-12-25)
+
+An Oh My Pi core card can delegate individual model roles (scout/sonic→smol, task, slow,
+plan, advisor, tiny, memory, commit) to other sealed cards. Each delegate now runs at its
+own card's configuration, sealing a card freezes its delegation bindings with everything
+else, and Mercury's client can advertise-check before executing an effort-configured card
+here.
+
+- **Per-delegate configuration** (`personal/core_presets.py`, `personal/omp_catalog.py`): a
+  delegation binding carries the delegate card's `effort` beside its endpoint, model,
+  `contextWindow` and `maxTokens`. The generated Oh My Pi profile keeps those limits on the
+  delegate's own model entry and writes the role selector as `providerId/model:level`, so the
+  runtime's `provider/model-id[@upstream][:level]` role-model grammar applies the delegate's
+  own reasoning effort to the subagent request. The former rule that refused a delegate
+  carrying an effort ("Delegation cannot enforce reasoning effort") is removed.
+- **Seal freezes bindings** (`personal/core_presets.py`): `set_delegations()` refuses a
+  sealed card ("Saved cores are sealed. Clone this card to change its delegations."), so a
+  repointed binding can never change what a sealed card runs — the same all-or-name rule the
+  rest of the card follows. Clone (a new card copied from the sealed one) is editable and
+  carries its own bindings; archive remains a soft hide that keeps the frozen bindings for
+  lookup. Delegations are managed through the JSON API (`PUT`/`GET
+  /api/core-presets/<id>/delegations`); there is no browser editor, so the seal copy naming
+  delegations is the frontend surface.
+- **Provenance** (`personal/acp_runtime.py`): a delegated execution records the bound card's
+  own configuration and seal state — `configuredEffort`, `coreSealed`, `coreSealedAt` and
+  `coreSealOrigin` — beside the runtime-observed model. When a role ran on the parent card the
+  keys are absent (never guessed), so a reader never sees an invented setting.
+- **Capability advert** (`personal/host.py`): `GET /api/version` answers
+  `{"capabilities": {"capabilityVersion": 1, "effort": {"policy": 1}}}`, the minimal proof a
+  trusted registry's client needs before it will select and execute an effort-configured card
+  on this host. `GET`-only; a non-`GET` is answered like any other unknown read route.
+
+Docs: `docs/architecture/CORE-REASONING-EFFORT.md` (updated), this section; `README.md`,
+`DESIGN.md` and `AGENTS.md` §5 name the delegation freeze.
+
+Status: **committed locally, not deployed and not published** (2026-12-25). Python is imported
+once at process start, so a `control-room.service` restart loads it; `presets.js` and
+`index.html` are served per request from the worktree (`personal/host.py:326`). Verified with
+the whole `personal/tests` discover run (`PYTHONPATH=personal .venv/bin/python -B -m unittest
+discover -s personal/tests`: **803 tests, 153 skipped, 0 failures**), the whole `node --test
+personal/tests/*.test.js` run (**82 passed**) and `node --check personal/public/presets.js`.
+The delegation path is exercised at the generated-profile boundary, not against a live Oh My Pi
+upstream request (see `docs/architecture/CORE-REASONING-EFFORT.md`).
 
 ## Per-core context window and max output tokens (2026-12-25)
 
@@ -85,7 +216,190 @@ personal/public/presets.js` passes. Published: `origin/stable` and `origin/main`
 both fast-forwarded from `c95ace3` to `8ba819b583` (local `main` was not touched — it
 still points at `af37e8a` in the old worktree; see *Branches*).
 
+## Voluntary core-card sealing (2026-12-25)
+
+A core card no longer seals itself. Saving, using and cloning a card all leave it
+**editable**: its endpoint, model, CLI and internet access stay changeable until the
+operator seals it on purpose. Sealing is unchanged where it already mattered — a
+**sealed** card still freezes its connection, so every run and memory stays attributed
+to the model and settings that produced it, and existing sealed cards and their history
+are untouched.
+
+Where the behaviour lives:
+
+- **Store** (`personal/core_presets.py`): `create()` no longer writes `sealed_at`; a new
+  card and a clone (`parentId`) start editable. `configure()` now validates an unsealed
+  card exactly as `create()` does, so its whole connection may change; a sealed card keeps
+  the old rule (only `name`, `contextWindow`, `maxTokens`, anything else refused with the
+  existing sealed message). New `seal()` sets `sealed_at` with `COALESCE`, so it is
+  idempotent and permanent — a retried seal keeps the original time and no accepted change
+  can undo it. `_preset()` reports `sealOrigin` `seal`/`migration` for a sealed row and
+  `null` for an editable one. The migration that seals legacy rows is unchanged.
+- **API** (`personal/host.py`): new `PUT /api/core-presets/<id>/seal` (`SEAL_ROUTE`), listed
+  in `DASHBOARD_WRITES`; the existing `PUT /api/core-presets/<id>` forwards the full body, so
+  an editable card saves its connection and a sealed card is still refused a frozen field.
+- **Wizard** (`personal/public/presets.js`): after a card is created the operator is asked
+  once — **Seal this core?** with **Keep editable** / **Seal core** and a **Do not show this
+  again** checkbox persisted under `localStorage["control-room.core-seal-prompt.v1"]`. The
+  editor carries a permanent **Seal core** button (with a confirm) so sealing stays reachable
+  when the prompt is dismissed; a sealed card's button is hidden and the card repaints sealed.
+  The card list and editor show **Editable core** vs **Sealed core**; a clone is a new
+  editable card, the original unchanged.
+
+Docs kept truthful: `README.md`, `AGENTS.md` §5 and the Core-cards status line in
+`personal/public/index.html` now say a card stays editable until sealed.
+
+Status: **committed locally, not deployed and not published** (2026-12-25). Python is
+imported once at process start, so the seal route loads on the next
+`systemctl --user restart control-room`; `presets.js` is served per request from the
+worktree (`personal/host.py:326`), so it loads on the next page load without a restart.
+
+Verified before the commit with the focused suites
+(`test_core_presets.py`, `test_workspace_card_routes.py`, `test_core_registry.py`,
+`test_openai_provider.py`) and `node --check personal/public/presets.js`. The new
+`VoluntarySealTest` covers a new card staying editable, an editable card accepting a full
+definition, sealing freezing the connection but not the name or limits, seal idempotence
+and permanence, cloning a sealed card to an editable copy, and the migration keeping
+existing sealed rows.
+
+### Sealing state in execution provenance and recalled memories (2026-12-25)
+
+Because a card can be sealed *after* a run was recorded, each experience now carries the
+producing card's seal state **at execution time**, so a later reader can tell whether an
+evaluation may be stale:
+
+- **Provenance** (`personal/simple_chat.py`, `personal/native_runtime.py`,
+  `personal/conversations.py`): an attributed turn records a top-level `coreSealed`
+  boolean and, inside `corePreset`, the card's `sealedAt` and `sealOrigin`. The card-chat
+  and native builders and the plan path all set it. A native card run now also names the
+  card under `core` (it previously carried only the runtime name), so attribution is
+  uniform across the card, native and delegation paths. `record_provenance` keeps a key
+  only when its value is present, so a projection without `sealedAt` leaves the state
+  **unknown** rather than guessing `false`.
+- **Delegation** (`personal/core_presets.py`, `personal/acp_runtime.py`):
+  `delegation_bindings()` carries the delegate's `sealedAt`/`sealOrigin`, and a delegated
+  execution records `coreSealed` from the bound card. When a role runs on the parent card
+  its state is unknown and the key is absent.
+- **Recall** (`personal/memories.py`): `EXCERPT_PROVENANCE` now admits `core` and
+  `coreSealed`, so a recalled excerpt names the card and whether it was sealed when the
+  memory was captured; `inspect` still returns the full snapshot. `personal/omp_memory_skill.md`
+  tells the mind that an unsealed-at-capture evaluation may no longer describe the current
+  card, that sealing never rewrites an earlier record, and that an absent key is unknown.
+  The UI's provenance block (`personal/public/app.js`) shows a **Core seal** row.
+- **Immutability:** sealing edits the card, never stored provenance — a memory keeps the
+  snapshot taken at capture, so a later seal cannot retroactively change an earlier
+  observation.
+
+Status: **committed locally, not deployed and not published** (2026-12-25). Verified with
+the focused suites (`test_simple_chat.py`, `test_core_registry.py`, `test_core_presets.py`,
+`test_delegation.py`, `test_memory_associations.py` against
+`CONTROL_ROOM_MYCELIUM_SOURCE=/home/aomukai/Ninereeds/Mycelium`) and `node --check
+personal/public/app.js`. The memory-excerpt test exercises a real `Library.capture` →
+`Library.memories` round trip, including an unknown seal key and a reopen that proves the
+earlier capture's state survives.
+
+### Sealed cards freeze everything but the name (2026-12-25)
+
+Sealing is now all-or-name: a sealed card keeps only its **name** editable. Endpoint,
+model, CLI, internet access and the context-window / max-output-token limits are all
+frozen, so each run stays attributable to one model and one set of limits. To change
+anything else, **clone** the card — the clone is a new editable copy.
+
+- **Store** (`personal/core_presets.py`): `MUTABLE_FIELDS` is `{"name"}`; `configure()`
+  refuses any other field on a sealed row with the existing sealed message. `rename()`,
+  `archive()`, `seal()` and cloning are unchanged.
+- **Wizard** (`personal/public/presets.js`): a sealed card disables the connection **and**
+  the two limit fields, enables **Save** only when its name changed, and sends `{name}`.
+  The **Seal this core?** prompt and the card note now say only the name stays editable.
+- **Copy** (`README.md`, `DESIGN.md`, `AGENTS.md` §5, `personal/public/index.html`): sealing
+  freezes the card, not just its connection.
+
+This revises the two earlier 2026-12-25 entries (*Per-core context window and max output
+tokens*, *Voluntary core-card sealing*): a sealed card's limits are no longer settable.
+
+Status: **committed locally, not deployed and not published** (2026-12-25). Verified with
+`test_core_presets.py` and `test_workspace_card_routes.py` (the sealed-card and limits
+cases) and `node --check personal/public/presets.js`.
+
+## Per-card reasoning effort (2026-12-25)
+
+A core card can pin a **reasoning effort** for its model. It is optional: a card left at
+**Runtime default** stores SQL NULL and omits the host override, so a runtime keeps its own
+behaviour. The wizard offers only the levels the resolved route advertises, the host
+applies the stored selection without re-verifying it against a catalogue or the route, and
+**Seal** freezes it like the rest of the card (an unsealed card keeps it editable, matching
+sealing-everything-but-the-name).
+
+- **Policy** (`personal/reasoning_effort.py`, new): one host-side table the editor reads and
+  the store enforces. `PLAN_LEVELS` gives the ChatGPT-plan levels per CLI (Codex
+  `none`…`xhigh`, Oh My Pi `minimal`…`xhigh`); `API_LEVELS` gives `low`/`medium`/`high` for
+  the documented API subset (`o3`, `o4-mini`, `gpt-5`, `gpt-5-mini`, `gpt-5-nano`, `gpt-5.1`,
+  `gpt-5.2`, `gpt-5.4`) at `https://api.openai.com/v1` and the `openai/`-prefixed models at
+  OpenRouter. `chat_parameters()` is the single Chat Completions encoder — `reasoning_effort`
+  for OpenAI, `reasoning.effort` plus `provider.require_parameters=true` for OpenRouter, and a
+  refusal for any other endpoint/model.
+- **Store** (`personal/core_presets.py`): the `effort` column is added in place by the existing
+  schema step (second check under the write lock); `FIELDS` gains `effort` and `_validate`
+  returns it as the ninth value — checking only the level's shape (`reasoning_effort.level`),
+  since whether a CLI or provider honours it is not decided at save time and is never re-verified
+  against a catalogue. `configure()`/`create()` write it and
+  `_preset()` returns it; the sealed rule is unchanged (`MUTABLE_FIELDS == {"name"}`), so effort
+  is frozen at seal. A **delegated** role card whose card carries an effort is refused —
+  `delegation_bindings()` stays at its original key set because OMP role models cannot express
+  per-role effort.
+- **Routes** (`personal/host.py`): `GET /api/core-presets` returns `effortPolicy` beside the
+  cards; the card create/update body and `IDE_CORE_FIELDS` carry `effort`; the native route
+  builder threads it into the runtime.
+- **Wizard** (`personal/public/presets.js`): a **Reasoning effort** selector beside the model,
+  populated from `effortPolicy`, flagging an unavailable stored value, and disabled only on a
+  **sealed** card. The card face and tooltip show the effort or **Runtime default**.
+- **Inference** (`personal/simple_chat.py`, `personal/chatgpt_plan.py`, `personal/plan_proxy.py`,
+  `personal/memory_models.py`, `personal/acp_runtime.py`, `personal/native_runtime.py`): the level
+  rides `reasoning_effort` / `reasoning.effort` on direct Responses and Chat Completions,
+  `turn/start.effort` for Codex (plus `-c model_reasoning_effort`), the per-turn plan proxy's
+  upstream request, and the ACP `thinking.defaultLevel`. A card's effort is part of the native
+  route key, so a different effort cannot reuse a bound thread.
+- **Evidence** (`personal/conversations.py`, `personal/memories.py`, `personal/native_runtime.py`):
+  a run records `configuredEffort`, `transmittedEffort` (recorded at response-open for HTTP
+  adapters, after the proxy writes upstream) and `acknowledgedEffort` (only when the provider
+  reports it; a missing or different value is recorded as evidence alone and never fails the
+  turn). `effectiveEffort` stays `unknown`. Recall's
+  `EXCERPT_PROVENANCE` admits the new keys.
+- **Registry** (`personal/core_registry.py`): `effort` joins `SNAPSHOT_FIELDS` and the execution
+  digest. The default five-field digest is unchanged; an explicit card adds the sixth field, so
+  an external consumer computing the old digest must adopt it before selecting explicit cards by
+  reference.
+
+Docs: `docs/architecture/CORE-REASONING-EFFORT.md` (from the commit) and this section;
+`README.md`, `DESIGN.md` and `AGENTS.md` §5 mention the per-card effort. Mercury was unchanged.
+
+Status: **integrated locally, not deployed and not published** (2026-12-25). Cherry-picked
+`599de8f` onto `stable` (`bb6db30`, over the sealing work and the per-core limits). Python is
+imported once at process start, so a `control-room.service` restart loads it; `presets.js` and
+`app.js` are served per request from the worktree (`personal/host.py:326`).
+
+Verified before the commit: `node --check` on `presets.js` and `app.js`; the whole `node --test
+personal/tests/*.test.js` run (82 passed); the whole `personal/tests` discover run — **797 tests,
+2 skipped, one pre-existing failure** (`test_minds.MindsTest.test_set_mycelium_root_dry_run_then_commit`,
+which fails identically at `bb6db30`: `set_mycelium_root` refuses only relocation into the data
+directory, not the stranded-mind case the test expects, and neither the test nor that code was
+touched here); and `personal/tests/effort_firefox.py` against a real disposable Firefox and paired
+host (card creation, the unsupported-model refusal, reload, list display, and an editable
+reselection that still shows `low`). The focused suites (`test_core_presets.py`,
+`test_reasoning_effort.py`, `test_simple_chat.py`, `test_native_workbench.py`,
+`test_pending_decisions.py`, `test_workspace_card_routes.py`, `test_delegation.py`,
+`test_core_registry.py`) passed earlier and are contained in the discover run. The merge resolved
+22 conflict blocks across the sealing and limits work; the sentinel `grep '^<<<<<<<'` found
+nothing and every touched Python file compiles.
+
 ## Accepted tip — native personal-dashboard IDE turns (2026-12-24)
+
+> **Superseded (2026-12-25).** The restrictions cleanup removed this special case: a
+> personal-dashboard host is no longer singled out, and the `agentic_host` /
+> acknowledgement conditions are gone. Native execution now follows the operator's
+> `sandbox: false` setting uniformly, and a native launch carries the operator's ordinary
+> environment (entries 19, 26, 27, 50, 125; commits `21df7fc`, `95c7b03` and pass 2).
+> See `RESTRICTIONS-RESOLUTION.md`.
 
 The accepted tip is `f7528a20de` — *feat(sandbox): run a personal dashboard's IDE turns
 natively* — on top of `e9ed537` (the per-card memory notice). A personal-dashboard host
@@ -472,3 +786,83 @@ on its `main`.
 - The store has been written since publication (mtime 2026-12-23 20:41 JST), and the
   manifest's `store.integrity` pins the file as published — compare it against the
   archive, not against the live store.
+
+## Stale-turn reconciliation fix deployed to both hosts (2026-12-25)
+- Fix commit 0f63cc6717 on stable ("fix(acp): end the turn when the runtime reports no live turn
+  (promptRequired)"): personal/acp_runtime.py and tests/test_rollover.py. Oh My Pi answers
+  _session/steering with promptRequired when joinActiveTurn finds nothing to join, so the
+  session/prompt response the loop waits on never arrives and the turn stayed running until an
+  operator steer or ripcord arrived; the fix records turn.reconciled reason=promptRequired and
+  ends the turn. Unit tests: tests.test_rollover.UnansweredPromptTest is red on the base
+  (both tests fail with status failed != completed) and green on the fix.
+- Deploy revision: personal/acp_runtime.py mtime 2026-12-25T23:36:03.215451+09:00
+  (sha256 171cc3c3b6c2dc21209710649b9706bf9dfd820b8cba43f50dfd92ae07905676). Both units exec
+  that module, so both must be restarted to load it.
+- Vesta (mercury-mycelium.service, port 8877): restart 1761685 -> 2296620,
+  started Fri 2026-12-25 23:44:16 JST. Verdict PASS. Store size 518381568 inode null mtime 2026-12-25T22:55:39.861106+09:00.
+- Ninereeds (control-room.service, port 8765): restart 1769182 -> 2297933,
+  started Fri 2026-12-25 23:47:48 JST. Verdict PASS. Store size 546508800 inode 51642381 mtime 2026-12-25T23:46:59.578044+09:00.
+  The restart also ended the omp session that armed it (the session lives in the
+  control-room.service cgroup) and two stray test-environment gateways from conversation
+  bfcce476 (pids 2206716, 2208751); DISCORD_BOT_TOKEN is held by mercury-next.service,
+  which is outside that cgroup and unaffected.
+- Checks: MainPID changed on both hosts and each process start time is after the module mtime;
+  authenticated GET /api/workshop names Ninereeds/2369150e28ed41c6b5573cfcf77e6896 at /home/aomukai/Control-Room/workshops/ninereeds on 8765 and Vesta/59733dfb61c64179a76447754278e401 at /home/aomukai/Control-Room/workshops/vesta on 8877;
+  /api/personal-ai resolves each mind;
+  the mind stores were not recreated (Vesta: size and mtime unchanged; Ninereeds: dev+inode
+  unchanged); ExecStart still names --mycelium-root /mnt/data/mycelium/ninereeds and
+  /mnt/data/mycelium/vesta; tracebacks since the Ninereeds restart: 0.
+  /api/storage/summary answers only on the authoritative host (8765), as before.
+- Residual exposure: the fix is proven by unit test plus start-time-vs-mtime loading evidence;
+  a live promptRequired has not been observed on either host yet. No silent-turn watchdog was
+  added on purpose (a quiet runtime with no steering traffic is indistinguishable from a long
+  legitimate tool run), so a lost prompt response with no steering traffic still stalls until a
+  steer or ripcord arrives.
+- Evidence: workshops/ninereeds/stale-turn-deploy/evidence/ (pre/post JSON, report.txt,
+  verdict.txt, ninereeds-deploy.log). Local stable and origin/stable have diverged
+  (origin/stable 781bbd0 is not a descendant of 73f3cda); nothing was pushed.
+
+## Temporary agent-stderr diagnostics deployed (2026-12-26)
+- Commit a4206a2764 on stable ("feat(diag): capture each launched agent's stderr per turn
+  (temporary)"): new personal/agent_stderr.py plus the _AppServer stderr_path wiring in
+  personal/native_runtime.py and personal/acp_runtime.py; TODO.md item 7 tracks removal.
+  Every launched agent's stderr is drained with raw writes into
+  <data_root>/agent-logs/<runtime>/<conversation>/<time_ns>.<pid>.log, outside conversation
+  profiles so cleanup.clean_profile cannot delete it. Retention: files older than 24 h are
+  pruned by mtime at each capture; per-file cap 2 MiB after which the drain keeps reading but
+  stops appending. Chosen to investigate the Dec-26 mid-turn termination ("The runtime
+  connection closed." with stderr previously sent to DEVNULL).
+- Micro-tests (workshops/ninereeds/agent-stderr-deploy/microtest.py): real Popen+drain
+  capture, unchanged default, cap and aged pruning -- all pass. Committed locally on stable;
+  not pushed (the branch carries unrelated unpushed commits).
+- Deploy: control-room.service PID 2297933 -> 2443613, started Sat 2026-12-26 16:18:45 JST;
+  start newer than every edited module mtime: yes.
+  Readiness on port 8765: yes. Tracebacks since the restart: 0.
+- End-to-end: live capture files observed after the resumed turn's own launch:
+  1 file(s).
+  - agent-logs/omp-card-e23cc6d39463e77ee27a5ee3/560c6a74fabf45c196afe41aa2dc902c/1798269875074193358.2443613.log (0 bytes):
+
+- Verdict: PASS. Evidence: workshops/ninereeds/agent-stderr-deploy/evidence/
+  (deploy.log, verdict.txt, captures.txt, journal.txt, module-mtimes.txt).
+
+## Temporary agent-stderr diagnostics: exit-status recording (2026-12-26, rev 2)
+- Commit 30949a7488 on stable ("feat(diag): record each launched agent's exit status beside
+  its stderr trace"): follow-up to a4206a2. When an agent process dies, its turn log gains
+  "[control-room] agent ended: signal SIGTERM (-15)" or "... exit code N": a graceful
+  self-exit (0), an outside signal and an error exit stay distinguishable even when the agent
+  ends silently -- which stderr alone cannot show (the Dec-26 shape). Retention unchanged:
+  24 h age pruning by mtime at each capture; 2 MiB per-file cap.
+- Micro-tests extended (microtest.py): a real Popen killed with SIGTERM records
+  "signal SIGTERM (-15)"; exit code 3 records "exit code 3" -- ALL PASS (5 tests).
+  Committed locally on stable; not pushed (the branch carries unrelated unpushed commits).
+- Deploy: control-room.service PID 2443613 -> 2449114, started Sat 2026-12-26 16:35:35 JST;
+  start newer than every edited module mtime: yes.
+  Readiness on port 8765: yes. Tracebacks since the restart: 0.
+- End-to-end: live capture files observed after the resumed turn's own launch:
+  2 file(s).
+  - agent-logs/omp-card-e23cc6d39463e77ee27a5ee3/560c6a74fabf45c196afe41aa2dc902c/1798269875074193358.2443613.log (0 bytes):
+
+  - agent-logs/omp-card-e23cc6d39463e77ee27a5ee3/560c6a74fabf45c196afe41aa2dc902c/1798270195422270570.2443613.log (0 bytes):
+
+- Verdict: PASS. Evidence: workshops/ninereeds/agent-stderr-deploy/evidence/
+  (deploy.log, verdict.txt, captures.txt, journal.txt, module-mtimes.txt).

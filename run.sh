@@ -10,7 +10,7 @@ for ((i=0; i<${#args[@]}; i++)); do
     esac
 done
 if [[ -z "$source_dir" ]]; then
-    for candidate in "$app_dir/dependencies/mycelium" "$app_dir/../Mycelium" "$HOME/Ninereeds/Mycelium"; do
+    for candidate in "$app_dir/dependencies/mycelium" "$app_dir/../Mycelium" "$HOME/Mycelium"; do
         if [[ -f "$candidate/mycelium/store.py" ]]; then
             source_dir="$(cd -- "$candidate" && pwd)"
             break

@@ -7,6 +7,7 @@
   const cardList = element("agent-list");
   const selected = {};
   let presets = [];
+  let effortPolicy = {};
   let assignments = {};
   let saving = false;
   let selectionRequest = 0;
@@ -180,6 +181,10 @@
   let parentId = null;
   const remove = button("Archive core", "modal-btn modal-btn-secondary", archiveCore);
   const clone = button("Clone", "modal-btn modal-btn-secondary", () => editFields(edit.value, true));
+  const sealButton = button("Seal core", "modal-btn modal-btn-secondary", sealFromEditor);
+  sealButton.hidden = true;
+  const unsealButton = button("Unseal core", "modal-btn modal-btn-secondary", unsealFromEditor);
+  unsealButton.hidden = true;
   save.classList.add("modal-btn", "modal-btn-primary");
   reset.classList.add("modal-btn", "modal-btn-secondary");
 
@@ -205,10 +210,70 @@
   const coreCardRow = modalRow("Core card", edit);
   const nameRow = modalRow("Card name", nameField);
   const cliRow = inlineRow("Run in IDE via (optional)", cliSelect, browseCli);
+  const effortField = node("select", "modal-select");
+  effortField.id = "core-wizard-effort";
+  const effortRow = modalRow("Reasoning effort", effortField);
+  const effortCustomField = node("input", "modal-input");
+  effortCustomField.type = "text";
+  effortCustomField.id = "core-wizard-effort-custom";
+  const effortCustomLabel = node("label", "modal-label", "Custom reasoning effort");
+  effortCustomLabel.htmlFor = effortCustomField.id;
+  effortCustomLabel.hidden = true;
+  effortCustomField.hidden = true;
+  const effortHint = node("p", "status");
+  effortRow.append(effortCustomLabel, effortCustomField, effortHint);
+  function effortChoices(plan, cli, model, url) {
+    if (plan) {
+      const advertised = planModels.find((row) => row.id === model)?.reasoningEfforts || [];
+      const allowed = effortPolicy.plan?.[cli];
+      return Array.isArray(allowed) ? allowed.filter((level) => advertised.includes(level)) : [];
+    }
+    const levels = !cli && effortPolicy.api?.[url]?.[model];
+    if (Array.isArray(levels)) return levels;
+    // The runtime publishes its own vocabulary for CLI/IDE cards and endpoints
+    // discovery cannot reach, so the select is populated rather than empty.
+    return Array.isArray(effortPolicy.runtime) ? effortPolicy.runtime : [];
+  }
+
+  function supportsEffort(preset) {
+    if (preset.effort == null) return true;
+    const endpoint = providerList().find(({ id }) => id === preset.endpoint);
+    return effortChoices(preset.provider === "chatgpt-plan", preset.cli, preset.model,
+      endpoint?.baseUrl?.replace(/\/+$/, "")).includes(preset.effort);
+  }
+
+  function renderEfforts(selected = effortField.value) {
+    const model = modelField.value.trim();
+    const cli = cliSelect.value;
+    const url = baseUrlField.value.trim().replace(/\/+$/, "");
+    const choices = effortChoices(isPlan(), cli, model, url);
+    const unknown = selected && selected !== "__custom__" && !choices.includes(selected);
+    const options = [option("", "Runtime default"), ...choices.map((level) => option(level, level))];
+    if (unknown) options.push(option(selected, selected));
+    options.push(option("__custom__", "Other…"));
+    effortField.replaceChildren(...options);
+    effortField.value = unknown || selected === "__custom__" ? "__custom__" : selected || "";
+    if (unknown) effortCustomField.value = selected;
+    const custom = effortField.value === "__custom__";
+    effortCustomField.hidden = effortCustomLabel.hidden = !custom;
+    const sealed = Boolean(presets.find(({ id }) => id === edit.value)?.sealedAt);
+    // The row is always visible: an operator may pin effort on any card, and where
+    // discovery is unavailable the level can be typed under Other….
+    effortRow.hidden = false;
+    effortField.disabled = sealed;
+    effortCustomField.disabled = sealed;
+    effortHint.textContent = choices.length ? ""
+      : "This runtime publishes no levels; type one, or leave Runtime default.";
+    effortHint.hidden = !effortHint.textContent;
+  }
+  for (const field of [cliSelect, modelList, effortField]) {
+    field.addEventListener("change", () => renderEfforts());
+  }
+  for (const field of [baseUrlField, modelField]) field.addEventListener("input", () => renderEfforts());
   const WIZARD_STEPS = [
     { label: "Connect", rows: [endpointRow, baseUrlRow, keyRow] },
     { label: "Choose a model", rows: [modelRowEl] },
-    { label: "Name and finish", rows: [nameRow, contextRow, maxTokensRow, cliRow, cliNote, internetRow, memoryRow] },
+    { label: "Name and finish", rows: [nameRow, contextRow, maxTokensRow, cliRow, cliNote, effortRow, internetRow, memoryRow] },
   ];
   let wizardActive = false;
   let wizardStep = 0;
@@ -228,16 +293,59 @@
     endpointRow,
     baseUrlRow,
     keyRow, modelRowEl,
-    cliRow, cliNote,
+    cliRow, cliNote, effortRow,
     internetRow,
     memoryRow,
     errorNote, reset,
   );
-  modalButtons.append(wizardBack, clone, remove, button("Cancel", "modal-btn modal-btn-secondary", () => dialog.close()), wizardNext, save);
+  modalButtons.append(wizardBack, clone, remove, sealButton, unsealButton, button("Cancel", "modal-btn modal-btn-secondary", () => dialog.close()), wizardNext, save);
   form.replaceChildren(modalBody, modalButtons);
   modal.append(heading, form);
   dialog.append(modal);
   document.body.append(dialog);
+
+  // ---- Voluntary seal prompt -------------------------------------------------
+  // Saving a card no longer seals it automatically. After a card is created the
+  // operator is asked once whether to seal it now or keep it editable; the answer
+  // is remembered under SEAL_PROMPT_KEY so the prompt can be dismissed for good.
+  const SEAL_PROMPT_KEY = "control-room.core-seal-prompt.v1";
+  const sealPrompt = node("dialog", "core-settings-dialog core-seal-prompt");
+  const sealPromptModal = node("div", "modal agent-settings-modal");
+  const sealPromptTitle = node("h2", "modal-title", "Seal this core?");
+  const sealPromptNote = node("p", "modal-hint",
+    "Sealing freezes this card — endpoint, model, CLI, internet access, its limits and its delegations — so every run and memory records which model and settings produced it. Only its name stays editable; clone it to change anything else. Sealing freezes those settings until you unseal the card.");
+  const sealPromptSkip = node("input", "");
+  sealPromptSkip.type = "checkbox";
+  sealPromptSkip.id = "core-seal-prompt-skip";
+  const sealPromptSkipLabel = node("label", "modal-checkbox-row");
+  sealPromptSkipLabel.htmlFor = sealPromptSkip.id;
+  sealPromptSkipLabel.append(sealPromptSkip, node("span", "", "Do not show this again"));
+  const sealPromptButtons = node("div", "modal-buttons");
+  let sealPromptTarget = null;
+  const rememberSealPromptSkip = () => {
+    if (sealPromptSkip.checked) localStorage.setItem(SEAL_PROMPT_KEY, "hidden");
+  };
+  const sealPromptKeep = button("Keep editable", "modal-btn modal-btn-secondary", () => {
+    rememberSealPromptSkip();
+    sealPrompt.close();
+  });
+  const sealPromptSeal = button("Seal core", "modal-btn modal-btn-primary", async () => {
+    rememberSealPromptSkip();
+    const preset = sealPromptTarget;
+    sealPrompt.close();
+    if (preset) await sealCard(preset);
+  });
+  sealPromptButtons.append(sealPromptKeep, sealPromptSeal);
+  sealPromptModal.append(sealPromptTitle, sealPromptNote, sealPromptSkipLabel, sealPromptButtons);
+  sealPrompt.append(sealPromptModal);
+  document.body.append(sealPrompt);
+
+  function askToSeal(preset) {
+    if (localStorage.getItem(SEAL_PROMPT_KEY) === "hidden") return;
+    sealPromptTarget = preset;
+    sealPromptSkip.checked = false;
+    sealPrompt.showModal();
+  }
 
   // Replace the legacy details form with a launch button, and add the card-list entry.
   const legacyForm = element("core-preset-settings");
@@ -286,6 +394,7 @@
   }
 
   function available(preset) {
+    if (!supportsEffort(preset)) return false;
     if (preset.provider === "chatgpt-plan") return planModels.some(({ id }) => id === preset.model);
     if (preset.endpoint) {
       return providerList().some(({ id }) => id === preset.endpoint);
@@ -302,6 +411,7 @@
   // generic. A subscription card is held to the provider's own state: the reason
   // names the unconnected plan rather than loosening the restriction.
   function unavailableReason(preset) {
+    if (!supportsEffort(preset)) return "Reasoning effort unavailable. Refresh the catalog or clone with Runtime default.";
     if (preset.provider === "chatgpt-plan") {
       const usable = planStatus?.state === "connected" && planStatus.planUsage;
       return usable ? "ChatGPT plan has no model on this host" : "ChatGPT plan not connected on this host";
@@ -319,8 +429,7 @@
 
   function preference(surfaceName) {
     // On the personal dashboard the IDE runs Mercury's Agentic core only: the
-    // separate selector is gone, so the preference is whatever the host
-    // published rather than a per-browser remembered assignment.
+    // choice is stored by Mercury, independently of browser preferences.
     if (surfaceName === "files-view" && window.personalDashboard?.isPersonal?.()) {
       const id = window.personalDashboard.agenticCoreId?.();
       const preset = id ? presets.find((row) => row.id === id) : null;
@@ -474,8 +583,8 @@
   }
 
   function renderIdeCore() {
-    // The personal dashboard removes the IDE's own core selector: the running
-    // core (or why there is none) is read-only text beside the active tasks.
+    // The personal IDE has a Mercury selector above the chat. Keep the
+    // current session binding visible beside active tasks.
     const personal = Boolean(window.personalDashboard?.isPersonal?.());
     const filesView = surface() === "files-view";
     const readout = element("ide-core-readout");
@@ -760,6 +869,7 @@
   const CARD_HINT = "left click: chat  ·  right click: settings";
 
   function renderCards(current) {
+    if (window.personalDashboard?.isPersonal()) return;
     // In the IDE/workspace surface, chat-only cards (no CLI) are hidden entirely.
     const list = surface() === "files-view" ? presets.filter((preset) => preset.cli) : presets;
     element("btn-new-core")?.classList.toggle("is-attention", !list.length && mode === "chat-workbench");
@@ -778,7 +888,7 @@
       const name = node("div", "agent-card-name", preset.name);
       // Row 2: the CLI (harness) display name on the left, the status LED on the right.
       const cliRow = node("div", "agent-card-cli-row");
-      const cliName = node("div", "agent-card-cli", cliDisplayName(preset));
+      const cliName = node("div", "agent-card-cli", `${preset.effort ? "Effort " + preset.effort : "Runtime default"} · ${cliDisplayName(preset)}`);
       const led = node("div", `agent-card-led ${ready ? "ready" : "offline"}`);
       led.setAttribute("role", "img");
       led.setAttribute("aria-label", ready ? "Available" : "Unavailable");
@@ -790,7 +900,8 @@
       hint.addEventListener("click", () => choosePreset(preset.id));
       // Exactly one hover tooltip: the model id + endpoint, as the thin CSS tooltip
       // only. No native title attribute (that was the duplicate).
-      const tip = node("div", "agent-card-tooltip", cardTooltip(preset));
+      const tip = node("div", "agent-card-tooltip", cardTooltip(preset) + " · Effort: "
+        + (preset.effort || "Runtime default") + (ready ? "" : " · " + unavailableReason(preset)));
       tip.setAttribute("aria-hidden", "true");
       row.append(main, hint, tip);
       return row;
@@ -923,8 +1034,8 @@
     deleteEndpoint.hidden = !endpoint;
     planLogin.hidden = !isPlan();
     planLogin.textContent = planStatus?.planUsage ? "Reconnect ChatGPT" : "Sign in with ChatGPT";
-    cliSelect.disabled = Boolean(edit.value);
-    browseCli.disabled = Boolean(edit.value) || isPlan();
+    cliSelect.disabled = cardSealed();
+    browseCli.disabled = cardSealed() || isPlan();
     if (isPlan()) {
       baseUrlRow.hidden = keyRow.hidden = true;
       fetchModels.hidden = false;
@@ -990,7 +1101,7 @@
     modelList.hidden = true;
     modelList.replaceChildren();
     modelStatus.textContent = "";
-    fetchModels.disabled = Boolean(edit.value);
+    fetchModels.disabled = cardSealed();
   }
 
   async function doFetchModels() {
@@ -1015,6 +1126,11 @@
         rows = (await request("/api/openai-providers/discover", { body })).models;
       }
       if (serial !== catalogRequest || !dialog.open) return;
+      if (isPlan() && Array.isArray(rows)) {
+        planModels = rows;
+        document.dispatchEvent(new CustomEvent("core-catalog-change"));
+      }
+      renderEfforts();
       const ids = [...new Set((Array.isArray(rows) ? rows : []).map((row) => typeof row === "string" ? row : row?.id)
         .filter((id) => typeof id === "string" && /^[A-Za-z0-9._:/-]{1,128}$/.test(id)))].sort();
       if (!ids.length) throw new Error("The endpoint returned no selectable models.");
@@ -1139,28 +1255,31 @@
     return /^\d+$/.test(raw) ? Number(raw) : raw;
   }
 
-  function limitChanged(field, original) {
-    return limitValue(field) !== (original ?? null);
+  function cardSealed() {
+    const card = presets.find(({ id }) => id === edit.value);
+    return Boolean(card && card.sealedAt);
   }
 
   function syncSaveEnabled() {
-    // A new or cloned card saves freely; a sealed card when its name or a limit changed.
+    // A new or cloned card saves freely; an editable card whenever it has a name;
+    // a sealed card only when its name changed (nothing else is editable).
     if (!edit.value) {
       save.disabled = false;
       return;
     }
     const original = presets.find(({ id }) => id === edit.value);
     const name = nameField.value.trim();
-    save.disabled = !original || !name || (
-      name === original.name
-      && !limitChanged(contextField, original.contextWindow)
-      && !limitChanged(maxTokensField, original.maxTokens)
-    );
+    if (!original || !name) {
+      save.disabled = true;
+      return;
+    }
+    save.disabled = Boolean(original.sealedAt) && name === original.name;
   }
 
   const wizardRows = [coreCardRow, ...WIZARD_STEPS.flatMap((step) => step.rows)];
 
   function paintWizard() {
+    renderEfforts();
     const step = WIZARD_STEPS[wizardStep];
     for (const row of wizardRows) {
       const hiddenByStep = wizardActive && (row === coreCardRow || !step.rows.includes(row));
@@ -1212,25 +1331,32 @@
 
   function editFields(id, cloning = false, wizard = false) {
     const preset = presets.find((item) => item.id === id);
-    const sealed = Boolean(preset && !cloning);
-    wizardActive = Boolean(wizard && !sealed && !cloning);
+    const card = !cloning && preset ? preset : null;
+    const sealed = Boolean(card && card.sealedAt);
+    wizardActive = Boolean(wizard && !card);
     wizardStep = 0;
     parentId = cloning ? preset.id : null;
-    edit.value = sealed ? preset.id : "";
-    heading.textContent = sealed ? `Sealed core: ${preset.name}`
+    edit.value = card ? card.id : "";
+    heading.textContent = sealed ? `Sealed core: ${card.name}`
+      : card ? `Editable core: ${card.name}`
       : cloning ? `WIP · clone of ${preset.name}` : "New core · WIP";
     sealNote.textContent = sealed
-      ? "Sealed so every run and memory records which model and settings produced it. You can rename this card; clone it to change settings, or archive it to retire it while keeping its history."
-      : cloning
-        ? "Cloning creates a new sealed card. The original stays unchanged, so its history remains attributable."
-        : "Saving seals this card so every run and memory records which model and settings produced it. You can clone it later to change settings.";
-    reset.hidden = remove.hidden = clone.hidden = !sealed;
+      ? "Sealed so every run and memory records which model and settings produced it. Only its name stays editable — unseal it to change settings or delegations, or clone it for an independent editable copy. Archive retires it while keeping its history."
+      : card
+        ? "This card is editable: saving keeps it changeable. Seal it to freeze the card so every run and memory records which model and settings produced it."
+        : cloning
+          ? "Cloning creates a new editable card. The original stays unchanged, so its history remains attributable."
+          : "Saving keeps this card editable. Seal it now or later to freeze it for attribution.";
+    reset.hidden = remove.hidden = clone.hidden = !card;
+    sealButton.hidden = !card || sealed;
+    unsealButton.hidden = !card || !sealed;
     errorNote.textContent = "";
     nameField.value = cloning ? `${preset.name} copy` : preset?.name || "";
     apiKeyField.value = "";
     modelField.value = preset?.model || "";
     contextField.value = preset?.contextWindow ?? "";
     maxTokensField.value = preset?.maxTokens ?? "";
+    renderEfforts(preset?.effort || "");
     internetField.checked = preset ? preset.internet !== false : true;
     endpointEditId = preset?.endpoint || null;
     const planCard = preset?.provider === "chatgpt-plan";
@@ -1238,20 +1364,19 @@
     renderEndpointChoices();
     resetCatalog();
     for (const field of [baseUrlField, modelField, fetchModels, apiKeyField,
-      endpointSelect, deleteEndpoint, cliSelect, browseCli, internetField]) field.disabled = sealed;
-    // Sealed cards keep their configuration immutable, but the name and model
-    // limits stay editable.
+      endpointSelect, deleteEndpoint, cliSelect, browseCli, internetField,
+      contextField, maxTokensField, effortCustomField]) field.disabled = sealed;
+    // A sealed card keeps only its name editable; clone it to change anything else.
+    // An editable card leaves every field open.
     nameField.disabled = false;
-    contextField.disabled = false;
-    maxTokensField.disabled = false;
     save.hidden = false;
-    save.textContent = sealed ? "Rename" : "Save & seal";
+    save.textContent = sealed ? "Rename" : "Save";
     syncSaveEnabled();
     // The Memory control needs a saved card and an active mind.
     for (const choiceButton of Object.values(memoryButtons)) {
-      choiceButton.disabled = !sealed || !consentUrl(preset.id);
+      choiceButton.disabled = !card || !consentUrl(preset.id);
     }
-    if (sealed) loadCardMemory(preset.id); else paintMemory("ask");
+    if (card) loadCardMemory(preset.id); else paintMemory("ask");
     if (planCard) {
       baseUrlField.value = "";
       renderCliChoices(preset.cli);
@@ -1307,6 +1432,7 @@
     element("core-memory-reset").hidden = !edit.value;
     renderEndpointChoices();
     renderCliChoices();
+    renderEfforts();
     renderSelector();
     renderAssignments();
     renderSetupCores();
@@ -1321,6 +1447,7 @@
       ]);
       if (saved.status === "rejected") throw saved.reason;
       presets = saved.value.presets;
+      effortPolicy = saved.value.effortPolicy || {};
       if (defaults.status === "fulfilled") assignments = defaults.value.assignments;
       else show("core-preset-error", defaults.reason.message);
       renderCatalog();
@@ -1364,8 +1491,7 @@
     applyPreset(preset);
   }
   window.refreshIdeCore = renderIdeCore;
-  // The dashboard publishes the Agentic core as it changes (a header select, the
-  // card menu, or a task binding); the IDE's read-only text follows it.
+  // The IDE readout follows changes to the host selection.
   document.addEventListener("agentic-core-change", renderIdeCore);
   ideCard.addEventListener("change", () => {
     if (window.personalDashboard?.isPersonal?.()) return;
@@ -1385,6 +1511,7 @@
     if (endpointSelect.value.startsWith("new:")) beginNewEndpoint(endpointSelect.value.slice(4));
     else if (endpointSelect.value) loadEndpoint(endpointSelect.value);
     else beginNewEndpoint();
+    renderEfforts();
   });
 
   element("core-memory-reset").addEventListener("click", async (event) => {
@@ -1434,17 +1561,63 @@
     });
   }
 
+  // Write the connection through to the OpenAI-compatible store when a base URL is
+  // present, returning the endpoint id to bind on the card. A card may be saved
+  // with no endpoint, no model and no CLI; a ChatGPT-plan card keeps its sentinel.
+  async function resolveEndpoint(name) {
+    const endpointId = endpointEditId;
+    if (isPlan()) return endpointId || null;
+    if (endpointId && !providerList().some(({ id }) => id === endpointId)) {
+      throw new Error("Choose an available provider connection before saving.");
+    }
+    const baseUrl = baseUrlField.value.trim();
+    if (!baseUrl) return endpointId || null;
+    const existing = endpointEditId ? providerList().find((item) => item.id === endpointEditId) : null;
+    const body = { name: existing?.name || name, baseUrl };
+    if (existing && existing.baseUrl !== baseUrl.replace(/\/+$/, "")) {
+      throw new Error("Choose New endpoint to change the base URL; its saved key will not be reused.");
+    }
+    const modelId = modelField.value.trim();
+    if (modelId && !existing?.models?.includes(modelId)) {
+      body.models = [...(existing?.models || []), modelId];
+    }
+    if (apiKeyField.value.trim()) body.apiKey = apiKeyField.value.trim();
+    const endpoint = endpointEditId
+      ? await request(`/api/openai-providers/${encodeURIComponent(endpointEditId)}`, { method: "PUT", body })
+      : await request("/api/openai-providers", { body });
+    document.dispatchEvent(new CustomEvent("openai-providers-reload"));
+    return endpoint.id;
+  }
+
+  // The full definition of the card being edited: every field the store accepts,
+  // with the connection already resolved to an endpoint id.
+  function cardBody(name, endpointId, sourceId) {
+    const cli = cliSelect.value || null;
+    return {
+      name, ...(sourceId ? { parentId: sourceId } : {}),
+      endpoint: isPlan() && cli === "oh-my-pi" ? "chatgpt-plan" : endpointId || null,
+      model: modelField.value.trim() || null, cli,
+      internet: internetField.checked,
+      contextWindow: limitValue(contextField), maxTokens: limitValue(maxTokensField),
+      effort: (effortField.value === "__custom__" ? effortCustomField.value.trim() : effortField.value) || null,
+    };
+  }
+
   async function saveCard(name) {
     const original = presets.find(({ id }) => id === edit.value);
     if (!original || !name) return;
-    const body = {};
-    if (name !== original.name) body.name = name;
-    if (limitChanged(contextField, original.contextWindow)) body.contextWindow = limitValue(contextField);
-    if (limitChanged(maxTokensField, original.maxTokens)) body.maxTokens = limitValue(maxTokensField);
-    if (!Object.keys(body).length) return;
     saving = true;
     save.disabled = true;
     try {
+      // An editable card saves its whole definition, connection included. A sealed
+      // card is frozen but for its name, so a rename sends only the name.
+      let body;
+      if (original.sealedAt) {
+        if (name === original.name) return;
+        body = { name };
+      } else {
+        body = cardBody(name, await resolveEndpoint(name));
+      }
       const preset = await request(`/api/core-presets/${encodeURIComponent(original.id)}`, {
         method: "PUT", body,
       });
@@ -1464,6 +1637,51 @@
     }
   }
 
+  // Seal a card through the seal route, replacing it in the catalog. Sealing
+  // freezes the card until it is unsealed.
+  async function sealCard(preset) {
+    try {
+      const sealed = await request(`/api/core-presets/${encodeURIComponent(preset.id)}/seal`, { method: "PUT" });
+      const at = presets.findIndex(({ id }) => id === preset.id);
+      if (at >= 0) presets[at] = sealed;
+      renderCatalog();
+      document.dispatchEvent(new CustomEvent("core-preset-ready"));
+      show("core-preset-status", `Sealed ${sealed.name}.`);
+      return sealed;
+    } catch (error) {
+      show("core-preset-error", error.message);
+      return null;
+    }
+  }
+
+  // Seal the card open in the editor, then repaint the editor as sealed. Sealing
+  // freezes the card until it is unsealed, so the operator confirms it first.
+  async function sealFromEditor() {
+    const preset = presets.find(({ id }) => id === edit.value);
+    if (!preset || preset.sealedAt) return;
+    if (!window.confirm(`Seal “${preset.name}”? Its settings freeze until you unseal it; clone it instead for an independent editable copy.`)) return;
+    const sealed = await sealCard(preset);
+    if (sealed) editFields(sealed.id);
+  }
+
+  // Unseal the card open in the editor, then repaint the editor as editable.
+  async function unsealFromEditor() {
+    const preset = presets.find(({ id }) => id === edit.value);
+    if (!preset || !preset.sealedAt) return;
+    if (!window.confirm(`Unseal “${preset.name}”? It becomes editable again; re-seal it to freeze it once more.`)) return;
+    try {
+      const updated = await request(`/api/core-presets/${encodeURIComponent(preset.id)}/unseal`, { method: "PUT" });
+      const at = presets.findIndex(({ id }) => id === preset.id);
+      if (at >= 0) presets[at] = updated;
+      renderCatalog();
+      document.dispatchEvent(new CustomEvent("core-preset-ready"));
+      show("core-preset-status", `Unsealed ${updated.name}.`);
+      editFields(updated.id);
+    } catch (error) {
+      show("core-preset-error", error.message);
+    }
+  }
+
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (saving || save.hidden) return;
@@ -1473,10 +1691,11 @@
       await saveCard(name);
       return;
     }
-    const baseUrl = baseUrlField.value.trim();
-    const modelId = modelField.value.trim();
-    const cliId = cliSelect.value || null;
-    if (isPlan() && !modelId) {
+    if (effortField.value === "__custom__" && !effortCustomField.value.trim()) {
+      errorNote.textContent = "Type a reasoning effort, or choose Runtime default.";
+      return;
+    }
+    if (isPlan() && !modelField.value.trim()) {
       modelStatus.textContent = "Fetch and choose a ChatGPT subscription model first.";
       return;
     }
@@ -1486,45 +1705,18 @@
     }
     saving = true;
     const sourceId = parentId;
-    const subscription = isPlan();
-    const internet = internetField.checked;
     save.disabled = true;
     try {
-      // Write the endpoint through to the OpenAI-compatible store only when a base
-      // URL is present. A card may be saved with no endpoint, no model and no CLI.
-      let endpointId = endpointEditId;
-      if (endpointId && !providerList().some(({ id }) => id === endpointId)) {
-        throw new Error("Choose an available provider connection before saving.");
-      }
-      if (baseUrl) {
-        const existing = endpointEditId ? providerList().find((item) => item.id === endpointEditId) : null;
-        const body = { name: existing?.name || name, baseUrl };
-        if (existing && existing.baseUrl !== baseUrl.replace(/\/+$/, "")) {
-          throw new Error("Choose New endpoint to change the base URL; its saved key will not be reused.");
-        }
-        if (modelId && !existing?.models?.includes(modelId)) {
-          body.models = [...(existing?.models || []), modelId];
-        }
-        if (apiKeyField.value.trim()) body.apiKey = apiKeyField.value.trim();
-        const endpoint = endpointEditId
-          ? await request(`/api/openai-providers/${encodeURIComponent(endpointEditId)}`, { method: "PUT", body })
-          : await request("/api/openai-providers", { body });
-        document.dispatchEvent(new CustomEvent("openai-providers-reload"));
-        endpointId = endpoint.id;
-      }
       const preset = await request("/api/core-presets", {
-        method: "POST",
-        body: { name, ...(sourceId ? { parentId: sourceId } : {}),
-          endpoint: subscription && cliId === "oh-my-pi" ? "chatgpt-plan" : endpointId || null,
-          model: modelId || null, cli: cliId, internet,
-          contextWindow: limitValue(contextField), maxTokens: limitValue(maxTokensField) },
+        method: "POST", body: cardBody(name, await resolveEndpoint(name), sourceId),
       });
       presets.push(preset);
       form.reset();
       dialog.close();
       renderCatalog();
       document.dispatchEvent(new CustomEvent("core-preset-ready"));
-      show("core-preset-status", `Sealed ${preset.name}.`);
+      show("core-preset-status", `Saved ${preset.name}.`);
+      askToSeal(preset);
     } catch (error) {
       errorNote.textContent = error.message;
     } finally {

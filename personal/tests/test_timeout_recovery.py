@@ -117,6 +117,37 @@ class NativeTimeoutRecoveryTest(unittest.TestCase):
         self.assertTrue(any("timed out" in message for message in warnings))
         self.assertEqual(session.turn_deadline, 131)
 
+    def test_exhausted_budget_notices_without_ending_the_turn(self):
+        import tempfile
+        session = _Session(id="s", mycelium="m", workspace="w", path="/w", conversation="c",
+                           thread_id="t", turn_id="u", status="running", started_turn=True)
+        session.timeout_recoveries = MAX_TIMEOUT_RECOVERIES
+
+        class Server:
+            def __init__(self, session):
+                self.session = session
+                self.receives = 0
+
+            def request(self, method, params=None):
+                return 1
+
+            def send(self, message):
+                pass
+
+            def receive(self):
+                self.receives += 1
+                if self.receives > 1:
+                    self.session.final_status = "completed"
+                return None
+
+        server = Server(session)
+        # A deadline already in the past with no recoveries left is advisory only.
+        with tempfile.TemporaryDirectory() as tmp, patch("native_runtime.TURN_TIMEOUT", -1):
+            Runtime(tmp)._follow(session, server, lambda message: None)
+        self.assertEqual(session.timeout_recoveries, MAX_TIMEOUT_RECOVERIES)
+        warnings = [event["message"] for event in session.events if event["type"] == "warning"]
+        self.assertTrue(any("still running" in message for message in warnings))
+
 
 class TimeLeftToolTest(unittest.TestCase):
     def setUp(self):

@@ -12,7 +12,7 @@ Requirements: Linux with a systemd user manager (`XDG_RUNTIME_DIR` set),
 `systemctl --user`, Firefox at /usr/bin/firefox and a Mycelium source checkout.
 Run it explicitly, with a disposable TMPDIR, for example:
 
-    TMPDIR=/tmp/cr-proof CONTROL_ROOM_MYCELIUM_SOURCE=~/Ninereeds/Mycelium \\
+    TMPDIR=/tmp/cr-proof CONTROL_ROOM_MYCELIUM_SOURCE=~/Mycelium \\
         .venv/bin/python personal/tests/storage_host_restart.py
 """
 from contextlib import ExitStack
@@ -200,7 +200,7 @@ def exercise(base, url, command):
 
 
 def main():
-    source = Path(os.environ.get("CONTROL_ROOM_MYCELIUM_SOURCE", Path.home() / "Ninereeds/Mycelium"))
+    source = Path(os.environ.get("CONTROL_ROOM_MYCELIUM_SOURCE", Path.home() / "Mycelium"))
     if not (source / "mycelium/store.py").is_file():
         raise SystemExit("Set CONTROL_ROOM_MYCELIUM_SOURCE to a Mycelium checkout.")
     if not Path("/usr/bin/firefox").exists():

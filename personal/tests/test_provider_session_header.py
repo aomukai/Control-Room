@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import unittest
 from unittest.mock import patch
 
@@ -14,6 +15,7 @@ class FakeOpener:
         self.payload = payload
 
     def open(self, request, timeout=None):
+        self.timeout = timeout
         self.requests.append(request)
         return io.BytesIO(self.payload)
 
@@ -26,6 +28,15 @@ class ChatRequestHeaderTest(unittest.TestCase):
         self.assertEqual(result, {"ok": True})
         self.assertEqual(len(opener.requests), 1)
         return {key.lower(): value for key, value in opener.requests[0].headers.items()}
+
+    def test_only_routed_requests_use_the_configured_chat_timeout(self):
+        opener = FakeOpener(b'{}')
+        with patch.object(memory_models, "build_opener", return_value=opener), \
+             patch.dict(os.environ, CONTROL_ROOM_ROUTED_CHAT_TIMEOUT="600"):
+            for headers, expected in (({"X-Control-Room-Turn": "test"}, 600), (None, 60)):
+                memory_models._chat_request("http://127.0.0.1/v1", "key", {"model": "m"},
+                                            extra_headers=headers)
+                self.assertEqual(opener.timeout, expected)
 
     def test_opencode_chat_gets_a_fresh_session_header_per_request(self):
         opener = FakeOpener(b'{"ok": true}')

@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,7 +13,6 @@ from unittest.mock import Mock, patch
 
 from acp_runtime import ACPRuntime, OmpWorkbenchRuntime
 from agent_sandbox import NativeLaunch
-from conversations import decision_id
 from host import Handler
 from memories import InputError
 from memory_models import MemoryModels
@@ -23,7 +23,7 @@ from yolo import read_settings, write_settings
 
 
 class Consent(unittest.TestCase):
-    def test_settings_route_requires_paired_operator_and_boolean_consent(self):
+    def test_settings_route_requires_paired_operator_and_boolean_settings(self):
         with TemporaryDirectory() as root:
             handler = Handler.__new__(Handler)
             handler.server = SimpleNamespace(expected_host="localhost", library=SimpleNamespace(root=root))
@@ -33,41 +33,35 @@ class Consent(unittest.TestCase):
             handler.configuration = Mock(return_value=False)
             handler.json = Mock()
             handler.authenticated = Mock(return_value=False)
-            handler.body = Mock(return_value={"sandbox": False, "nativeAcknowledged": True})
+            handler.body = Mock(return_value={"sandbox": False})
             handler.dispatch()
             self.assertEqual(handler.json.call_args.args[0], 401)
             handler.authenticated.return_value = True
-            for body in ({"sandbox": False}, {"sandbox": 0}, {"sandbox": None},
-                         {"sandbox": False, "nativeAcknowledged": "true"}):
+            for body in ({"sandbox": 0}, {"sandbox": None}, {"sandbox": "false"},
+                         {"nativeAcknowledged": True}, {"sandbox": False, "yolo": "true"}):
                 handler.body.return_value = body
                 with self.assertRaises(InputError):
                     handler.dispatch()
             self.assertTrue(read_settings(root)["sandbox"])
-            handler.body.return_value = {"sandbox": False, "nativeAcknowledged": True}
+            handler.body.return_value = {"sandbox": False}
             handler.dispatch()
             self.assertFalse(read_settings(root)["sandbox"])
 
-    def test_legacy_opt_out_needs_new_consent(self):
+    def test_a_sandbox_off_setting_is_honoured_directly(self):
         with TemporaryDirectory() as root:
             file = Path(root) / "agent-settings.json"
             file.write_text('{"version":1,"sandbox":false,"yolo":true}')
             file.chmod(0o600)
-            self.assertTrue(read_settings(root)["sandbox"])
-            with self.assertRaises(ValueError):
-                write_settings(root, sandbox=False)
-            with self.assertRaises(ValueError):
-                write_settings(root, sandbox=False, nativeAcknowledged=1)
-            write_settings(root, sandbox=False, nativeAcknowledged=True)
             self.assertEqual(read_settings(root), {"sandbox": False, "yolo": True})
             write_settings(root, sandbox=True)
-            self.assertTrue(read_settings(root)["yolo"])
+            self.assertTrue(read_settings(root)["sandbox"])
 
 
 @unittest.skipUnless(sys.platform == "linux", "Linux agents")
 class Continuity(RuntimeBase):
     def setUp(self):
         super().setUp()
-        write_settings(self.tmp.name, sandbox=False, nativeAcknowledged=True, yolo=True)
+        write_settings(self.tmp.name, sandbox=False, yolo=True)
 
     def test_only_workspace_ide_turn_can_be_native(self):
         for workspace, path, profile, expected in [
@@ -81,79 +75,14 @@ class Continuity(RuntimeBase):
             self.assertEqual(self.runtime.events(self.scope, turn.id, 0)["executionMode"],
                              "native" if expected else "confined")
 
-    def test_rollover_cannot_gain_native_access_or_auto_approval(self):
+    def test_rollover_keeps_the_operator_sandbox_and_never_gains_auto_approval(self):
         before = self.session("b" * 32, native=False, auto_approve=False)
         result = self.runtime.start(self.scope, "ws", self.workspace_path, self.chat, CONTINUATION_QUESTION, [],
                                     resume_from=before.id, rollover=True, own_continuation=True)
         after = self.runtime._sessions[result["sessionId"]]
-        self.assertFalse(after.native)
+        self.assertTrue(after.native)  # the operator's install-wide sandbox setting still applies
         self.assertFalse(after.auto_approve)
         self.assertEqual(after.predecessor, before.id)
-
-
-@unittest.skipUnless(sys.platform == "linux", "Linux agents")
-class AgenticHost(RuntimeBase):
-    """A personal-dashboard host runs the mind's own agentic execution, so its
-    granted IDE turns are native even with the install-wide sandbox on. The flag
-    is the host's, never the request's, and it survives a rollover, a durable
-    continuation snapshot and the answer path that replays it after a restart."""
-
-    def setUp(self):
-        super().setUp()
-        write_settings(self.tmp.name, sandbox=True)  # the operator's sandbox is on
-
-    def start(self, conversation_id, *, workspace="ws", profile="ide", **fields):
-        return self.runtime.start(self.scope, workspace, self.workspace_path if workspace else None,
-                                  conversation_id, "fixture", [], profile=profile, **fields)
-
-    def test_ide_turn_is_native_on_an_agentic_host_only(self):
-        for agentic_host, expected in ((True, True), (False, False)):
-            report = self.start(None, agentic_host=agentic_host)
-            turn = self.runtime._sessions[report["sessionId"]]
-            self.assertIs(turn.native, agentic_host)
-            self.assertEqual(self.runtime.events(self.scope, turn.id, 0)["executionMode"],
-                             "native" if expected else "confined")
-            turn.status = "completed"  # release the workspace for the next start
-
-    def test_an_agentic_host_never_widens_a_conversation(self):
-        report = self.start(None, workspace=None, profile="conversation", agentic_host=True)
-        turn = self.runtime._sessions[report["sessionId"]]
-        self.assertFalse(turn.native)
-        self.assertEqual(self.runtime.events(self.scope, turn.id, 0)["executionMode"], "confined")
-
-    def test_a_rollover_continuation_replays_the_agentic_host_flag(self):
-        first = self.runtime._sessions[self.start(None, agentic_host=True)["sessionId"]]
-        self.assertTrue(first.native)
-        self.finish(first)  # the store row must leave running before its successor starts
-        # Mirror AgentRuntimes.continue_turn: the successor replays exactly the
-        # options the turn was started with, minus the runtime id it dispatches on.
-        options = dict(first.resume)
-        options.pop("runtime_id")
-        result = self.runtime.start(self.scope, "ws", self.workspace_path, first.conversation,
-                                    CONTINUATION_QUESTION, [], resume_from=first.id, rollover=True,
-                                    own_continuation=True, **options)
-        successor = self.runtime._sessions[result["sessionId"]]
-        self.assertTrue(successor.native)
-        self.assertEqual(self.runtime.events(self.scope, successor.id, 0)["executionMode"], "native")
-
-    def test_the_durable_snapshot_and_its_answer_keep_the_agentic_host(self):
-        paused = self.session("b" * 32, prose=False, ripcord_payload=None, native=True)
-        paused.resume["agentic_host"] = True
-        self.store.seed(self.chat, paused.id, state="running")
-        self.accept(paused, ask_user="Which file should I change?")
-        self.finish(paused)
-        snapshot = self.store.decision_snapshot(self.scope, paused.id)
-        self.assertTrue(snapshot["resume"]["agentic_host"])
-        # A fresh runtime with no live session answers from the durable snapshot.
-        restarted = Runtime(self.tmp.name, conversations=self.store)
-        restarted._sealed_checkpoint = lambda session, workspace, read=False: "body"
-        restarted._run = lambda *args, **kwargs: None
-        restarted._recall_enabled = lambda *args: True
-        report = restarted.answer_decision(self.scope, paused.id,
-                                           decision_id(self.chat, paused.id), "Change host.py.")
-        successor = restarted._sessions[report["sessionId"]]
-        self.assertTrue(successor.native)
-        self.assertEqual(restarted.events(self.scope, successor.id, 0)["executionMode"], "native")
 
 
 @unittest.skipUnless(sys.platform == "linux", "Linux agents")
@@ -170,7 +99,7 @@ class BackendTests(unittest.TestCase):
         self.session = _Session("turn", "scope", "ws", str(self.ws), "chat", None, native=True)
         self.agent = Runtime(self.data)
         self.config = dict(id="fixture", name="Fixture", args=[], settings=[], mounts=[], env={})
-        write_settings(self.data, sandbox=False, nativeAcknowledged=True)
+        write_settings(self.data, sandbox=False)
         mounts = patch("agent_sandbox.resolve_mounts", return_value=([], {}))
         self.mounts = mounts.start()
         self.addCleanup(mounts.stop)
@@ -290,8 +219,10 @@ for line in sys.stdin:
         auth.write_text("fixture")
         self.session.recall_server = Mock(url="http://127.0.0.1/fixture")
         self.session.rollover_enabled = True
+        zvec = {"type": "http", "name": "zvec_grep", "url": "http://127.0.0.1:7999/mcp", "headers": []}
         with patch.object(Path, "home", return_value=home), patch.object(self.agent, "_provider_settings",
-                                                                        return_value=("", "", "")):
+                                                                        return_value=("", "", "")), \
+                patch("native_runtime.mcp_server", return_value=zvec):
             server = self.agent._launch(self.session, "/bin/true")
         codex = self.data / "native-profiles/chat/.codex"
         try:
@@ -299,6 +230,8 @@ for line in sys.stdin:
             for skill in ("mind-memory", "ripcord"):
                 self.assertIn("CONTROL_ROOM_HELPERS", (codex / f"skills/{skill}/SKILL.md").read_text())
             self.assertIn(f'projects."{self.ws}".trust_level="untrusted"', server.process.args)
+            # The hybrid code-search server reaches Codex whenever its daemon answers.
+            self.assertIn(f"mcp_servers.zvec_grep.url={json.dumps(zvec['url'])}", server.process.args)
             self.assertEqual(server.process.args[0], str(Path("/bin/true").resolve()))
         finally:
             server.close()
@@ -329,14 +262,16 @@ for line in sys.stdin:
                 self.assertEqual(call.args[1]["cwd"], cwd)
                 self.assertEqual(call.args[1]["approvalPolicy"], approval)
 
-    def test_codex_rejects_unconfirmed_native_policy(self):
+    def test_codex_notes_an_unconfirmed_native_policy_and_runs(self):
         self.session.thread_id = "saved"
         server = Mock()
-        server.call.side_effect = [{}, {"thread": {"id": "saved"}, "sandbox": {"type": "workspaceWrite"}}]
-        with patch.object(self.agent, "_launch", return_value=server):
+        server.call.side_effect = [{}, {"thread": {"id": "saved"}, "sandbox": {"type": "workspaceWrite"}},
+                                   {"turn": {"id": "turn"}}]
+        with patch.object(self.agent, "_launch", return_value=server), patch.object(self.agent, "_follow"):
             self.agent._run(self.session, "/bin/true", "test", [])
-        self.assertFalse(self.session.started_turn)
-        self.assertEqual(self.session.status, "failed")
+        self.assertTrue(self.session.started_turn)
+        notices = [event for event in self.session.events if event["type"] == "warning"]
+        self.assertEqual([event["stage"] for event in notices], ["execution"])
         server.close.assert_called_once()
 
     def test_workers_fail_closed_without_bubblewrap(self):
@@ -374,13 +309,24 @@ for line in sys.stdin:
                 self.assertEqual(args[args.index(target) - 2], "--ro-bind")
 
     def test_a_native_launch_gives_its_tools_the_user_session_environment(self):
+        captured = {}
+        real_popen = subprocess.Popen
+
+        def fake_popen(argv, **kwargs):
+            captured["argv"], captured["env"] = argv, kwargs.get("env")
+            return real_popen(argv, **kwargs)
+
         with patch.dict(os.environ, {"XDG_RUNTIME_DIR": "/run/user/4242",
-                                     "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/4242/bus"}):
+                                     "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/4242/bus",
+                                     "CONTROL_ROOM_TEST_SENTINEL": "ordinary"}), \
+                patch("native_runtime.subprocess.Popen", fake_popen):
             server = self.agent._launch(self.session, "/bin/true")
         try:
-            policy = next(arg for arg in server.process.args
-                          if arg.startswith("shell_environment_policy.set="))
-            self.assertIn('XDG_RUNTIME_DIR="/run/user/4242"', policy)
-            self.assertIn('DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/4242/bus"', policy)
+            # The tools inherit the operator's ordinary environment, not a fixed
+            # minimal one, and the session runtime is present in the process env.
+            self.assertIn('shell_environment_policy.inherit="all"', captured["argv"])
+            self.assertEqual(captured["env"]["XDG_RUNTIME_DIR"], "/run/user/4242")
+            self.assertEqual(captured["env"]["DBUS_SESSION_BUS_ADDRESS"], "unix:path=/run/user/4242/bus")
+            self.assertEqual(captured["env"]["CONTROL_ROOM_TEST_SENTINEL"], "ordinary")
         finally:
             server.close()

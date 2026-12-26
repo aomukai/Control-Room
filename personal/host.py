@@ -40,6 +40,10 @@ PRESET_ROUTE = re.compile(r"/api/core-presets(?:/([a-f0-9]{32}))?")
 CORE_REGISTRY_ROUTE = "/api/core-registry"
 ASSIGNMENT_ROUTE = re.compile(r"/api/core-assignments(?:/(conversation|coding))?")
 DELEGATION_ROUTE = re.compile(r"/api/core-presets/([a-f0-9]{32})/delegations")
+# Sealing is voluntary and reversible: PUT here freezes every field but the name,
+# and PUT .../unseal clears the seal so the card is editable again.
+SEAL_ROUTE = re.compile(r"/api/core-presets/([a-f0-9]{32})/seal")
+UNSEAL_ROUTE = re.compile(r"/api/core-presets/([a-f0-9]{32})/unseal")
 MEMORY_ROUTE = re.compile(r"/api/mycelia/([a-f0-9]{32})/memories")
 PROCESSING_ROUTE = re.compile(r"/api/mycelia/([a-f0-9]{32})/memory-settings(?:/(preview|retry))?")
 OPENAI_ROUTE = re.compile(r"/api/openai-providers(?:/([a-f0-9]{32}))?")
@@ -77,6 +81,8 @@ DASHBOARD_WRITES = (
     ("PUT", re.compile(r"/api/core-presets/[a-f0-9]{32}")),
     ("DELETE", re.compile(r"/api/core-presets/[a-f0-9]{32}")),
     ("PUT", re.compile(r"/api/core-presets/[a-f0-9]{32}/delegations")),
+    ("PUT", re.compile(r"/api/core-presets/[a-f0-9]{32}/seal")),
+    ("PUT", re.compile(r"/api/core-presets/[a-f0-9]{32}/unseal")),
     ("POST", re.compile(r"/api/openai-providers(?:/.*)?")),
     ("PUT", re.compile(r"/api/openai-providers(?:/.*)?")),
     ("DELETE", re.compile(r"/api/openai-providers(?:/.*)?")),
@@ -591,6 +597,16 @@ class Handler(BaseHTTPRequestHandler):
             mode = "personal" if getattr(self.server, "personal_dashboard", False) else "standard"
             self.json(200, {"mode": mode})
             return True
+        if path == "/api/version":
+            # The capability advertisement a trusted registry's client reads before
+            # it will select and execute an effort-configured card here. The shape
+            # is deliberately minimal: capabilityVersion names the contract, and
+            # effort.policy is the one feature this host must prove to run a card
+            # that pins a reasoning effort (see reasoning_effort).
+            if self.command != "GET":
+                raise KeyError(path)
+            self.json(200, {"capabilities": {"capabilityVersion": 1, "effort": {"policy": 1}}})
+            return True
         if path == CORE_REGISTRY_ROUTE:
             # The execution contract a trusted registry probes before it selects
             # one of its cores here: the registry ids this host will resolve from.
@@ -646,8 +662,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/minds/delete":
             if self.command != "POST":
                 raise KeyError(path)
-            data = self.body(("id",))
-            self.json(200, library.delete_anomaly(data["id"]))
+            data = self.body(("id",), optional=("path",))
+            self.json(200, library.delete_anomaly(data["id"], data.get("path")))
             return True
         if path == "/api/workshop":
             if self.command != "GET":
@@ -801,6 +817,18 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 raise KeyError(path)
             return True
+        seal = SEAL_ROUTE.fullmatch(path)
+        if seal:
+            if self.command != "PUT":
+                raise KeyError(path)
+            self.json(200, presets.seal(seal[1]))
+            return True
+        unseal = UNSEAL_ROUTE.fullmatch(path)
+        if unseal:
+            if self.command != "PUT":
+                raise KeyError(path)
+            self.json(200, presets.unseal(unseal[1]))
+            return True
         preset = PRESET_ROUTE.fullmatch(path)
         if preset:
             key = preset[1]
@@ -812,17 +840,18 @@ class Handler(BaseHTTPRequestHandler):
                     # rows, conversations and bindings are untouched — but are
                     # not offered in any selector.
                     cards = [card for card in cards if card.get("registry")]
-                self.json(200, {"presets": cards})
+                from reasoning_effort import POLICY
+                self.json(200, {"presets": cards, "effortPolicy": POLICY})
             elif self.command == "GET":
                 self.json(200, presets.lookup(key))
             elif self.command == "POST" and key is None:
                 self.json(201, presets.create(self.body(
                     ("name",),
-                    ("endpoint", "model", "cli", "internet", "parentId", "contextWindow", "maxTokens"),
+                    ("endpoint", "model", "cli", "internet", "parentId", "contextWindow", "maxTokens", "effort"),
                 )))
             elif self.command == "PUT" and key is not None:
                 data = self.body((), ("name", "contextWindow", "maxTokens", "endpoint", "model",
-                                      "cli", "internet", "parentId"))
+                                      "cli", "internet", "parentId", "effort"))
                 self.json(200, presets.configure(key, data))
             elif self.command == "DELETE" and key is not None:
                 self.json(200, presets.archive(key))
@@ -840,8 +869,9 @@ class Handler(BaseHTTPRequestHandler):
             self.json(200, {"assignments": choices})
             return True
         if path == "/api/openai-providers/discover" and self.command == "POST":
-            data = self.body(("baseUrl",), ("apiKey",))
-            models = self.server.openai_providers.preview_models(data["baseUrl"], data.get("apiKey"))
+            data = self.body(("baseUrl",), ("apiKey", "allowInsecure"))
+            models = self.server.openai_providers.preview_models(
+                data["baseUrl"], data.get("apiKey"), allow_insecure=bool(data.get("allowInsecure")))
             self.json(200, {"models": models})
             return True
         catalog = re.fullmatch(r"/api/openai-providers/([a-f0-9]{32})/models", path)
@@ -859,9 +889,9 @@ class Handler(BaseHTTPRequestHandler):
                     item["chatModels"] = self.server.presets.models_for_endpoint(item["id"])
                 self.json(200, status)
             elif self.command == "POST" and key is None:
-                self.json(201, store.configure(self.body(("name", "baseUrl"), ("apiKey", "models", "vision"))))
+                self.json(201, store.configure(self.body(("name", "baseUrl"), ("apiKey", "models", "vision", "allowInsecure"))))
             elif self.command == "PUT" and key is not None:
-                self.json(200, store.configure({**self.body(("name", "baseUrl"), ("apiKey", "models", "vision")), "id": key}))
+                self.json(200, store.configure({**self.body(("name", "baseUrl"), ("apiKey", "models", "vision", "allowInsecure")), "id": key}))
             elif self.command == "DELETE" and key is not None:
                 self.json(200, store.remove(key))
             else:
@@ -995,7 +1025,12 @@ class Handler(BaseHTTPRequestHandler):
                                                core_preset=preset)
             elif provider == "openai-compatible":
                 agent = self.server.agents.card_runtime(preset)
-                runtime, provider, model = agent._runtime_id, "configured", None
+                # The card resolved to its own isolated OMP runtime, which reads
+                # its endpoint, model and reasoning effort from the generated
+                # profile. It is not the CLI's configured provider, so the legacy
+                # provider/model/effort guard below does not apply to it.
+                return agent._runtime_id, dict(provider="configured", model=None, effort=effort,
+                                               identity=identity, core_preset=preset)
         if runtime == "chatgpt-plan":
             raise InputError("Use Workbench plan chat for this core preset.")
         if runtime != "codex" and (provider != "configured" or model is not None or effort is not None):
@@ -1098,12 +1133,7 @@ class Handler(BaseHTTPRequestHandler):
                 # the host refuses it here so the caller gets the boundary's 400
                 # rather than a generic 500 from a request it just validated.
                 raise InputError("Recall ids are only valid for a conversation.")
-            # A personal-dashboard host runs the mind's own agentic execution:
-            # its IDE turns are that mind's, so they run natively (see
-            # agent_sandbox.native_allowed). The host decides this, never the
-            # request body.
-            config = {**config, "profile": data.get("profile"), "recall_ids": recall_ids,
-                      "agentic_host": bool(getattr(self.server, "personal_dashboard", False))}
+            config = {**config, "profile": data.get("profile"), "recall_ids": recall_ids}
             # Who manages this turn's continuation: the host, or a caller (e.g.
             # Mercury) that starts it itself. Defaults to the host. Only a turn
             # that asks for a checkpoint has a continuation to own, so the owner
@@ -1359,7 +1389,7 @@ class Handler(BaseHTTPRequestHandler):
                 if self.command == "GET":
                     self.json(200, read_settings(root))
                 else:
-                    data = self.body((), ("yolo", "sandbox", "nativeAcknowledged"))
+                    data = self.body((), ("yolo", "sandbox"))
                     if not data.keys() & {"sandbox", "yolo"} or any(type(v) is not bool for v in data.values()):
                         raise InputError("Send a boolean sandbox or auto-approval setting.")
                     try:

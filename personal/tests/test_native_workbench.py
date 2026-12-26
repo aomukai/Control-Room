@@ -62,11 +62,21 @@ class NativeWorkbench(TestCase):
             self.assertFalse(any("[Continuation]" in row[0] or "[New session]" in row[0]
                                  for row in db.execute("SELECT body FROM outbox")))
 
-    def test_subscription(self):
+    def test_subscription_effort_on_continuation(self):
+        self.test_subscription(effort="high")
+
+    def test_subscription(self, effort=None):
+        self.plan._cache = ("acct", float("inf"), [{"id": "test", "reasoningEfforts": ["high"]}], {})
+        self.card["effort"] = effort
         self.card.update(provider="chatgpt-plan",endpoint=None,cli="codex")
         self.plan._request = Mock(side_effect=[stream(ANSWER),stream(tool(name="recall",arguments='{"query":""}',namespace="mind_memory")),stream(ANSWER)])
         first = self.send("remember amethyst")
-        self.send("what colour?",first["conversationId"])
+        result = self.send("what colour?",first["conversationId"])
+        self.assertEqual(result["reasoning"]["transmittedEffort"], effort)
+        self.assertIsNone(result["reasoning"]["acknowledgedEffort"])
+        self.assertEqual(result["reasoning"]["effectiveEffort"], "unknown")
+        for request in self.plan._request.call_args_list:
+            self.assertEqual(request.args[2].get("reasoning"), {"effort": effort} if effort else None)
         second = self.plan._request.call_args_list[1].args[2]
         self.assertNotIn("context_management",second)
         self.assertNotIn("amethyst",json.dumps(second))

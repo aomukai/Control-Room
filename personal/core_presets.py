@@ -1,11 +1,21 @@
 """Local named execution presets and interactive task defaults.
 
-A core card (preset) is now the clean three-axis model: an optional
+A core card (preset) is the clean three-axis model: an optional
 OpenAI-compatible ``endpoint``, an optional ``model`` and an optional ``cli``
 (an IDE/agent runtime id). Only ``name`` is required; every other axis may be
-left blank. Configurations stay sealed in place — endpoint, model, CLI and internet
-access never change — but the name, the context window and the maximum output
-tokens may be set on a sealed card, and an archived card stops reserving its name.
+left blank. Reasoning effort is a further optional axis: any card that names a
+model may pin one, whatever the route, and the host applies it where the runtime
+can carry it.
+
+A card is saved **editable**: its connection may still change until the operator
+seals it. Sealing is voluntary and idempotent — a sealed card freezes every
+setting but the name (endpoint, model, CLI, internet access, the context-window /
+max-output-token limits and the reasoning effort), so each run stays attributable
+to one model and one set of limits. Sealing is reversible: ``unseal`` clears the
+seal time so the card is editable again, while provenance already captured keeps
+the seal state it recorded. A clone of a sealed card is a new editable card that
+keeps the original's identity and history, and an archived card stops reserving
+its name.
 """
 
 from contextlib import closing, contextmanager
@@ -20,14 +30,15 @@ import workshops
 
 DIRECT_PLAN = "chatgpt-plan"
 TASKS = ("conversation", "coding")
-FIELDS = {"name", "endpoint", "model", "cli", "internet", "contextWindow", "maxTokens"}
-# The fields an operator may still set on a sealed card. Everything else is
-# frozen at save time so a run's execution identity stays attributable.
-MUTABLE_FIELDS = {"name", "contextWindow", "maxTokens"}
+FIELDS = {"name", "endpoint", "model", "cli", "harness", "internet", "contextWindow", "maxTokens", "effort"}
+# The only field an operator may still set on a sealed card: the name. Every other
+# field — connection, limits and reasoning effort — is frozen at seal time, so a run
+# stays attributable to one model and one set of limits. Clone the card to change them.
+MUTABLE_FIELDS = {"name"}
 ID = re.compile(r"[a-f0-9]{32}")
 MODEL = re.compile(r"[A-Za-z0-9._:/-]{1,128}")
 MAX_PRESETS = 128
-# OMP model roles a card may delegate to another sealed card. Scout and sonic
+# OMP model roles a card may delegate to another card. Scout and sonic
 # agent definitions consume the smol role; generic task subagents consume task.
 DELEGATION_ROLES = ("smol", "task", "slow", "plan", "advisor", "tiny", "memory", "commit")
 DELEGATION_ALIASES = {"scout": "smol", "sonic": "smol"}
@@ -112,6 +123,12 @@ class CorePresets:
             self._seal_schema(db)
             self._limits_schema(db)
             self._scope_names(db)
+            if not db.execute("SELECT 1 FROM pragma_table_info('presets') WHERE name='effort'").fetchone():
+                db.execute("BEGIN IMMEDIATE")
+                if not db.execute("SELECT 1 FROM pragma_table_info('presets') WHERE name='effort'").fetchone():
+                    db.execute("ALTER TABLE presets ADD COLUMN effort TEXT")
+                db.commit()
+            self._harness_schema(db)
             with db:
                 yield db
 
@@ -154,6 +171,22 @@ class CorePresets:
                 db.execute('ALTER TABLE presets ADD COLUMN context_window INTEGER')
             if 'max_tokens' not in existing:
                 db.execute('ALTER TABLE presets ADD COLUMN max_tokens INTEGER')
+
+    @staticmethod
+    def _harness_schema(db):
+        """Add the per-card harness column in place.
+
+        A card's harness is the runtime that executes it, independent of the
+        endpoint and model. NULL means the field is not yet first-class on this
+        row: it reads through to the legacy ``cli`` (see ``_preset``), so every
+        card saved before this column existed keeps resolving exactly as it did.
+        """
+        if db.execute("SELECT 1 FROM pragma_table_info('presets') WHERE name='harness'").fetchone():
+            return
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT 1 FROM pragma_table_info('presets') WHERE name='harness'").fetchone():
+                db.execute("ALTER TABLE presets ADD COLUMN harness TEXT")
 
     @staticmethod
     def _scope_names(db):
@@ -231,13 +264,13 @@ class CorePresets:
             return
         db.execute("""CREATE TABLE presets_new(
             id TEXT PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL,
-            endpoint TEXT, model TEXT, cli TEXT
+            endpoint TEXT, model TEXT, cli TEXT, effort TEXT
         )""")
         for row in db.execute("SELECT * FROM presets").fetchall():
             endpoint, model, cli = self._mapped(dict(row))
             db.execute(
-                "INSERT INTO presets_new(id,name,name_key,endpoint,model,cli) VALUES (?,?,?,?,?,?)",
-                (row["id"], row["name"], row["name_key"], endpoint, model, cli),
+                "INSERT INTO presets_new(id,name,name_key,endpoint,model,cli,effort) VALUES (?,?,?,?,?,?,?)",
+                (row["id"], row["name"], row["name_key"], endpoint, model, cli, dict(row).get("effort")),
             )
         # Rebuild assignments against the new table so no stale FK survives the swap.
         db.execute("""CREATE TABLE assignments_new(
@@ -282,6 +315,10 @@ class CorePresets:
         if row is None:
             raise KeyError("Unknown core preset.")
         endpoint, model, cli = row["endpoint"], row["model"], row["cli"]
+        # The runtime that executes the card. A row saved before the field was
+        # first-class (harness NULL) reads through to its legacy CLI, so every
+        # existing card keeps resolving to exactly the runtime it named.
+        harness = (row["harness"] if "harness" in row.keys() else None) or cli
         vision = self._vision(endpoint, model)
         # Compatibility projection for the chat/IDE surfaces that still route by
         # a (runtimeId, provider) pair. Derived, never stored.
@@ -297,12 +334,13 @@ class CorePresets:
             runtime_id, provider = None, None
         return {
             "id": row["id"], "name": row["name"],
-            "endpoint": endpoint, "model": model, "cli": cli,
+            "endpoint": endpoint, "model": model, "cli": cli, "harness": harness,
             "internet": bool(row["internet"]),
             "contextWindow": row["context_window"], "maxTokens": row["max_tokens"],
             "parentId": row["parent_id"], "archived": bool(row["archived"]),
-            "sealedAt": row["sealed_at"], "sealOrigin": "migration" if row["migrated"] else "save",
-            "runtimeId": runtime_id, "provider": provider, "effort": None, "vision": vision,
+            "sealedAt": row["sealed_at"],
+            "sealOrigin": ("migration" if row["migrated"] else "seal") if row["sealed_at"] else None,
+            "runtimeId": runtime_id, "provider": provider, "effort": row["effort"], "vision": vision,
         }
 
     @staticmethod
@@ -368,6 +406,16 @@ class CorePresets:
         endpoint = self._optional(settings.get("endpoint"), "endpoint")
         model = self._optional(settings.get("model"), "model")
         cli = self._optional(settings.get("cli"), "CLI")
+        harness = self._optional(settings.get("harness"), "harness")
+        # ``harness`` is the first-class runtime field; ``cli`` is its legacy
+        # spelling. A caller may name either: an explicit harness is canonical and
+        # mirrors onto the CLI so every legacy reader keeps working, while an old
+        # caller's CLI fills the harness, and a card that names neither leaves both
+        # unset. The two never disagree once a card is saved.
+        if harness is not None:
+            cli = harness
+        else:
+            harness = cli
         if model is not None and MODEL.fullmatch(model) is None:
             raise InputError("Enter a valid model ID, for example deepseek/deepseek-v4.1-flash.")
         if old and old.get("runtimeId") == "chatgpt-plan-omp" and "endpoint" not in row and cli == "oh-my-pi":
@@ -377,16 +425,30 @@ class CorePresets:
                 raise InputError("Choose a subscription model and Oh My Pi.")
         elif endpoint is not None and not self._known_endpoint(endpoint):
             raise InputError("Choose a saved OpenAI-compatible endpoint.")
-        if cli is not None and not self._known_cli(cli):
+        if harness is not None and not self._known_cli(harness):
             raise InputError("Choose an available CLI runtime.")
         internet = settings.get("internet")
         if internet is None:
             internet = True
         if not isinstance(internet, bool):
             raise InputError("Internet access must be on or off.")
+        effort = settings.get("effort")
+        if effort is not None:
+            # The operator's choice is stored for every route that names a model.
+            # Only its shape is checked here: whether the runtime, the CLI or the
+            # provider honours the level is not decided at configuration time, and
+            # a route this host cannot verify is not a reason to refuse it.
+            from reasoning_effort import level
+            if not model:
+                raise InputError("Choose a model before pinning a reasoning effort.")
+            try:
+                effort = level(effort)
+            except ValueError as error:
+                raise InputError(str(error)) from error
         context_window = self._limit(settings.get("contextWindow"), "context window")
         max_tokens = self._limit(settings.get("maxTokens"), "maximum output tokens")
-        return name, name_key(name), endpoint, model, cli, internet, context_window, max_tokens
+        return (name, name_key(name), endpoint, model, cli, harness, internet,
+                context_window, max_tokens, effort)
 
     def list(self):
         with self._db() as db:
@@ -415,10 +477,13 @@ class CorePresets:
                 db.execute("BEGIN IMMEDIATE")
                 if db.execute("SELECT COUNT(*) FROM presets WHERE archived=0").fetchone()[0] >= MAX_PRESETS:
                     raise InputError("Control Room already has the maximum number of core presets.")
+                # A new card is editable: sealed_at stays NULL until the operator
+                # seals it (see seal()). A clone of a sealed card is likewise a new
+                # editable card, so the original's history stays attributable.
                 db.execute("""INSERT INTO presets
-                    (id,name,name_key,endpoint,model,cli,internet,context_window,max_tokens,
-                     parent_id,sealed_at)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)""",
+                    (id,name,name_key,endpoint,model,cli,harness,internet,context_window,max_tokens,
+                     effort,parent_id)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (preset_id, *settings, parent and parent['id']))
                 return self._preset(db.execute("SELECT * FROM presets WHERE id=?", (preset_id,)).fetchone())
         except sqlite3.IntegrityError:
@@ -433,7 +498,7 @@ class CorePresets:
             return self._preset(db.execute("SELECT * FROM presets WHERE id=?", (preset_id,)).fetchone())
 
     def rename(self, preset_id, name):
-        """Rename a sealed card in place. Only the name changes; configuration stays sealed."""
+        """Rename a card in place. Only the name changes; the connection is untouched."""
         preset_id = self._key(preset_id)
         clean = _preset_name(name)
         with self._db() as db:
@@ -448,34 +513,73 @@ class CorePresets:
             return self._preset(db.execute("SELECT * FROM presets WHERE id=?", (preset_id,)).fetchone())
 
     def configure(self, preset_id, row):
-        """Set a sealed card's mutable fields in place: name, context window, max output tokens.
+        """Set a card's fields in place.
 
-        Everything else is frozen at save time; a body naming any other field is
-        refused with the same message the API has always given. Only the fields
-        present in ``row`` change, so an omitted limit keeps its stored value and
-        an explicit ``None`` clears it back to the runtime default.
+        An editable (unsealed) card accepts any card field, validated exactly as
+        ``create`` validates it, so its connection can still change. A sealed card
+        is frozen except for its name: a body naming any other field — connection or
+        limit — is refused with the message the API has always given. Only the
+        fields present in ``row`` change, so an omitted limit keeps its stored value
+        and an explicit ``None`` clears it back to the runtime default.
         """
         preset_id = self._key(preset_id)
-        if (not isinstance(row, dict) or not row
-                or row.keys() - MUTABLE_FIELDS):
-            raise InputError("Saved cores are sealed. Clone this card to change its connection.")
+        if not isinstance(row, dict) or not row or row.keys() - FIELDS:
+            raise InputError("A preset needs a name; endpoint, model and CLI are optional.")
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             current = db.execute("SELECT * FROM presets WHERE id=?", (preset_id,)).fetchone()
             if current is None:
                 raise KeyError("Unknown core preset.")
-            name = _preset_name(row["name"]) if "name" in row else current["name"]
-            context_window = (self._limit(row["contextWindow"], "context window")
-                              if "contextWindow" in row else current["context_window"])
-            max_tokens = (self._limit(row["maxTokens"], "maximum output tokens")
-                          if "maxTokens" in row else current["max_tokens"])
+            if current["sealed_at"]:
+                if row.keys() - MUTABLE_FIELDS:
+                    raise InputError("Saved cores are sealed. Clone this card to change its settings.")
+                name = _preset_name(row["name"]) if "name" in row else current["name"]
+                sql = "UPDATE presets SET name=?, name_key=? WHERE id=?"
+                values = (name, name_key(name), preset_id)
+            else:
+                (name, key, endpoint, model, cli, harness, internet, context_window, max_tokens,
+                 effort) = self._validate(row, self._preset(current))
+                sql = ("UPDATE presets SET name=?, name_key=?, endpoint=?, model=?, cli=?, harness=?,"
+                       " internet=?, context_window=?, max_tokens=?, effort=? WHERE id=?")
+                values = (name, key, endpoint, model, cli, harness, internet, context_window,
+                          max_tokens, effort, preset_id)
             try:
-                db.execute(
-                    "UPDATE presets SET name=?, name_key=?, context_window=?, max_tokens=? WHERE id=?",
-                    (name, name_key(name), context_window, max_tokens, preset_id),
-                )
+                db.execute(sql, values)
             except sqlite3.IntegrityError:
                 raise InputError("A core preset with that name already exists.") from None
+            return self._preset(db.execute("SELECT * FROM presets WHERE id=?", (preset_id,)).fetchone())
+
+    def seal(self, preset_id):
+        """Seal a card, freezing its connection.
+
+        Idempotent: sealing an already-sealed card keeps its original seal time, so
+        a retried request (a second click, another tab) is safe. Sealing is
+        reversible — ``unseal`` clears the seal time; clone the card instead for an
+        independent editable copy that keeps its own history.
+        """
+        preset_id = self._key(preset_id)
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM presets WHERE id=?", (preset_id,)).fetchone() is None:
+                raise KeyError("Unknown core preset.")
+            db.execute("UPDATE presets SET sealed_at=COALESCE(sealed_at, CURRENT_TIMESTAMP) WHERE id=?",
+                       (preset_id,))
+            return self._preset(db.execute("SELECT * FROM presets WHERE id=?", (preset_id,)).fetchone())
+
+    def unseal(self, preset_id):
+        """Reopen a sealed card so its settings are editable again.
+
+        Idempotent: an unsealed card is returned unchanged. Clearing ``sealed_at``
+        only changes the card's future — provenance already captured keeps the seal
+        state it recorded, so an earlier run is never re-described as unsealed, and
+        a later re-seal takes a fresh seal time.
+        """
+        preset_id = self._key(preset_id)
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM presets WHERE id=?", (preset_id,)).fetchone() is None:
+                raise KeyError("Unknown core preset.")
+            db.execute("UPDATE presets SET sealed_at=NULL WHERE id=?", (preset_id,))
             return self._preset(db.execute("SELECT * FROM presets WHERE id=?", (preset_id,)).fetchone())
 
     @staticmethod
@@ -505,7 +609,7 @@ class CorePresets:
                 )
             return self._assignments(db)
 
-    # ---- OMP delegation bindings (side-door to the sealed card) -----------------
+    # ---- OMP delegation bindings ------------------------------------------------
 
     @staticmethod
     def _delegation_role(value):
@@ -529,7 +633,7 @@ class CorePresets:
         return [{"role": row["delegation_role"], "delegate": self._preset(row)} for row in rows]
 
     def set_delegations(self, preset_id, bindings):
-        """Replace a card's delegation bindings: {role: sealed card id | null}."""
+        """Replace a card's delegation bindings: {role: card id | null}."""
         card = self._key(preset_id)
         if not isinstance(bindings, dict):
             raise InputError("Provide delegation bindings by role.")
@@ -552,8 +656,13 @@ class CorePresets:
             cleaned[role] = delegate_id
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
-            if db.execute("SELECT 1 FROM presets WHERE id=? AND archived=0", (card,)).fetchone() is None:
+            row = db.execute("SELECT archived FROM presets WHERE id=?", (card,)).fetchone()
+            if row is None or row["archived"]:
                 raise InputError("Choose an active core preset.")
+            # Bindings are their own rows, not card fields, so a sealed card may
+            # still point a role at any active delegate that carries an endpoint
+            # and model. The delegate's seal state travels with the binding (see
+            # delegation_bindings), keeping a run attributable either way.
             for role, delegate in cleaned.items():
                 if delegate is None:
                     db.execute("DELETE FROM core_delegations WHERE card=? AND role=?", (card, role))
@@ -566,10 +675,13 @@ class CorePresets:
         return self.delegations(card)
 
     def delegation_bindings(self, preset_id):
-        """role -> {endpoint, model, contextWindow, maxTokens, delegateId, delegateName} for ACTIVE delegates only.
+        """role -> {endpoint, model, contextWindow, maxTokens, effort, delegateId,
+        delegateName, sealedAt, sealOrigin} for ACTIVE delegates only.
 
         OMP profile generation consumes this; an archived delegate card is skipped
-        so the role falls back to the card's own model."""
+        so the role falls back to the card's own model. The delegate's seal state
+        travels with the binding so a delegated execution can be attributed to the
+        card and its sealing recorded at execution time."""
         try:
             rows = self.delegations(preset_id)
         except (KeyError, InputError):
@@ -584,5 +696,8 @@ class CorePresets:
             out[row["role"]] = {"endpoint": delegate["endpoint"], "model": delegate["model"],
                                 "contextWindow": delegate["contextWindow"],
                                 "maxTokens": delegate["maxTokens"],
-                                "delegateId": delegate["id"], "delegateName": delegate["name"]}
+                                "effort": delegate.get("effort"),
+                                "delegateId": delegate["id"], "delegateName": delegate["name"],
+                                "sealedAt": delegate.get("sealedAt"),
+                                "sealOrigin": delegate.get("sealOrigin")}
         return out

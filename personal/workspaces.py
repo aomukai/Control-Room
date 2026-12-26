@@ -16,12 +16,23 @@ from memories import InputError
 
 
 MAX_FILE = 256 * 1024
-OMIT = {"node_modules", "__pycache__", ".git", "build", "dist"}
+MAX_FILE_ENV = "CONTROL_ROOM_WORKSPACE_MAX_FILE"
 MAX_SEARCH_ENTRIES = 20_000
 
 
-def visible(name):
-    return name not in OMIT and not name.startswith(".")
+def max_file():
+    """The editor's per-file byte cap: ``CONTROL_ROOM_WORKSPACE_MAX_FILE`` or the default."""
+    try:
+        value = int(os.environ.get(MAX_FILE_ENV, ""))
+    except (TypeError, ValueError):
+        return MAX_FILE
+    return value if value > 0 else MAX_FILE
+
+
+def _cap_label(size):
+    if size >= 1024 and size % 1024 == 0:
+        return f"{size // 1024} KiB"
+    return f"{size} bytes"
 
 
 def parts(path, allow_empty=False):
@@ -30,18 +41,19 @@ def parts(path, allow_empty=False):
     if not isinstance(path, str) or len(path) > 4096 or "\\" in path or "\x00" in path:
         raise InputError("Invalid workspace path.")
     names = path.split("/")
-    if any(not name or not visible(name) for name in names):
-        raise InputError("Choose a visible file inside the workspace.")
+    if any(not name for name in names):
+        raise InputError("Invalid workspace path.")
     return names
 
 
 def read_bytes(fd):
     if not stat.S_ISREG(os.fstat(fd).st_mode):
         raise InputError("Choose a regular text file.")
+    cap = max_file()
     with os.fdopen(fd, "rb", closefd=False) as file:
-        raw = file.read(MAX_FILE + 1)
-    if len(raw) > MAX_FILE or b"\0" in raw:
-        raise InputError("The editor supports text files up to 256 KiB.")
+        raw = file.read(cap + 1)
+    if len(raw) > cap or b"\0" in raw:
+        raise InputError(f"The editor supports text files up to {_cap_label(cap)}.")
     try:
         text = raw.decode("utf-8")
     except UnicodeError as error:
@@ -287,7 +299,7 @@ class Workspaces:
         rows = []
         with self.directory(key, parts(path, allow_empty=True)) as parent, os.scandir(parent) as entries:
             for entry in entries:
-                if not visible(entry.name) or entry.is_symlink():
+                if entry.is_symlink():
                     continue
                 is_dir = entry.is_dir(follow_symlinks=False)
                 if is_dir or entry.is_file(follow_symlinks=False):
@@ -337,8 +349,9 @@ class Workspaces:
         if not isinstance(text, str) or "\0" in text:
             raise InputError("Enter UTF-8 text.")
         raw = text.encode("utf-8")
-        if len(raw) > MAX_FILE:
-            raise InputError("The editor supports text files up to 256 KiB.")
+        cap = max_file()
+        if len(raw) > cap:
+            raise InputError(f"The editor supports text files up to {_cap_label(cap)}.")
         leaf = names[-1]
         with self.lock, self.directory(key, names[:-1]) as parent:
             mode = 0o600

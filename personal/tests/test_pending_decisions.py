@@ -299,6 +299,30 @@ class RuntimeBase(Base):
 class DecisionPauseTest(RuntimeBase):
     """A checkpoint that paused for the user: recorded once, answered once."""
 
+    def test_restart_recovers_effort_and_refuses_a_changed_route(self):
+        turn = self.session("b" * 32, prose=False)
+        card = dict(id="d" * 32, name="Astra", cli="codex", runtimeId="codex",
+                    provider="chatgpt-plan", model="gpt-5", effort="low")
+        turn.resume.update(provider=card["provider"], core_preset=card, effort="low", model=card["model"])
+        self.store.seed(self.chat, turn.id, state="running")
+        self.accept(turn, ask_user="Continue?")
+        self.finish(turn)
+        plan = Mock()
+        plan.credentials_for_model.return_value = ("synthetic", "fixture")
+        runtime = Runtime(self.tmp.name, conversations=self.store, plan=plan)
+        runtime._sealed_checkpoint = lambda *args, **kwargs: "body"
+        runtime._run = Mock()
+        runtime._recall_enabled = lambda *args: True
+        report = runtime.answer_decision(self.scope, turn.id, decision_id(self.chat, turn.id), "Yes")
+        successor = runtime._sessions[report["sessionId"]]
+        self.assertEqual(successor.effort, "low")
+        self.assertEqual(successor.resume["core_preset"]["effort"], "low")
+        self.assertEqual(self.turn(successor.id)["provenance"]["configuredEffort"], "low")
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            runtime._selected_effort("chatgpt-plan", "gpt-5", "high", card)
+        self.assertNotEqual(runtime._route_key("chatgpt-plan", "gpt-5", "fixture", effort="low"),
+                            runtime._route_key("chatgpt-plan", "gpt-5", "fixture", effort="high"))
+
     def test_a_paused_checkpoint_records_one_decision_with_its_question(self):
         turn = self.pause("b" * 32)
         asked = [event for event in self.events() if event["kind"] == "checkpoint.decision_requested"]

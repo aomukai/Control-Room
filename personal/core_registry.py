@@ -30,7 +30,7 @@ from openai_provider import vision_for
 
 PROTOCOL = "core-registry/v1"
 # The per-turn view of a card, in the field order Mercury serializes it.
-SNAPSHOT_FIELDS = ("id", "name", "endpoint", "model", "cli", "internet", "provider", "runtimeId")
+SNAPSHOT_FIELDS = ("id", "name", "endpoint", "model", "cli", "internet", "provider", "runtimeId", "effort")
 # The execution identity: everything a turn's behaviour depends on. The display
 # name is deliberately outside it, so a rename never invalidates a selection.
 DIGEST_FIELDS = ("id", "endpoint", "model", "cli", "internet")
@@ -43,11 +43,12 @@ PAIRING_APP_ID = 0x43525031
 def execution_digest(definition):
     """The canonical digest of a card's execution fields.
 
-    Byte-identical to Mercury's own computation (``mercury.cores.card_snapshot``):
-    the five execution fields, JSON with sorted keys, compact separators and the
-    default ASCII escaping, with a missing field serialized as null.
+    Preserve the original five-field Mercury digest for Runtime default.
+    Explicit effort requires a consumer that includes the sixth field.
     """
     canonical = {field: (definition or {}).get(field) for field in DIGEST_FIELDS}
+    if (definition or {}).get("effort") is not None:
+        canonical["effort"] = definition["effort"]
     return hashlib.sha256(
         json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
@@ -255,7 +256,7 @@ class CoreRegistryHub:
             "contextWindow": card.get("contextWindow"), "maxTokens": card.get("maxTokens"),
             "parentId": card.get("parentId"), "archived": bool(card.get("archived")),
             "sealedAt": card.get("sealedAt"), "sealOrigin": card.get("sealOrigin"),
-            "runtimeId": runtime_id, "provider": provider, "effort": None,
+            "runtimeId": runtime_id, "provider": provider, "effort": card.get("effort"),
             "vision": (vision_for(self.providers.get(local), card.get("model"))
                        if local and card.get("model") else None),
             "registry": registry["id"], "digest": digest, "registryEndpoint": endpoint,

@@ -270,3 +270,53 @@ test('runtime warning is shown in the rollover banner', async () => {
   assert.equal(f.element('native-rollover-banner').hidden, false);
   assert.equal(f.element('native-rollover-status').text, 'The agent turn timed out. Continue.');
 });
+
+test('a restored IDE follows delayed and same-batch handoffs with independent cursors', async () => {
+  const { ctx, state, view, element } = await fixture();
+  view.controller = new AbortController();
+  delete view.rolloverJob;
+  state.status = 'recovering';
+  element('native-approvals').replaceChildren = () => {};
+  ctx.showLatestAnswer = ctx.renderActivityStrip = () => {};
+  Object.assign(ctx, { nativeAttachments: { items: [] }, refreshRunningCore() {},
+    setNativeStatus() {}, syncNativeElapsedTimer() {}, renderQueuedFollowUps() {} });
+  vm.runInContext(part('async function pollNative', 'element("native-conversations").addEventListener') +
+    part('function refreshNativeControls', 'function renderNativeScope'), ctx);
+  const calls = [];
+  const replies = [
+    { status: 'completed', cursor: 87, rolloverEnabled: true, continuation: { state: 'waiting' },
+      events: [{ type: 'rollover', stage: 'checkpoint', turnId: 't1' }] },
+    { ready: true, continuation: { state: 'started', sessionId: 't2' } },
+    { status: 'completed', cursor: 91, rolloverEnabled: true, events: [
+      { type: 'usage', context_used: 90000, context_size: 100000 },
+      { type: 'message', text: 'second' },
+      { type: 'rollover', stage: 'continued', turnId: 't2', sessionId: 't3' },
+    ] },
+    { status: 'running', cursor: 2, rolloverEnabled: true, events: [
+      { type: 'message', text: 'third' }, { type: 'usage', context_used: 10, context_size: 20000 },
+    ] },
+  ];
+  const counters = [];
+  ctx.request = async url => {
+    calls.push(url);
+    counters.push(state.contextUsed);
+    return replies.shift();
+  };
+  await ctx.pollNative(view);
+  await flush();
+  assert.deepEqual(calls, ['/native/t1/events?after=0', '/native/t1/rollover',
+    '/native/t2/events?after=0', '/native/t3/events?after=0']);
+  assert.equal(counters.at(-1), 0);
+  assert.equal(state.cursor, 2);
+  assert.equal(state.status, 'running');
+  assert.equal(state.contextUsed, 10);
+  assert.equal(state.contextSize, 20000);
+  assert.deepEqual(state.turns.map(t => t.answer), ['done', 'second', 'third']);
+  assert.equal(ctx.ripcordEligible(view, state, view.rolloverJob), true);
+  assert.equal(ctx.retryCheckpointId(view, state), null);
+  assert.equal(ctx.turnRunning(state), true);
+  assert.equal(Boolean(element('native-stop').disabled), false);
+  assert.equal(element('native-send').textContent, 'Steer');
+  assert.equal(element('native-ripcord').hidden, false);
+  assert.equal(element('native-resume-checkpoint').hidden, true);
+});

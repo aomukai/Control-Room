@@ -82,18 +82,27 @@ def _model_input(entry, model_id):
     return ["text", "image"] if vision_for(entry, model_id) else ["text"]
 
 
-def _model_definition(entry, model_id, context_window=None, max_tokens=None):
+def _model_definition(entry, model_id, context_window=None, max_tokens=None, effort=None):
     """The generated model dict: the store's vision decision plus any explicit card limits.
 
     ``DEFAULT_MODEL`` supplies the fallback context window and maximum output
     tokens; a card's configured limit overrides it, and a limit of ``None`` keeps
     the default rather than writing a null the runtime would have to interpret.
+    A pinned reasoning effort is written in the shape Oh My Pi's own catalog uses
+    (``reasoning`` plus ``thinking.mode=effort``), so the runtime applies the level
+    to this model's requests. ``efforts`` lists the levels the runtime accepts, so a
+    delegated role selector may still name any of them; ``defaultLevel`` is the
+    operator's choice for the card's own turns.
     """
     model = {"id": model_id, "name": model_id, **DEFAULT_MODEL, "input": _model_input(entry, model_id)}
     if context_window is not None:
         model["contextWindow"] = context_window
     if max_tokens is not None:
         model["maxTokens"] = max_tokens
+    if effort:
+        from reasoning_effort import OMP_LEVELS
+        model["reasoning"] = True
+        model["thinking"] = {"mode": "effort", "efforts": list(OMP_LEVELS), "defaultLevel": effort}
     return model
 
 
@@ -170,13 +179,13 @@ class OmpCatalog:
                 result.append((row, metadata))
         return result
 
-    def card_profile(self, endpoint, model, card_id=None, context_window=None, max_tokens=None):
+    def card_profile(self, endpoint, model, card_id=None, context_window=None, max_tokens=None, effort=None):
         # Workbench also accepts manually entered models outside the discovery list.
         if self.providers is None:
             raise ValueError("Choose a saved endpoint.")
         entry, key = self.providers.agent_snapshot(endpoint)
         rows = self._read_configured([{**entry, "models": [model]}], lambda _: key, card_id=card_id,
-                                     context_window=context_window, max_tokens=max_tokens)
+                                     context_window=context_window, max_tokens=max_tokens, effort=effort)
         if not rows:
             raise ValueError("Choose a valid saved Oh My Pi endpoint.")
         return rows[0]
@@ -212,6 +221,7 @@ class OmpCatalog:
                 continue
             provider_id = delegate_provider_id(endpoint, binding.get("delegateId"))
             spec = {"providerId": provider_id, "baseUrl": base, "model": model,
+                    "effort": binding.get("effort"),
                     "modelDict": _model_definition(entry, model, binding.get("contextWindow"),
                                                    binding.get("maxTokens"))}
             if key:
@@ -223,7 +233,7 @@ class OmpCatalog:
         return specs, env, applied
 
     def _read_configured(self, entries=None, key_for=None, card_id=None,
-                         context_window=None, max_tokens=None):
+                         context_window=None, max_tokens=None, effort=None):
         if self.providers is None:
             return []
         try:
@@ -262,7 +272,7 @@ class OmpCatalog:
                     provider["auth"] = "none"
                 if env:
                     metadata["env"] = env
-                model = _model_definition(entry, model_id, context_window, max_tokens)
+                model = _model_definition(entry, model_id, context_window, max_tokens, effort)
                 settings = self.settings(entry["id"], provider, [model], selector, delegates=delegates)
                 row = {"id": runtime_id, "name": f"{entry['name']} · {model_id}"[:64], "command": "omp",
                        "args": ["acp"], "modelBinding": [selector, base], "settings": settings}
@@ -276,7 +286,15 @@ class OmpCatalog:
         providers = {name: profile}
         roles = dict.fromkeys(MODEL_ROLES, selector)
         for role, spec in sorted((delegates or {}).items()):
-            roles[role] = f"{spec['providerId']}/{spec['model']}"
+            # A delegate runs at its own card's reasoning effort: Oh My Pi reads a
+            # role selector's ``:level`` thinking suffix, so the delegate's effort
+            # is enforced upstream on the subagent request rather than merely
+            # recorded here. An unset effort writes no suffix, leaving the level
+            # to the runtime default.
+            selector_for_role = f"{spec['providerId']}/{spec['model']}"
+            if spec.get("effort"):
+                selector_for_role += ":" + spec["effort"]
+            roles[role] = selector_for_role
             pid = spec["providerId"]
             if pid == name:
                 if not any(model.get("id") == spec["model"] for model in profile["models"]):

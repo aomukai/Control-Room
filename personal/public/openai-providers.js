@@ -3,6 +3,7 @@
 (() => {
   const nameField = element("openai-provider-name");
   const urlField = element("openai-provider-url");
+  const insecureField = element("openai-provider-insecure");
   const keyField = element("openai-provider-key");
   const modelsField = element("openai-provider-models");
   const form = element("openai-provider-form");
@@ -108,6 +109,7 @@
     editing = item.id;
     nameField.value = item.name;
     urlField.value = item.baseUrl;
+    insecureField.checked = Boolean(item.allowInsecure);
     keyField.value = "";
     keyField.placeholder = item.hasKey ? "Leave blank to keep the saved key" : "Enter the API key";
     modelsField.value = (item.models || []).join("\n");
@@ -128,6 +130,7 @@
     const info = document.createElement("span");
     const models = item.models || [];
     info.textContent = `${item.name} · ${item.baseUrl}${item.hasKey ? " · key set" : " · no key"}`
+      + (item.allowInsecure ? " · plaintext http" : "")
       + (models.length ? ` · ${models.length} runtime${models.length === 1 ? "" : "s"}` : "");
     const actions = document.createElement("span");
     const edit = document.createElement("button");
@@ -196,7 +199,7 @@
     for (const model of visionModels()) {
       if (overrides[model] === "always" || overrides[model] === "never") vision[model] = overrides[model] === "always";
     }
-    const body = { name, baseUrl, models, vision };
+    const body = { name, baseUrl, models, vision, allowInsecure: insecureField.checked };
     if (keyField.value.trim()) body.apiKey = keyField.value.trim();
     busy = true;
     saveButton.disabled = true;

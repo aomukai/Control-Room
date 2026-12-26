@@ -21,19 +21,24 @@ import unicodedata
 from types import SimpleNamespace
 from uuid import uuid4
 
+from hooks import env_count
+
 _WINDOWS = sys.platform == "win32"
 
 ID = re.compile(r"[a-f0-9]{32}")
 MAX_TEXT_BYTES = 4096
 MAX_MESSAGE_BYTES = 4 * 1024 * 1024
-RECENT_LIMIT = 16
+# How many recent or matching memories a recall returns by default.
+RECENT_LIMIT = env_count("CONTROL_ROOM_RECALL_LIMIT", 16)
 CATALOG_ID = 0x43524D31
 PROVENANCE_SCHEMA = """CREATE TABLE IF NOT EXISTS memory_provenance (
     id TEXT PRIMARY KEY REFERENCES memories(id), snapshot TEXT NOT NULL
 )"""
 EXCERPT_PROVENANCE = {
-    "scopeId", "origin", "identity", "runtime", "provider", "modelProvider", "model", "effort",
-    "turnId", "startedAt", "completedAt", "messageAt", "ingestedAt", "derivedMemory",
+    "scopeId", "origin", "identity", "core", "coreSealed", "runtime", "provider", "modelProvider",
+    "model", "effort", "configuredEffort", "transmittedEffort", "acknowledgedEffort",
+    "effectiveEffort", "turnId", "startedAt", "completedAt", "messageAt", "ingestedAt",
+    "derivedMemory",
 }
 MANIFEST_KIND = "control-room.mycelium"
 MANIFEST_VERSION = 1
@@ -1856,13 +1861,100 @@ class Library:
             self._pin(db, scope)
         return self._scope_row(scope, name, {"id": identity_id, "name": name})
 
-    def delete_anomaly(self, scope):
-        raise InputError("Deletion disabled. Missing files or setup markers cannot establish ownership.")
+    @coordinated
+    def delete_anomaly(self, scope, path=None):
+        """Deliberately delete one leftover or broken memory store.
+
+        The active mind is protected: it is never removed here. Every other
+        leftover is cleared on the operator's own request — its store file, its
+        per-mind state files, its setup marker and, for a manifest layout, its
+        Mycelium directory. The exact paths removed are returned so the caller
+        can show what was deleted; nothing is removed silently. The files'
+        volume must be reachable and no incomplete storage operation may be
+        pending, or the store is left untouched.
+
+        A manifest directory the catalog does not own (an unregistered copy the
+        scanner reported) has no id to resolve, so the caller passes its exact
+        `path`; removal stays bounded to a direct child of the Mycelium root."""
+        if path is not None:
+            self.require_volume()
+            return {"id": scope, "deleted": self._remove_mind_directory(Path(path))}
+        if not isinstance(scope, str) or not ID.fullmatch(scope):
+            raise InputError("Choose a memory store to delete.")
+        active = self.personal_ai()
+        if active is not None and active["id"] == scope:
+            raise InputError("The active mind is protected and cannot be deleted.")
+        self.require_volume()
+        with closing(self._catalog_db()) as db:
+            if db.execute("SELECT 1 FROM storage_journal WHERE mind=? AND state!='done'",
+                          (scope,)).fetchone():
+                raise InputError("An incomplete storage operation requires recovery before deletion.")
+        row = self._layout_row(scope)
+        with closing(self._catalog_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            bound = db.execute("SELECT identity FROM identity_bindings WHERE scope=?", (scope,)).fetchone()
+            db.execute("DELETE FROM identity_bindings WHERE scope=?", (scope,))
+            if bound:
+                db.execute("DELETE FROM identities WHERE id=? AND NOT EXISTS "
+                           "(SELECT 1 FROM identity_bindings WHERE identity=?)", (bound[0], bound[0]))
+            db.execute("UPDATE personal_ai SET source_scope=NULL WHERE source_scope=?", (scope,))
+            db.execute("DELETE FROM store_bindings WHERE scope=?", (scope,))
+            db.execute("DELETE FROM mycelia WHERE id=?", (scope,))
+        removed = []
+        for base in self._cleanup_paths(scope, row):
+            for suffix in ("", "-journal", "-wal", "-shm"):
+                target = Path(f"{base}{suffix}")
+                if target.is_symlink() or target.is_file():
+                    target.unlink()
+                    removed.append(str(target))
+        marker = self.root / f".setup-{scope}"
+        if marker.is_symlink() or marker.is_file():
+            marker.unlink()
+            removed.append(str(marker))
+        if row is not None and row[0] == "manifest":
+            removed.extend(self._remove_mind_directory(self.mycelium_root / row[1]))
+        return {"id": scope, "deleted": removed}
+
+    def _cleanup_paths(self, scope, row):
+        """Raw store and state paths to unlink for a scope, before canonical checks.
+
+        Deletion must remove the exact file the anomaly scanner reported, so this
+        resolution tolerates a leftover or a symlinked file; every path a reader
+        or writer receives still goes through `checked_database`."""
+        if row is not None and row[0] == "manifest":
+            store = self.mycelium_root / row[1] / "store.sqlite3"
+        else:
+            store = self.root / f"{scope}.sqlite3"
+            if row is None and self.mycelium_root != self.root:
+                leftover = self.mycelium_root / f"{scope}.sqlite3"
+                if leftover.is_symlink() or leftover.is_file():
+                    store = leftover
+        return [store, *(self.root / f"{prefix}{scope}{suffix}"
+                         for prefix, suffix in STATE_KINDS.values())]
+
+    def _remove_mind_directory(self, directory):
+        """Remove a mind directory this installation created inside the Mycelium root."""
+        if directory.parent != self.mycelium_root or directory == self.root or not directory.is_dir():
+            return []
+        removed = []
+        for name in ("manifest.json", ".manifest.json.partial", "store.sqlite3",
+                     "store.sqlite3-journal", "store.sqlite3-wal", "store.sqlite3-shm"):
+            target = directory / name
+            if target.is_symlink() or target.is_file():
+                target.unlink()
+                removed.append(str(target))
+        try:
+            directory.rmdir()
+        except OSError:
+            pass
+        else:
+            removed.append(str(directory))
+        return removed
 
     @reading
     def validate_recall_ids(self, instance_id, ids):
         self.require_personal(instance_id)
-        if not isinstance(ids, (list, tuple)) or len(ids) > 16 or not all(
+        if not isinstance(ids, (list, tuple)) or len(ids) > RECENT_LIMIT or not all(
             isinstance(item, str) and ID.fullmatch(item) for item in ids
         ):
             raise InputError("Invalid recalled memory IDs.")

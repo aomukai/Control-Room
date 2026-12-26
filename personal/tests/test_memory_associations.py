@@ -115,6 +115,30 @@ class SyncScopeTest(unittest.TestCase):
         with self.library.open(self.scope) as store:
             self.assertEqual(len(self.library.associations.all_entries(store)), 1)
 
+    def test_recall_excerpt_carries_the_core_and_its_seal_state_at_capture(self):
+        # The mind sees a bounded excerpt of provenance: the producing core and
+        # whether it was sealed when the experience was recorded, nothing more.
+        self.library.capture(self.scope, "sealed fact", provenance={
+            "scopeId": self.scope, "core": "Chatty", "coreSealed": True, "secretField": "drop"})
+        self.library.capture(self.scope, "unsealed fact", provenance={
+            "scopeId": self.scope, "core": "Chatty", "coreSealed": False})
+        self.library.capture(self.scope, "unknown fact", provenance={
+            "scopeId": self.scope, "core": "Chatty"})
+        excerpts = {entry["text"]: entry.get("provenance", {})
+                    for entry in self.library.memories(self.scope)}
+        sealed = excerpts["sealed fact"]
+        self.assertEqual(sealed["core"], "Chatty")
+        self.assertIs(sealed["coreSealed"], True)
+        self.assertNotIn("secretField", sealed)
+        self.assertIs(excerpts["unsealed fact"]["coreSealed"], False)
+        self.assertNotIn("coreSealed", excerpts["unknown fact"])
+        # A later capture from the same core records its own state; an earlier
+        # experience keeps the seal state it was captured with, across a reopen.
+        reopened = Library(self.library.root, SOURCE)
+        after = {entry["text"]: entry.get("provenance", {}) for entry in reopened.memories(self.scope)}
+        self.assertIs(after["unsealed fact"]["coreSealed"], False)
+        self.assertIs(after["sealed fact"]["coreSealed"], True)
+
 
 if __name__ == "__main__":
     unittest.main()

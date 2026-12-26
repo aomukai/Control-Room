@@ -21,8 +21,29 @@ from openai_provider import OpenAICompatible
 
 BUILTIN_PATH = Path(__file__).resolve().with_name("provider-templates.json")
 MAX_FILE = 64_000
+MAX_FILE_ENV = "CONTROL_ROOM_PROVIDER_TEMPLATE_FILE_MAX"
 MAX_TEMPLATES = 64
+MAX_TEMPLATES_ENV = "CONTROL_ROOM_PROVIDER_TEMPLATES_MAX"
 ID = re.compile(r"[a-f0-9]{32}")
+
+
+def _cap(env, default):
+    """A positive integer cap from ``env``, else ``default``. Malformed values fall back."""
+    try:
+        value = int(os.environ.get(env, ""))
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+def max_file():
+    """The saved-template file byte cap: ``CONTROL_ROOM_PROVIDER_TEMPLATE_FILE_MAX``."""
+    return _cap(MAX_FILE_ENV, MAX_FILE)
+
+
+def max_templates():
+    """The template-count cap: ``CONTROL_ROOM_PROVIDER_TEMPLATES_MAX`` or the default."""
+    return _cap(MAX_TEMPLATES_ENV, MAX_TEMPLATES)
 
 
 class ProviderTemplates:
@@ -43,7 +64,7 @@ class ProviderTemplates:
         if not isinstance(document, dict) or document.get("version") != 1:
             raise InputError("Unsupported shipped provider template file.")
         rows = document.get("templates")
-        if not isinstance(rows, list) or len(rows) > MAX_TEMPLATES:
+        if not isinstance(rows, list) or len(rows) > max_templates():
             raise InputError("Unsupported shipped provider template file.")
         templates = []
         for row in rows:
@@ -68,8 +89,8 @@ class ProviderTemplates:
                 info = os.fstat(file.fileno())
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     raise ValueError("The template file is not private.")
-                raw = file.read(MAX_FILE + 1)
-                if len(raw) > MAX_FILE:
+                raw = file.read(max_file() + 1)
+                if len(raw) > max_file():
                     raise ValueError("The template file is too large.")
                 document = json.loads(raw)
                 if not self._valid_document(document):
@@ -85,7 +106,7 @@ class ProviderTemplates:
         if not isinstance(document, dict) or document.get("version") != 1:
             return False
         templates = document.get("templates")
-        if not isinstance(templates, dict) or len(templates) > MAX_TEMPLATES:
+        if not isinstance(templates, dict) or len(templates) > max_templates():
             return False
         for template_id, entry in templates.items():
             if not isinstance(template_id, str) or ID.fullmatch(template_id) is None:
@@ -143,8 +164,8 @@ class ProviderTemplates:
         base_url = OpenAICompatible.check_url(body["baseUrl"])
         with self._lock:
             templates = dict(self._data["templates"])
-            if len(templates) >= MAX_TEMPLATES:
-                raise InputError("Control Room already has the maximum number of provider templates.")
+            if len(templates) >= max_templates():
+                raise InputError(f"Control Room already has the maximum of {max_templates()} provider templates.")
             if any(entry["name"].casefold() == name.casefold()
                    for entry in [*self._builtin, *templates.values()]):
                 raise InputError("A provider template with that name already exists.")

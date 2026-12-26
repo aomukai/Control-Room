@@ -262,7 +262,7 @@ function layoutNativeFields(inIDE) {
 
 }
 
-// Only a live /start can arm a rollover. Never reconstruct this from history.
+// Track only live starts and host-confirmed sessions, never checkpoint text.
 const rolloverPrefs = new Map();
 function renderRolloverPreference(view) {
   const box = element("native-rollover");
@@ -379,6 +379,27 @@ function stopPendingRollover(view, state) {
   });
 }
 
+function resetTurnActivity(state) {
+  state.turnTools = 0;
+  state.turnMemories = 0;
+  state.turnIn = null;
+  state.turnOut = null;
+  state.contextUsed = 0;
+  state.contextSize = 0;
+  state.completedMs = 0;
+  state.phase = "";
+  state.turnLast = "";
+  state.seenToolIds = new Set();
+  state.seenMemoryIds = new Set();
+}
+
+function trackRollover(view, state) {
+  if (!view.rolloverJob && view.rollover && view.supportsRollover && mode === "files-view") {
+    view.rolloverJob = { controller: new AbortController(),
+      conversationId: state.conversationId, turnId: state.sessionId };
+  }
+}
+
 function adoptContinued(view, state, sessionId) {
   if (!sessionId || state.sessionId === sessionId) return;
   cancelRollover(view);
@@ -388,14 +409,13 @@ function adoptContinued(view, state, sessionId) {
   state.cursor = 0;
   state.replayAnswer = true;
   state.awaitingUser = false;
-  state.completedMs = 0;
   state.startedAt = Date.now();
   state.turns.push({ question: "Resume from your verified checkpoint.", answer: "",
     speaker: view.mindName, created: new Date(state.startedAt).toISOString() });
-  // Arm this turn so its own checkpoint is followed the same way.
-  view.rolloverJob = view.rollover && view.supportsRollover && mode === "files-view"
-    ? { controller: new AbortController(),
-      conversationId: state.conversationId, turnId: sessionId } : null;
+  resetTurnActivity(state);
+  state.approvals.clear();
+  state.capture = "";
+  trackRollover(view, state);
   storeNativeState(view.key, state);
   renderNativeScope();
   refreshNativeControls(state);
@@ -478,7 +498,12 @@ function changeNativeScope() {
   nativeView?.controller.abort();
   clearTimeout(nativeView?.timer);
   nativeView = null;
+  if (nativeMode === "chat-workbench" && window.personalDashboard?.isPersonal?.()) {
+    refreshRunningCore();
+    return;
+  }
   if (!activeView || activeView.readOnly || (nativeMode === "files-view" && !workspaceView)) {
+    if (window.personalDashboard?.isPersonal?.()) element("core-select-local").disabled = false;
     const message = activeView?.readOnly
       ? "Choose a mind with a writable memory store to start a conversation."
       : !activeView ? "Choose a mind to start a conversation."
@@ -744,12 +769,20 @@ function closeActiveTasks() {
 
 // Open a saved conversation through the same path the picker uses, so the
 // transcript is read back from the host instead of replayed from memory.
-function selectNativeConversation(view, conversationId) {
-  if (!view || !conversationId || currentConversation()?.conversationId === conversationId) return;
+function selectNativeConversation(view, conversationId, { refresh = false } = {}) {
+  if (!view || !conversationId) return;
+  const current = currentConversation();
+  const same = current?.conversationId === conversationId;
+  if (same && (!refresh || current.starting || current.sending || current.stopping)) return;
   const selected = newConversationState();
   selected.conversationId = conversationId;
   selected.needsTranscript = true;
-  selected.draft = savedNativeDrafts.get(nativeDraftKey(view, conversationId)) || "";
+  if (same) {
+    selected.draft = current.draft;
+    selected.queued = current.queued;
+  } else {
+    selected.draft = savedNativeDrafts.get(nativeDraftKey(view, conversationId)) || "";
+  }
   nativeStates.set(view.key, selected);
   storeNativeState(view.key, selected);
   changeNativeScope();
@@ -799,7 +832,7 @@ async function openActiveTask(task) {
   for (let attempt = 0; attempt < 40 && !activeTaskViewReady(task); attempt++) {
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
-  selectNativeConversation(nativeView, task.conversationId);
+  selectNativeConversation(nativeView, task.conversationId, { refresh: true });
 }
 
 async function loadNativeHistory(view) {
@@ -830,7 +863,11 @@ async function loadNativeHistory(view) {
       signal: view.controller.signal,
     });
     if (!current()) return;
-    state.sessionId = row.activeSessionId;
+    // History and transcript are separate reads. A handoff can land between them.
+    const last = detail.turns.at(-1);
+    state.sessionId = last?.state === "running" || last?.continuation?.state === "pending"
+      ? last.id
+      : last?.continuation?.sessionId || row.activeSessionId;
     state.cursor = 0;
     state.status = state.sessionId ? "recovering" : "";
     state.turns = detail.turns.map(savedTurn);
@@ -1052,6 +1089,9 @@ new MutationObserver(() => {
 
 function refreshNativeControls(state) {
   const running = turnRunning(state);
+  if (nativeView.workspaceId && window.personalDashboard?.isPersonal?.()) {
+    element("core-select-local").disabled = running;
+  }
   renderRipcord(nativeView, state);
   refreshRunningCore();
   element("native-resume-checkpoint").hidden = !retryCheckpointId(nativeView, state);
@@ -1520,7 +1560,7 @@ async function pollNative(view) {
     const result = await request(`${view.base}/${encodeURIComponent(state.sessionId)}/events?after=${state.cursor}`, {
       signal: view.controller.signal,
     });
-    if (view !== nativeView) return;
+    if (view !== nativeView || currentConversation() !== state || state.sessionId !== sessionId) return;
     if (state.pollError) {
       if (state.error === state.pollError) state.error = "";
       state.pollError = "";
@@ -1529,7 +1569,19 @@ async function pollNative(view) {
       cancelRollover(view);
       state.error = "Some earlier agent events are unavailable.";
     }
-    for (const event of result.events) applyNativeEvent(view, state, event);
+    // A restored view has no /start job. Reattach before processing checkpoint
+    // events, including when the host is still preparing the next session.
+    if (result.rolloverEnabled) trackRollover(view, state);
+    for (const event of result.events) {
+      applyNativeEvent(view, state, event);
+      // continued switched sessions. This batch's cursor and terminal status
+      // belong exclusively to the predecessor.
+      if (state.sessionId !== sessionId) return;
+    }
+    if (result.continuation?.sessionId) return adoptContinued(view, state, result.continuation.sessionId);
+    if (["waiting", "starting"].includes(result.continuation?.state) && view.rolloverJob) {
+      view.rolloverJob.checkpoint = true;
+    }
     state.cursor = result.cursor;
     state.status = result.status;
     state.executionMode = result.executionMode;
@@ -1545,7 +1597,7 @@ async function pollNative(view) {
     }
     refreshNativeControls(state);
   } catch (error) {
-    if (view !== nativeView) return;
+    if (view !== nativeView || currentConversation() !== state || state.sessionId !== sessionId) return;
     const missing = error.status === 404 || (error.status === 400 && [
       "Unknown turn for this conversation.",
     ].includes(error.serverMessage || error.message));
@@ -1569,7 +1621,9 @@ async function pollNative(view) {
     delay = 1800;
   } finally {
     view.polling = false;
-    if (view === nativeView && state.sessionId && !terminalStatuses.has(state.status)) {
+    if (view === nativeView && state.sessionId !== sessionId) {
+      pollNative(view);
+    } else if (view === nativeView && state.sessionId && !terminalStatuses.has(state.status)) {
       view.timer = setTimeout(() => {
         view.timer = null;
         pollNative(view);
@@ -1683,17 +1737,7 @@ async function startNativeTurn(view, previous, question, { editorContext, fresh 
   previous.starting = true;
   previous.error = "";
   if (!fresh) previous.capture = "";
-  previous.turnTools = 0;
-  previous.turnMemories = 0;
-  previous.turnIn = null;
-  previous.turnOut = null;
-  previous.contextUsed = 0;
-  previous.contextSize = 0;
-  previous.completedMs = 0;
-  previous.phase = "";
-  previous.turnLast = "";
-  previous.seenToolIds = new Set();
-  previous.seenMemoryIds = new Set();
+  resetTurnActivity(previous);
   refreshNativeControls(previous);
   try {
     const route = nativeMemoryRoute(view);
@@ -1778,6 +1822,15 @@ document.addEventListener("openai-providers-change", () => {
   loadNativeRuntimes(undefined, { refresh: true });
 });
 document.addEventListener("core-preset-ready", () => {
+  renderNativeProviderControls();
+  changeNativeScope();
+});
+// A personal IDE follows Mercury's saved selection. Never detach a running
+// conversation if the host refreshes its default while a turn is active.
+document.addEventListener("agentic-core-change", () => {
+  if (nativeMode !== "files-view" || !window.personalDashboard?.isPersonal?.()) return;
+  const state = currentConversation();
+  if (state && turnRunning(state)) return;
   renderNativeProviderControls();
   changeNativeScope();
 });
@@ -1912,16 +1965,9 @@ function renderAgentSettings(settings) {
 
 sandboxButton.addEventListener("click", async () => {
   const sandbox = sandboxButton.getAttribute("aria-pressed") !== "true";
-  if (!sandbox && !window.confirm(
-    "Allow native host execution for all new writable IDE sessions? This persists across restarts.\n\n" +
-    "Agents can read or change anything your account can access, including other projects, credentials, " +
-    "private memories and Control Room settings. They can start processes and use the network. " +
-    "Auto-approval is separate. Commands may run without prompting even when it is off.\n\n" +
-    "Restricted conversations, Workbench and memory workers stay sandboxed. Running turns keep their current access."
-  )) return;
   sandboxButton.disabled = true;
   try {
-    renderAgentSettings(await request("/api/agent-settings", { body: { sandbox, nativeAcknowledged: !sandbox } }));
+    renderAgentSettings(await request("/api/agent-settings", { body: { sandbox } }));
   } catch (error) {
     sandboxButton.textContent = "IDE sandbox: unknown";
     show("native-error", error.message);

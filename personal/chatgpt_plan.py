@@ -234,14 +234,8 @@ class ChatGPTPlan:
             raise ValueError("The selected model is absent from this ChatGPT account’s catalog.")
         return token, account
 
-    def validate_effort(self, model, effort, *, token, account):
-        if effort is not None:
-            option = next((row for row in self._models(token, account) if row["id"] == model), {})
-            if not isinstance(effort, str) or effort not in option.get("reasoningEfforts", ()):
-                raise ValueError("Choose a reasoning effort advertised by the selected Codex model.")
-
     def ask(self, model, question, memories, *, history, token, account=None, identity=None, recall=None, content=None,
-            web_tools=None, web_call=None, web_disabled=False, session_note=None):
+            web_tools=None, web_call=None, web_disabled=False, session_note=None, effort=None, observed=None):
         """Return the visible reply and the exact items to append for this turn."""
         web = _web_functions(web_tools, web_call)
         anchor = identity_anchor(identity)
@@ -272,6 +266,8 @@ class ChatGPTPlan:
                 "type": "compaction", "compact_threshold": thresholds.get(model, DEFAULT_COMPACT_THRESHOLD),
             }],
         }
+        if effort is not None:
+            payload["reasoning"] = {"effort": effort}
         if session_note:
             payload.pop("context_management", None)
             payload["instructions"] += "\n" + session_note
@@ -301,11 +297,16 @@ class ChatGPTPlan:
                 if token and token in json.dumps(request, ensure_ascii=False):
                     raise RuntimeError("The conversation contains a ChatGPT credential and cannot be sent.")
                 with self._request("/responses", token, request) as response:
+                    if observed is not None and effort is not None:
+                        observed["transmittedEffort"] = effort
                     # The plan endpoint streams SSE but sometimes omits the
                     # Content-Type, so only treat an explicit JSON body as an error.
                     if response.headers.get_content_type() == "application/json":
                         raise _response_error(response)
                     answer, outputs, metadata = completed_output(response)
+                    reported = metadata.get("effort")
+                    if reported and observed is not None:
+                        observed["acknowledgedEffort"] = reported
                 if token and token in json.dumps(outputs, ensure_ascii=False):
                     raise RuntimeError("The ChatGPT plan returned credential material and the reply was withheld.")
                 batch.extend(outputs)

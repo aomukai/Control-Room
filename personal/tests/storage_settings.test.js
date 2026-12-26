@@ -243,26 +243,53 @@ test('a failed load lands in the panel error line', async () => {
   assert.equal(ctx.document.getElementById('storage-error').classList.contains('error'), true);
 });
 
-test('runtime deletion stays disabled even for obsolete server eligibility', async () => {
-  const ctx = fixture();
-  ctx.responses['/api/storage/runtime'] = { body: { items: [
-    { id: 'recall-cache-1', state: 'inactive', bytes: 512, used: '2026-12-01T00:00:00+00:00', deletable: true, mind: 'a' },
-    { id: 'remember-2', state: 'active', bytes: 4096, used: '2026-12-21T00:00:00+00:00', deletable: false },
-  ] } };
+const RUNTIME = { items: [
+  { id: 'recall-cache-1', state: 'inactive', bytes: 512, used: '2026-12-01T00:00:00+00:00', deletable: true, mind: 'a' },
+  { id: 'remember-2', state: 'active', bytes: 4096, used: '2026-12-21T00:00:00+00:00', deletable: false },
+] };
+
+// Reach the runtime panel, loading the inventory the host reports.
+async function runtimePanel(ctx, items = RUNTIME.items) {
+  ctx.responses['/api/storage/runtime'] = { body: { items } };
   await ctx.window.selectStoragePanel('runtime');
   await flush();
-  assert.match(ctx.document.getElementById('runtime-summary').textContent, /1 active · 0 resumable · 0 retained · 1 inactive/);
+}
+
+test('only provably-inactive runtime items are offered for cleanup', async () => {
+  const ctx = fixture();
+  await runtimePanel(ctx);
+  assert.match(ctx.document.getElementById('runtime-summary').textContent,
+    /1 active · 0 resumable · 0 retained · 1 inactive/);
   const box = ctx.document.getElementById('runtime-items').children[0].children[0].children[0];
   const blocked = ctx.document.getElementById('runtime-items').children[1].children[0].children[0];
   assert.equal(box.type, 'checkbox');
-  assert.equal(box.disabled, true);
-  assert.equal(blocked.disabled, true);
-  assert.equal(ctx.document.getElementById('runtime-delete').disabled, true);
+  assert.equal(box.disabled, false, 'a deletable item must be selectable');
+  assert.equal(blocked.disabled, true, 'an item the server keeps must not be selectable');
+  const button = ctx.document.getElementById('runtime-delete');
+  assert.equal(button.disabled, true, 'nothing is selected yet');
   box.checked = true;
   box.emit('change');
-  assert.equal(ctx.document.getElementById('runtime-delete').disabled, true);
-  assert.deepEqual(ctx.requests.map((request) => request.url), ['/api/storage/operation', '/api/storage/runtime']);
-  assert.equal(ctx.requests.filter((request) => request.options.body).length, 0);
+  assert.equal(button.disabled, false);
+  assert.equal(button.textContent, 'Clean up 1 item');
+  box.checked = false;
+  box.emit('change');
+  assert.equal(button.disabled, true);
+});
+
+test('cleanup deletes the checked items and reports the count', async () => {
+  const ctx = fixture();
+  await runtimePanel(ctx);
+  ctx.responses['DELETE /api/storage/runtime'] = { body: { removed: [{ id: 'recall-cache-1', kind: 'recall', bytes: 512 }] } };
+  const box = ctx.document.getElementById('runtime-items').children[0].children[0].children[0];
+  box.checked = true;
+  box.emit('change');
+  const button = ctx.document.getElementById('runtime-delete');
+  button.emit('click', { currentTarget: button });
+  await flush();
+  const removal = ctx.requests.find((request) => request.options.method === 'DELETE');
+  assert.ok(removal, 'a DELETE must be issued');
+  assert.deepEqual(sent(removal), { ids: ['recall-cache-1'], confirm: true });
+  assert.match(ctx.document.getElementById('runtime-summary').textContent, /Removed 1 inactive item/);
 });
 
 test('the move dialog names the legacy minds it converts, and the panel has one entry point', async () => {

@@ -22,6 +22,7 @@ is never invisible (see ``omp_catalog.py``).
 """
 
 import json
+import logging
 import os
 import sys
 from pathlib import Path
@@ -36,14 +37,46 @@ from memories import InputError
 
 MAX_FILE = 256_000
 MAX_KEY = 4096
+MAX_KEY_ENV = "CONTROL_ROOM_PROVIDER_KEY_MAX"
 MAX_NAME = 120
+MAX_NAME_ENV = "CONTROL_ROOM_PROVIDER_NAME_MAX"
 MAX_PROVIDERS = 32
 MAX_MODELS = 64
+MAX_MODELS_ENV = "CONTROL_ROOM_PROVIDER_MODELS_MAX"
 ID = re.compile(r"[a-f0-9]{32}")
+
+
+def _cap(env, default):
+    """A positive integer cap from ``env``, else ``default``. Malformed values fall back."""
+    try:
+        value = int(os.environ.get(env, ""))
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+def max_key():
+    """The provider key byte cap: ``CONTROL_ROOM_PROVIDER_KEY_MAX`` or the default."""
+    return _cap(MAX_KEY_ENV, MAX_KEY)
+
+
+def max_name():
+    """The provider name byte cap: ``CONTROL_ROOM_PROVIDER_NAME_MAX`` or the default."""
+    return _cap(MAX_NAME_ENV, MAX_NAME)
+
+
+def max_models():
+    """The per-provider model-count cap: ``CONTROL_ROOM_PROVIDER_MODELS_MAX`` or the default."""
+    return _cap(MAX_MODELS_ENV, MAX_MODELS)
+
+
 MODEL = re.compile(r"[A-Za-z0-9._:/-]{1,128}")
 LOOPBACK = ("localhost", "127.0.0.1", "::1")
-# Per-provider entry keys: the operator's vision override and the catalogue-detected one.
-ENTRY_FIELDS = ("name", "base_url", "api_key", "models", "vision", "detected_vision")
+# Per-provider entry keys: the operator's vision override, the catalogue-detected one,
+# and the operator's opt-in to a plaintext http endpoint.
+ENTRY_FIELDS = ("name", "base_url", "api_key", "models", "vision", "detected_vision", "allow_insecure")
+
+logger = logging.getLogger(__name__)
 
 
 def vision_for(entry, model_id):
@@ -62,7 +95,7 @@ def vision_for(entry, model_id):
 
 
 def _valid_vision_map(value):
-    if not isinstance(value, dict) or len(value) > MAX_MODELS:
+    if not isinstance(value, dict) or len(value) > max_models():
         return False
     return all(isinstance(key, str) and MODEL.fullmatch(key) is not None and isinstance(flag, bool)
                for key, flag in value.items())
@@ -133,8 +166,10 @@ class OpenAICompatible:
                 return False
             if not all(isinstance(entry.get(field), str) for field in ("name", "base_url", "api_key")):
                 return False
+            if not isinstance(entry.get("allow_insecure", False), bool):
+                return False
             models = entry.get("models", [])
-            if (not isinstance(models, list) or len(models) > MAX_MODELS
+            if (not isinstance(models, list) or len(models) > max_models()
                     or not all(isinstance(model, str) and MODEL.fullmatch(model) for model in models)):
                 return False
             # Vision maps may name a chat-only card model as well as a declared
@@ -164,7 +199,7 @@ class OpenAICompatible:
             self._data = data
 
     @staticmethod
-    def check_url(base_url):
+    def check_url(base_url, *, allow_insecure=False):
         invalid = "Enter an https URL ending in /v1 (a loopback http URL is also allowed)."
         if not isinstance(base_url, str) or not base_url or len(base_url) > 2048:
             raise InputError(invalid)
@@ -181,7 +216,11 @@ class OpenAICompatible:
                 or not url.path.rstrip("/").endswith("/v1") or port == 0):
             raise InputError(invalid)
         if url.scheme == "http" and host not in LOOPBACK:
-            raise InputError("Use https for a remote endpoint, or a loopback http URL.")
+            if not allow_insecure:
+                raise InputError("Use https for a remote endpoint, a loopback http URL, "
+                                 "or allow insecure http for this provider.")
+            logger.warning("Provider endpoint %s uses plaintext http; the API key travels "
+                           "unencrypted. Continuing at the operator's request.", base_url)
         return base_url.rstrip("/")
 
     @staticmethod
@@ -189,7 +228,7 @@ class OpenAICompatible:
         if not isinstance(api_key, str) or not api_key.strip():
             raise InputError("Enter the provider API key.")
         key = api_key.strip()
-        if len(key) > MAX_KEY or not key.isascii() or any(ord(char) < 33 for char in key):
+        if len(key.encode()) > max_key() or not key.isascii() or any(ord(char) < 33 for char in key):
             raise InputError("The API key contains unsupported characters.")
         return key
 
@@ -198,8 +237,8 @@ class OpenAICompatible:
         if not isinstance(name, str):
             raise InputError("Enter a provider name.")
         name = name.strip()
-        if not name or len(name.encode()) > MAX_NAME:
-            raise InputError("Enter a provider name of at most 120 bytes.")
+        if not name or len(name.encode()) > max_name():
+            raise InputError(f"Enter a provider name of at most {max_name()} bytes.")
         if any(ord(char) < 32 or ord(char) == 127 for char in name):
             raise InputError("The provider name cannot contain control characters.")
         return name
@@ -208,8 +247,8 @@ class OpenAICompatible:
     def check_models(models):
         if models is None:
             return []
-        if not isinstance(models, list) or len(models) > MAX_MODELS:
-            raise InputError("Enter up to 64 model IDs for this provider.")
+        if not isinstance(models, list) or len(models) > max_models():
+            raise InputError(f"Enter up to {max_models()} model IDs for this provider.")
         result = []
         for model in models:
             if not isinstance(model, str):
@@ -229,7 +268,7 @@ class OpenAICompatible:
         can run a conversation-only model, and the operator still decides whether it reads
         images.
         """
-        if not isinstance(value, dict) or len(value) > MAX_MODELS:
+        if not isinstance(value, dict) or len(value) > max_models():
             raise InputError("Model vision overrides must be a map of model IDs to true or false.")
         result = {}
         for model, flag in value.items():
@@ -267,7 +306,8 @@ class OpenAICompatible:
         return {"id": provider_id, "name": entry["name"], "baseUrl": entry["base_url"],
                 "hasKey": bool(entry["api_key"]), "models": list(entry.get("models", [])),
                 "vision": dict(entry.get("vision") or {}),
-                "detected_vision": dict(entry.get("detected_vision") or {})}
+                "detected_vision": dict(entry.get("detected_vision") or {}),
+                "allowInsecure": bool(entry.get("allow_insecure"))}
 
     def list(self):
         with self._lock:
@@ -294,7 +334,8 @@ class OpenAICompatible:
         """
         provider_id = self._key(provider_id)
         entry = self._entry(provider_id)
-        rows = self._discover_catalog(entry["base_url"], entry["api_key"], saved=True)
+        rows = self._discover_catalog(entry["base_url"], entry["api_key"], saved=True,
+                                      allow_insecure=bool(entry.get("allow_insecure")))
         wanted = set(entry.get("models", []))
         wanted.update(model for model in extra_models
                       if isinstance(model, str) and MODEL.fullmatch(model) is not None)
@@ -313,11 +354,12 @@ class OpenAICompatible:
                 self._save({"version": 2, "providers": providers})
         return rows
 
-    def preview_models(self, base_url, api_key=None):
+    def preview_models(self, base_url, api_key=None, *, allow_insecure=False):
         """Discover a draft URL using only the explicitly supplied credential."""
-        return self._discover_catalog(base_url, self.check_key(api_key) if api_key is not None else "")
+        return self._discover_catalog(base_url, self.check_key(api_key) if api_key is not None else "",
+                                      allow_insecure=allow_insecure)
 
-    def _discover_catalog(self, base_url, key, *, saved=False):
+    def _discover_catalog(self, base_url, key, *, saved=False, allow_insecure=False):
         from urllib.error import HTTPError
         from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
@@ -325,7 +367,7 @@ class OpenAICompatible:
             def redirect_request(self, *args, **kwargs):
                 return None
 
-        base = self.check_url(base_url)
+        base = self.check_url(base_url, allow_insecure=allow_insecure)
         headers = {"Accept": "application/json", "User-Agent": "Control-Room/1.0"}
         if key:
             headers["Authorization"] = f"Bearer {key}"
@@ -373,17 +415,23 @@ class OpenAICompatible:
         return self._entry(self._key(provider_id))["name"]
 
     def configure(self, body):
-        if not isinstance(body, dict) or body.keys() - {"id", "name", "baseUrl", "apiKey", "models", "vision"}:
+        if not isinstance(body, dict) or body.keys() - {"id", "name", "baseUrl", "apiKey", "models", "vision", "allowInsecure"}:
             raise InputError("Provide a provider name and base URL.")
         if "name" not in body or "baseUrl" not in body:
             raise InputError("Provide a provider name and base URL.")
         name = self.check_name(body["name"])
-        base_url = self.check_url(body["baseUrl"])
         existing = None
         provider_id = body.get("id")
         if provider_id is not None:
             provider_id = self._key(provider_id)
             existing = self._entry(provider_id)
+        if body.get("allowInsecure") is None:
+            allow_insecure = bool(existing.get("allow_insecure")) if existing is not None else False
+        elif isinstance(body["allowInsecure"], bool):
+            allow_insecure = body["allowInsecure"]
+        else:
+            raise InputError("The insecure-http setting must be true or false.")
+        base_url = self.check_url(body["baseUrl"], allow_insecure=allow_insecure)
         if body.get("apiKey") is None:
             api_key = existing["api_key"] if existing is not None else ""
         else:
@@ -401,7 +449,7 @@ class OpenAICompatible:
         detected = (self._prune_vision(existing.get("detected_vision"), old_models, models)
                     if existing is not None else {})
         entry = {"name": name, "base_url": base_url, "api_key": api_key, "models": models,
-                 "vision": vision, "detected_vision": detected}
+                 "vision": vision, "detected_vision": detected, "allow_insecure": allow_insecure}
         with self._lock:
             providers = dict(self._data["providers"])
             if existing is None:

@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import sqlite3
+import socket
 from tempfile import TemporaryDirectory
 from threading import Thread
 import unittest
@@ -655,6 +656,43 @@ class MemoryToolTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
 
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX"), "local datagrams")
+    def test_activity_shows_only_executed_tools_and_omits_recall_contents(self):
+        from unittest.mock import patch
+        from simple_chat import WebActivity
+
+        activity = WebActivity()
+        activity.event_socket = str(self.root / "events")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
+            receiver.bind(activity.event_socket)
+            receiver.settimeout(1)
+            service = SimpleChat(self.root, MemoryLibrary(self.root), FakePresets({}), OpenAICompatible(self.root))
+            options = dict(activity=activity, web_refusal=lambda *_: "disabled", permitted=lambda: True,
+                           recent=None, delivered=[])
+            service._call_tool(SCOPE, "web_search", {"query": "refused"}, **options)
+            service._call_tool(SCOPE, "recall_memories", {"query": "private"}, **options)
+            self.assertEqual(json.loads(receiver.recv(4096)), ["recall_memories", ""])
+            with patch("web_search.search_with_status", return_value=([], "ok")):
+                activity.run("web_search", {"query": "forecast"})
+            self.assertEqual(json.loads(receiver.recv(4096)), ["web_search", "forecast"])
+        self.assertEqual(activity.stats(), {"toolCalls": 2, "memoryLookups": 1, "recalling": False})
+        activity.tool_started("recall_memories")  # Listener disappeared, execution is unaffected.
+
+    def test_plan_lookup_counts_empty_results_and_clears_live_status(self):
+        from recall_tools import RecallTools
+        from simple_chat import WebActivity
+
+        activity = WebActivity()
+
+        def recent():
+            self.assertEqual(activity.stats(), {"toolCalls": 1, "memoryLookups": 1, "recalling": True})
+            return []
+
+        tools = RecallTools(None, SCOPE, lambda *_: None, recent=recent, lookup=activity.lookup)
+        tools.call("recall", {"query": ""})
+        self.assertEqual(activity.stats(), {"toolCalls": 1, "memoryLookups": 1, "recalling": False})
+        self.assertEqual(activity.snapshot(), [])
+
     def test_recall_tool_loop_feeds_results_back(self):
         provider = ToolCallProvider()
         self.addCleanup(provider.close)
@@ -666,6 +704,7 @@ class MemoryToolTest(unittest.TestCase):
         service = SimpleChat(self.root, library, FakePresets({CARD: card}), store)
         result = service.turn(SCOPE, {"presetId": CARD, "question": "where does Andi live?"})
         self.assertEqual(result["reply"], "Andi lives in Noda, Japan.")
+        self.assertEqual(result["activityStats"], {"toolCalls": 1, "memoryLookups": 1, "recalling": False})
         # the model called the tool, we ran it, and fed the result back
         self.assertTrue(any(m.get("role") == "tool" for m in provider.requests[-1]["messages"]))
         self.assertTrue(library.queried)
@@ -774,7 +813,7 @@ class CardMemoryWriteTest(unittest.TestCase):
         # the completed turn was enqueued to memory processing
         self.assertEqual(len(processing.enqueued), 1)
 
-    def _card_service(self):
+    def _card_service(self, *, sealed=None, omit_seal=False):
         from conversations import Conversations
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -786,6 +825,9 @@ class CardMemoryWriteTest(unittest.TestCase):
         card = {"id": CARD, "name": "Chatty", "endpoint": pid, "model": MODEL,
                 "cli": None, "runtimeId": pid, "provider": "openai-compatible",
                 "internet": False, "effort": None}
+        if not omit_seal:
+            card["sealedAt"] = sealed
+            card["sealOrigin"] = "seal" if sealed else None
         library = ConversationsLibrary(root)
         conversations = Conversations(library, root)
         self.addCleanup(conversations.close)
@@ -845,8 +887,38 @@ class CardMemoryWriteTest(unittest.TestCase):
         self.assertEqual(snapshot["core"], "Chatty")
         self.assertEqual(snapshot["runtime"], "card-chat")
         self.assertEqual(snapshot["corePreset"]["id"], CARD)
+        # An unsealed card's run is recorded as unsealed, with the projection's
+        # seal fields, so a later reader can judge whether it may be stale.
+        self.assertIs(snapshot["coreSealed"], False)
+        self.assertIsNone(snapshot["corePreset"]["sealedAt"])
+        self.assertIsNone(snapshot["corePreset"]["sealOrigin"])
         self.assertIn("startedAt", snapshot)
         self.assertIn("completedAt", snapshot)
+
+    def _snapshot(self, root):
+        with closing(sqlite3.connect(root / f"chat-{SCOPE}.sqlite3")) as db, db:
+            db.row_factory = sqlite3.Row
+            turn = db.execute("SELECT id FROM turns").fetchone()
+            row = db.execute("SELECT snapshot FROM turn_provenance WHERE turn=?", (turn["id"],)).fetchone()
+        return json.loads(row["snapshot"])
+
+    def test_a_sealed_card_records_its_seal_state_and_origin(self):
+        sealed = "2026-01-01T00:00:00+00:00"
+        root, service, _processing = self._card_service(sealed=sealed)
+        service.turn(SCOPE, {"presetId": CARD, "question": "sealed run"})
+        snapshot = self._snapshot(root)
+        self.assertIs(snapshot["coreSealed"], True)
+        self.assertEqual(snapshot["corePreset"]["sealedAt"], sealed)
+        self.assertEqual(snapshot["corePreset"]["sealOrigin"], "seal")
+
+    def test_an_unrecorded_seal_stays_unknown(self):
+        root, service, _processing = self._card_service(omit_seal=True)
+        service.turn(SCOPE, {"presetId": CARD, "question": "no seal field"})
+        snapshot = self._snapshot(root)
+        # Without the projection's seal field the state is unknown: the
+        # authoritative top-level key is absent (the copied corePreset reports
+        # null placeholders, which is not a claim of being unsealed).
+        self.assertNotIn("coreSealed", snapshot)
 
     def test_remember_false_records_no_provenance(self):
         root, service, processing = self._card_service()
@@ -961,6 +1033,29 @@ class CrossCardConversationUidTest(unittest.TestCase):
                        (self_turn,))
             db.commit()
         return chat_id
+
+    def test_uid_continuation_switches_effort_and_records_each_request(self):
+        from unittest.mock import patch
+
+        root, service, provider, first, second, conversations = self._service()
+        for key, effort in [(first, "low"), (second, "high")]:
+            service.presets.get(key).update(model="gpt-5", effort=effort)
+        uid = None
+        # Substitute only the test destination in the policy. All three
+        # requests are serialized and delivered to the real loopback handler.
+        with patch.dict("reasoning_effort.API_LEVELS", {provider.base_url: {"gpt-5": ("low", "high")}}):
+            for key in (first, second, first):
+                request = dict(presetId=key, question="hello", conversationId=uid)
+                if uid:
+                    request["conversationUid"] = uid
+                uid = service.turn(SCOPE, request)["conversationId"]
+                chat = self._seal(root, SCOPE, uid)
+        levels = ["low", "high", "low"]
+        self.assertEqual([body["reasoning_effort"] for _, _, body in provider.requests], levels)
+        snapshots = [row["provenance"] for row in conversations.read(SCOPE, chat)["turns"]]
+        self.assertEqual([row["configuredEffort"] for row in snapshots], levels)
+        self.assertEqual([row["transmittedEffort"] for row in snapshots], levels)
+        self.assertTrue(all(row["effectiveEffort"] == "unknown" for row in snapshots))
 
     def test_uid_continuation_moves_to_new_card_and_does_not_revive_old_branch(self):
         root, service, provider, card_a, card_b, conversations = self._service()

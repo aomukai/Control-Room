@@ -1,6 +1,19 @@
-"""Bring up an explicitly mapped loopback model endpoint when a turn needs it."""
+"""Bring up an explicitly mapped model endpoint when a turn needs it.
 
-from http.client import HTTPConnection, HTTPException
+An operator may map a model endpoint URL to a systemd **user** unit in
+``~/.config/control-room/omp-tunnels.json``. When a turn uses that endpoint and
+the endpoint is not answering yet, the mapped unit is started and the endpoint
+is awaited. The endpoint may be anywhere the mapping names — loopback or remote,
+plain ``http`` or ``https`` — because the operator's own mapping is the
+authorization: nothing is started for an endpoint the operator did not list.
+
+The mapping names a systemd user unit, and starting it with ``systemctl --user``
+is the mechanism the mapping configures. That step is only reached when the
+endpoint is not already answering, so an endpoint that is already up (whatever
+its topology) needs no systemd at all.
+"""
+
+from http.client import HTTPConnection, HTTPSConnection, HTTPException
 import json
 import os
 from pathlib import Path
@@ -9,13 +22,17 @@ import subprocess
 import time
 from urllib.parse import urlsplit
 
+UNIT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@-]{0,240}\.service")
+
 
 def mapped_tunnel(config):
-    if config.get("family") != "oh-my-pi" or not config.get("recallLocal"):
+    if config.get("family") != "oh-my-pi":
         return
-    endpoint = config["endpoint"]
+    endpoint = config.get("endpoint")
+    if not isinstance(endpoint, str):
+        return
     url = urlsplit(endpoint)
-    if url.scheme != "http" or url.hostname not in ("127.0.0.1", "localhost", "::1"):
+    if url.scheme not in ("http", "https") or not url.hostname:
         return
     location = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "control-room/omp-tunnels.json"
     try:
@@ -29,7 +46,7 @@ def mapped_tunnel(config):
     unit = mappings.get(endpoint)
     if unit is None:
         return
-    if not isinstance(unit, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.@-]{0,240}\.service", unit):
+    if not isinstance(unit, str) or UNIT.fullmatch(unit) is None:
         raise ValueError("Choose a valid systemd user service for the model tunnel.")
 
     return unit
@@ -44,7 +61,8 @@ def prepare_tunnel(config, cancelled, *, expected_unit=...):
     url = urlsplit(config["endpoint"])
 
     def ready():
-        connection = HTTPConnection(url.hostname, url.port, timeout=1)
+        connection = (HTTPSConnection if url.scheme == "https" else HTTPConnection)(
+            url.hostname, url.port, timeout=1)
         try:
             connection.request("GET", url.path.rstrip("/") + "/models")
             # 401/403 still means the endpoint is up and answering (it just wants

@@ -10,6 +10,7 @@ import time
 import tempfile
 from datetime import datetime, timezone
 from dream_models import propose
+from hooks import env_count
 from memories import InputError
 
 
@@ -40,11 +41,6 @@ class DreamWork:
         if not omp_card(card):
             raise InputError('Select a saved endpoint card for dreaming.')
         endpoint, key = s.openai_providers.agent_snapshot(card['endpoint'])
-        runtime = s.agents.card_runtime(card, required=False)
-        dest = runtime.memory_destination('configured')
-        if (runtime.config.get('endpoint') != endpoint['baseUrl'] or runtime.config.get('model') != card['model']
-                or not dest):
-            raise InputError('Dreaming needs remembered memory access for this card and destination.')
         return endpoint['baseUrl'], key or '', card['model']
 
     def cards(self):
@@ -103,6 +99,9 @@ class DreamWork:
                 # Delivered receipts are not relevance labels: a composite that
                 # returned its own members must never reinforce its group.
                 # Only independently confirmed same-turn co-occurrences count.
+                turns = env_count("CONTROL_ROOM_DREAM_ASSOCIATIVE_TURNS", 128)
+                minimum = env_count("CONTROL_ROOM_DREAM_ASSOCIATION_MIN", 2)
+                max_pairs = env_count("CONTROL_ROOM_DREAM_ASSOCIATION_PAIRS", 512)
                 counts = Counter()
                 confirmed = {}
                 with s.conversations.db(scope) as history:
@@ -111,7 +110,8 @@ class DreamWork:
                                JOIN turns ON turns.id=memory_events.turn
                                WHERE memory_events.kind='confirmed' AND turns.state='complete'
                                  AND memory_events.turn IN (
-                                     SELECT id FROM turns WHERE state='complete' ORDER BY rowid DESC LIMIT 128)"""):
+                                     SELECT id FROM turns WHERE state='complete' ORDER BY rowid DESC LIMIT ?)""",
+                            (turns,)):
                         if interrupted(False):
                             return 'Yielded during evidence scan.'
                         confirmed.setdefault(turn, set()).add(memory)
@@ -125,7 +125,7 @@ class DreamWork:
                         'SELECT id FROM memories WHERE id IN (' + ','.join('?' for _ in members) + ')',
                         members)}
                     counts.update(combinations(sorted(known), 2))
-                report['pairs'] = [[a,b,n] for (a,b),n in counts.most_common(512) if n >= 2]
+                report['pairs'] = [[a,b,n] for (a,b),n in counts.most_common(max_pairs) if n >= minimum]
                 stats.append(f"{len(report['pairs'])} independently confirmed same-turn pairs")
                 if getattr(s.library, 'associations', None) is not None:
                     from memory_associations import ASSOCIATION_HALF_LIFE_DAYS, sync_store
@@ -142,17 +142,21 @@ class DreamWork:
                 else:
                     report['associations'] = None
             if settings['semantic']:
+                candidates = env_count("CONTROL_ROOM_DREAM_SEMANTIC_CANDIDATES", 128)
+                max_chars = env_count("CONTROL_ROOM_DREAM_SEMANTIC_CHARS", 384)
+                max_samples = env_count("CONTROL_ROOM_DREAM_SEMANTIC_SAMPLES", 12)
                 skipped.update(k for group in checked['messageParts'] for k in group)
                 # No arbitrary truncation: skip long entries and multipart source fragments.
-                for row in db.execute('SELECT id FROM memories WHERE id=cluster ORDER BY added_time DESC,id LIMIT 128'):
+                for row in db.execute('SELECT id FROM memories WHERE id=cluster ORDER BY added_time DESC,id LIMIT ?',
+                                      (candidates,)):
                     if row[0] in skipped:
                         continue
                     if interrupted():
                         return 'Yielded before model request.'
                     text = s.library.entry(store, store.recall(row[0]))['text']
-                    if len(text)<=384:
+                    if len(text)<=max_chars:
                         samples[row[0]] = text
-                    if len(samples)==12:
+                    if len(samples)==max_samples:
                         break
         if settings['semantic'] and samples:
             aliases = {f'm{i}': key for i,key in enumerate(samples)}
