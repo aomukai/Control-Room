@@ -496,5 +496,29 @@ class RegistryHost(TestCase):
         service.turn.assert_not_called()
 
 
+class DiscoveryFamilyTest(TestCase):
+    """Oh My Pi's entry points declare their family, so the adapter is never
+    mistaken for a generic ACP agent just because its command is node."""
+
+    def test_every_omp_entry_point_declares_its_family(self):
+        from runtime_discovery import discovered
+        executable = {"omp": Path("/usr/bin/omp"), "omp-acp": Path("/usr/bin/omp-acp"), "opencode": None}
+        adapter = {"command": "/usr/bin/node", "args": ["/runtime/omp-acp/index.js"], "mounts": [], "env": {}}
+        with patch("runtime_discovery.executable", side_effect=executable.get), \
+                patch("runtime_discovery._binary", return_value=True), \
+                patch("runtime_discovery._omp_adapter", return_value=adapter):
+            rows = {key: values for key, _, values in discovered()}
+        self.assertEqual(rows["oh-my-pi"]["family"], "oh-my-pi")
+        self.assertEqual(rows["omp-acp"]["family"], "oh-my-pi")
+
+    def test_an_omp_family_is_classified_by_family_not_by_its_command(self):
+        runtime = ACPRuntime.__new__(ACPRuntime)
+        runtime.config = {"id": "omp-acp", "name": "Oh My Pi ACP adapter", "command": "/usr/bin/node",
+                          "args": ["/runtime/omp-acp/index.js"], "family": "oh-my-pi"}
+        self.assertTrue(runtime._uses_omp_memory_skill())
+        runtime.config = {"id": "opencode", "name": "OpenCode", "command": "/usr/bin/opencode", "args": ["acp"]}
+        self.assertFalse(runtime._uses_omp_memory_skill())
+
+
 if __name__ == "__main__":
     unittest.main()

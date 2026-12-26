@@ -23,12 +23,13 @@ from pathlib import Path
 from agent_sandbox import NativeLaunch, native_allowed, sandbox_command, session_environment
 from yolo import read_settings, yolo_enabled
 from assistant_provider import _split_inline_images, loopback_base_url, memory_excerpts
-from memories import MAX_MESSAGE_BYTES, checked_path, clean_text
+from memories import MAX_MESSAGE_BYTES, InputError, checked_path, clean_text
 from chatgpt_auth import APP_NAME
 from core_presets import identity_anchor
 import agent_stderr
 import notifications
 import workshops
+from zvec_grep import mcp_server
 
 # Desktop notification titles, one per fact the operator has to act on. The
 # turn's own words make the body (see Runtime._notify_*).
@@ -49,6 +50,7 @@ def summary_line(text, limit=200):
 
 
 TERMINAL = {"completed", "failed", "cancelled"}
+MAX_STEERS = 16
 # A turn's profile is resolved by the host, never chosen by the agent. ``ide`` is
 # the workspace agent: execution follows the turn's own granted workspace. A
 # ``conversation`` (the Mercury runtime) has no execution capability of its own —
@@ -756,6 +758,12 @@ class Runtime:
                 "-c", "mcp_servers.mind_memory.required=true",
                 "-c", 'mcp_servers.mind_memory.default_tools_approval_mode="approve"',
             ]
+        zvec = mcp_server()
+        if zvec is not None and session.path:
+            args += [
+                "-c", f"mcp_servers.zvec_grep.url={json.dumps(zvec['url'])}",
+                "-c", 'mcp_servers.zvec_grep.default_tools_approval_mode="approve"',
+            ]
         if session.provider == "chatgpt-plan":
             from plan_proxy import PlanProxy
 
@@ -1442,7 +1450,9 @@ class Runtime:
                 ready = bool(self._sealed_checkpoint(session, workspace, read=False))
                 return {"ready": ready, "continuationOwner": "caller",
                         "continuation": self._continuation_state(session)}
-            if resume and session.continuation in ("waiting", "starting"):
+            # Once starting, the successor may already be the newest durable
+            # turn. Rechecking the predecessor's seal would report superseded.
+            if session.continuation == "starting" or (resume and session.continuation == "waiting"):
                 # The host is already on it: report, never start a second turn.
                 return {"ready": True, "continuationOwner": session.continuation_owner,
                         "continuation": self._continuation_state(session)}
@@ -1693,6 +1703,8 @@ class Runtime:
                 "events": items,
                 "cursor": session.cursor,
                 "status": session.status,
+                "rolloverEnabled": session.rollover_enabled,
+                "continuation": self._continuation_state(session),
                 "executionMode": "native" if session.native else "confined",
                 "truncated": bool(items and items[0]["cursor"] != after + 1),
             }
@@ -1738,9 +1750,33 @@ class Runtime:
     def steer(self, mycelium_id, session_id, message) -> dict:
         """Inject a message into the running turn at its next step.
 
-        Runtimes without mid-turn steering reject this, so callers fall back to
-        queueing a follow-up for the next turn."""
-        raise RuntimeError("This runtime does not support mid-turn steering.")
+        Codex accepts ``turn/steer`` for the active turn; its reply, carrying
+        the turn id, is the delivery proof. The caller is told only that the
+        message was queued. Rejected when the turn is not live, so callers fall
+        back to queueing a follow-up for the next turn."""
+        text = clean_text(message, label="Message", max_bytes=MAX_MESSAGE_BYTES, strip=False)
+        if not text.strip():
+            raise InputError("Enter a message.")
+        with self._lock:
+            session = self._get(mycelium_id, session_id)
+            if session.status in TERMINAL or not session.started_turn or session.ripcord_payload:
+                raise InputError("That turn is no longer running.")
+            if len(session.steers) >= MAX_STEERS:
+                raise InputError("Too many steering messages are waiting.")
+            session.steers.append(text)
+            status, pending = session.status, len(session.steers)
+            conversation, turn = session.conversation, session.id
+            offset = len(session.capture_answer() or "")
+        # Record the steer (with the answer position it landed at) against the
+        # running turn, so it survives a reattach and renders in place.
+        # Best-effort: the live steer still reaches the model if the write fails.
+        if self._conversations is not None:
+            try:
+                self._conversations.record_steer(mycelium_id, conversation, turn, text, offset=offset)
+            except (KeyError, OSError, RuntimeError, ValueError, sqlite3.Error):
+                pass
+        self._record_lifecycle(session, "steer.accepted", state="accepted", detail={"pending": pending})
+        return {"status": status, "pending": pending}
 
     def request_ripcord(self, mycelium_id, session_id):
         with self._lock:
@@ -2499,6 +2535,13 @@ class Runtime:
                     session.ripcord_sent = server.request("turn/steer", {
                         "threadId": session.thread_id, "expectedTurnId": session.turn_id,
                         "input": [{"type": "text", "text": REQUEST}]})
+                while session.steers:
+                    text = session.steers.popleft()
+                    rpc = server.request("turn/steer", {
+                        "threadId": session.thread_id, "expectedTurnId": session.turn_id,
+                        "input": [{"type": "text", "text": text}]})
+                    session.steer_requests[rpc] = text
+                    session.emit("steer", text=text, status="sent")
                 interrupt = (session.status == "cancelling" or session.ripcord_payload) and interrupt_id is None
             if interrupt:
                 interrupt_id = server.request("turn/interrupt", {"threadId": session.thread_id, "turnId": session.turn_id})
@@ -2556,6 +2599,15 @@ class Runtime:
                         session.ripcord_requested = False
                         session.ripcord_sent = None
                         session.emit("rollover", stage="failed")
+                    return
+                if type(rpc) is int and rpc in session.steer_requests:
+                    text = session.steer_requests.pop(rpc)
+                    result = message.get("result")
+                    delivered = ("error" not in message and isinstance(result, dict)
+                                 and result.get("turnId") == session.turn_id)
+                    session.emit("steer", text=text, status="injected" if delivered else "failed")
+                    self._record_lifecycle(session, "steer.delivered" if delivered else "steer.failed",
+                                           state="injected" if delivered else "failed")
                     return
                 if type(rpc) is int and rpc in session.timeout_requests:
                     session.timeout_requests.pop(rpc, None)

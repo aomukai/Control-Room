@@ -219,8 +219,10 @@ for line in sys.stdin:
         auth.write_text("fixture")
         self.session.recall_server = Mock(url="http://127.0.0.1/fixture")
         self.session.rollover_enabled = True
+        zvec = {"type": "http", "name": "zvec_grep", "url": "http://127.0.0.1:7999/mcp", "headers": []}
         with patch.object(Path, "home", return_value=home), patch.object(self.agent, "_provider_settings",
-                                                                        return_value=("", "", "")):
+                                                                        return_value=("", "", "")), \
+                patch("native_runtime.mcp_server", return_value=zvec):
             server = self.agent._launch(self.session, "/bin/true")
         codex = self.data / "native-profiles/chat/.codex"
         try:
@@ -228,6 +230,8 @@ for line in sys.stdin:
             for skill in ("mind-memory", "ripcord"):
                 self.assertIn("CONTROL_ROOM_HELPERS", (codex / f"skills/{skill}/SKILL.md").read_text())
             self.assertIn(f'projects."{self.ws}".trust_level="untrusted"', server.process.args)
+            # The hybrid code-search server reaches Codex whenever its daemon answers.
+            self.assertIn(f"mcp_servers.zvec_grep.url={json.dumps(zvec['url'])}", server.process.args)
             self.assertEqual(server.process.args[0], str(Path("/bin/true").resolve()))
         finally:
             server.close()

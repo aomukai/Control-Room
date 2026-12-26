@@ -114,9 +114,15 @@ def _omp_adapter(path, omp):
 def discovered():
     omp, adapter, opencode = (executable(name) for name in ("omp", "omp-acp", "opencode"))
     if omp:
-        yield "oh-my-pi", "Oh My Pi", {"command": str(omp), "args": ["acp"]} if _binary(omp) else None
+        yield "oh-my-pi", "Oh My Pi", (
+            {"command": str(omp), "args": ["acp"], "family": "oh-my-pi"} if _binary(omp) else None)
     if adapter:
-        yield "omp-acp", "Oh My Pi ACP adapter", _omp_adapter(adapter, omp)
+        values = _omp_adapter(adapter, omp)
+        if values is not None:
+            # The adapter runs the mounted omp binary; its command is node, so
+            # the OMP identity has to be declared rather than inferred from args.
+            values["family"] = "oh-my-pi"
+        yield "omp-acp", "Oh My Pi ACP adapter", values
     if opencode:
         binary = _opencode_binary(opencode)
         yield "opencode", "OpenCode", {"command": str(binary), "args": ["acp"]} if binary else None

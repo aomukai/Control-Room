@@ -381,11 +381,73 @@ class SteerLifecycleTest(Base):
         failed = [event for event in self.events() if event["kind"] == "steer.failed"][0]
         self.assertEqual(failed["state"], "rejected")  # the agent's word, verbatim
 
-    def test_a_native_runtime_cannot_steer_so_it_never_logs_one(self):
+    def test_a_native_turn_that_is_not_live_refuses_a_steer_without_logging_one(self):
         native = Runtime(self.tmp.name, conversations=self.store)
-        with self.assertRaises(RuntimeError):
-            native.steer(self.scope, self.session_.id, "nudge")
+        session = _Session(self.turn_id, self.scope, "ws", self.workspace_path, self.chat, None)
+        session.started_turn, session.status = True, "completed"
+        native._sessions[session.id] = session
+        with self.assertRaises(InputError):
+            native.steer(self.scope, session.id, "nudge")
         self.assertEqual(self.kinds(), [])
+
+
+class NativeSteerTest(Base):
+    """A native (Codex) turn accepts an operator steer, sends it as its own
+    ``turn/steer``, and records only the delivery the runtime confirmed.
+
+    The queue is drained by the real ``Runtime._follow``; the app-server is the
+    fake underneath it, so the reply branch that turns a confirmation into a
+    delivered fact is exercised, not mocked."""
+
+    turn_id = "5" * 32
+
+    class Server:
+        """One steer request, and the reply the runtime reads back for it."""
+
+        def __init__(self, session, reply):
+            self.session = session
+            self.reply = reply
+            self.sent, self.pending, self.next_id = [], [], 0
+
+        def request(self, method, params):
+            assert method == "turn/steer", method
+            self.next_id += 1
+            self.pending.append(self.reply(self.next_id, self.session))
+            return self.next_id
+
+        def receive(self):
+            if self.pending:
+                return self.pending.pop(0)
+            self.session.final_status = "completed"  # end the follow loop after delivery
+            return None
+
+        def send(self, message):
+            self.sent.append(message)
+
+    def steer(self, reply):
+        runtime = Runtime(self.tmp.name, conversations=self.store)
+        session = _Session(self.turn_id, self.scope, "ws", self.workspace_path, self.chat, None)
+        session.started_turn, session.status = True, "running"
+        session.thread_id, session.turn_id = "thread-1", self.turn_id
+        runtime._sessions[session.id] = session
+        self.store.seed(self.chat, session.id)
+        accepted = runtime.steer(self.scope, session.id, "also check the risk section")
+        server = self.Server(session, reply)
+        runtime._follow(session, server, lambda message: runtime._dispatch(session, server, message))
+        return accepted, session
+
+    def test_the_confirmed_steer_is_recorded_as_delivered(self):
+        accepted, session = self.steer(lambda rpc, s: {"id": rpc, "result": {"turnId": s.turn_id}})
+        self.assertEqual(accepted, {"status": "running", "pending": 1})
+        self.assertEqual([event["status"] for event in session.events if event["type"] == "steer"],
+                         ["sent", "injected"])
+        self.assertEqual(self.kinds(), ["steer.accepted", "steer.delivered"])
+
+    def test_a_reply_naming_another_turn_is_not_a_delivery(self):
+        _, session = self.steer(lambda rpc, s: {"id": rpc, "result": {"turnId": "some-other-turn"}})
+        self.assertEqual([event["status"] for event in session.events if event["type"] == "steer"],
+                         ["sent", "failed"])
+        self.assertEqual(self.kinds(), ["steer.accepted", "steer.failed"])
 
 
 class LifecycleRouteTest(unittest.TestCase):

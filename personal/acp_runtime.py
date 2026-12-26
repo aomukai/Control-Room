@@ -6,7 +6,6 @@ import os
 import sys
 import re
 import shutil
-import socket
 import sqlite3
 import stat
 import time
@@ -25,6 +24,7 @@ from assistant_provider import _split_inline_images, MAX_INLINE_IMAGE_BASE64
 from memories import InputError, checked_path, clean_text, MAX_MESSAGE_BYTES
 from omp_catalog import OmpCatalog
 from omp_tunnel import prepare_tunnel
+from zvec_grep import mcp_server as _zvec_grep_mcp
 from native_runtime import (Runtime, _AppServer, DISPLAY_MESSAGE_CHARS, MAX_EVENTS, TURN_TIMEOUT,
                             TIMEOUT_EXTENSION, MAX_TIMEOUT_RECOVERIES, TIME_WARNING_SECONDS,
                             TIME_FINAL_WARNING_SECONDS, timeout_warning, time_warning,
@@ -108,30 +108,6 @@ def _tool_detail(update):
     elif isinstance(raw, str) and raw.strip():
         parts.append(raw.strip()[:800])
     return "\n".join(parts)[:1600]
-
-
-def _zvec_grep_mcp():
-    """The zvec-grep hybrid code-search MCP server, if its host daemon is running.
-
-    zg (ripgrep + BM25 + vector search) runs as a shared loopback daemon. The
-    sandbox shares the host network (bwrap ``--share-net``), so the agent reaches
-    it over HTTP — the same transport as ``mind_memory``. The server is only
-    advertised when the daemon actually answers a TCP connect, so a stopped
-    daemon never breaks session setup.
-    """
-    host = os.environ.get("CONTROL_ROOM_ZVEC_GREP_HOST", "127.0.0.1")
-    try:
-        port = int(os.environ.get("CONTROL_ROOM_ZVEC_GREP_PORT", "7999"))
-    except ValueError:
-        return None
-    if not (0 < port < 65536) or shutil.which("zg") is None:
-        return None
-    try:
-        with socket.create_connection((host, port), timeout=0.25):
-            pass
-    except OSError:
-        return None
-    return {"type": "http", "name": "zvec_grep", "url": f"http://{host}:{port}/mcp", "headers": []}
 
 
 def _task_items(raw):
@@ -738,7 +714,11 @@ class ACPRuntime(Runtime):
         return "", "", ""
 
     def _uses_omp_memory_skill(self):
-        return (self.config["id"] == "oh-my-pi" or self.config.get("family") == "oh-my-pi") and self.config["args"][:1] == ["acp"]
+        # Every Oh My Pi entry point — the omp binary, the npm ACP adapter, a
+        # catalog entry or a workspace card — exposes memory through native
+        # skills. The adapter's command is node, so its OMP identity must come
+        # from the family marker, never from the argument list.
+        return self.config.get("family") == "oh-my-pi" or self.config["id"] == "oh-my-pi"
 
     def _omp_binary(self):
         for source, target in self.config["mounts"]:
@@ -1023,12 +1003,16 @@ class ACPRuntime(Runtime):
                     if method == "session/update" and session.started_turn and params.get("sessionId") == session.thread_id:
                         update = params.get("update") or {}
                         self._update(session, update)
+                        # Any runtime that advertises steering and reports usage can
+                        # be offered a checkpoint tier. OMP needs its JSONL meter
+                        # (built below) because ACP emits usage only at agent_end;
+                        # other ACP agents report usage_update themselves.
                         if (update.get("sessionUpdate") == "usage_update" and session.status == "running"
                                 and not session.closing and getattr(session, "rollover_enabled", False)
                                 and (session.workspace and session.path
                                      or session.profile == CONVERSATION_PROFILE)
                                 and self._approval_supported
-                                and session.steering_supported and self._uses_omp_memory_skill()):
+                                and session.steering_supported):
                             used, size = update.get("used"), update.get("size")
                             level = rollover.tier(used, size)
                             if level > offered_tier and not session.ripcord_payload:
@@ -1592,7 +1576,7 @@ class AgentRuntimes:
         self._load_omp_catalog()
         self._refresh()
 
-    def _prepare(self, row, *, required=True, mounts=(), env=None):
+    def _prepare(self, row, *, required=True, mounts=(), env=None, family=None):
         fields = {"id", "name", "command", "args", "settings", "modelBinding"}
         if not isinstance(row, dict) or set(row) - fields:
             raise ValueError("Invalid agent runtime configuration.")
@@ -1623,9 +1607,12 @@ class AgentRuntimes:
         resolved = str(program) if program else None
         # Preserve the original executable alias in existing configured chat bindings.
         binding_command = shutil.which(command) if program else None
-        return {"id": key, "name": name, "command": resolved, "args": args, "settings": settings,
-                "env": env or {}, "mounts": mounts,
-                "binding": [binding_command, args, row.get("modelBinding", files)]}
+        config = {"id": key, "name": name, "command": resolved, "args": args, "settings": settings,
+                  "env": env or {}, "mounts": mounts,
+                  "binding": [binding_command, args, row.get("modelBinding", files)]}
+        if family is not None:
+            config["family"] = family
+        return config
 
     def _agent_runtime(self, config):
         """One ACP runtime that reports saved checkpoints back to this registry."""
@@ -1673,7 +1660,8 @@ class AgentRuntimes:
             config = None
             if values:
                 row = {"id": key, "name": name, "command": values["command"], "args": values["args"]}
-                config = self._prepare(row, required=False, mounts=values.get("mounts", ()), env=values.get("env"))
+                config = self._prepare(row, required=False, mounts=values.get("mounts", ()),
+                                       env=values.get("env"), family=values.get("family"))
                 if config["mounts"]:
                     config["binding"].append([[str(source), target] for source, target in config["mounts"]])
             self._set_entry(key, name, "discovered", config)

@@ -103,9 +103,17 @@ class AdaptiveTest(unittest.TestCase):
         self.assertEqual(len(self.turn([80, 25, 51])[0]), 1)
 
     def test_ineligible(self):
-        for options in ({'enabled': False}, {'steering': False}, {'workbench': True}, {'omp': False}):
+        for options in ({'enabled': False}, {'steering': False}, {'workbench': True}):
             self.assertEqual(self.turn([90], **options), ([], []))
         self.assertEqual(self.turn([None, True, '90', -1, 24]), ([], []))
+
+    def test_other_steering_agent_gets_tiers(self):
+        # The ladder is offered for any ACP agent that advertises steering and
+        # reports usage, not only for Oh My Pi.
+        prompts, offers = self.turn([90], omp=False)
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(offers, [('offered', 90, 100)])
+        self.assertIn('No more ordinary actions', prompts[0])
 
     def test_no_ack_no_eligibility(self):
         for ack in ({'error': {}}, {'result': {}}, {'result': {'outcome': 'failed'}}):
