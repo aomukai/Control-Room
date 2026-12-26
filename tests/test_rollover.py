@@ -248,6 +248,7 @@ class HostContinuationTest(unittest.TestCase):
         runtime._runtime_name = 'Oh My Pi'
         runtime._plan = None
         runtime.hooks = HookBus()
+        runtime.notifier = None
         runtime.workbench = None
         runtime.config = {'id': 'card', 'name': 'Oh My Pi', 'command': '/bin/true',
                           'binding': ['omp', ['acp'], None], 'settings': []}
@@ -264,7 +265,7 @@ class HostContinuationTest(unittest.TestCase):
         predecessor.continuation = continuation
         predecessor.resume = {
             'runtime_id': 'card', 'provider': 'configured', 'model': None, 'effort': None,
-            'identity': self.identity, 'core_preset': None, 'memory_grant': None,
+            'identity': self.identity, 'core_preset': None,
             'continuation_owner': 'host',
         }
         runtime._sessions[self.TURN] = predecessor

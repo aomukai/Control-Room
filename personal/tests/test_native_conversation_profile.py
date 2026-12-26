@@ -578,7 +578,7 @@ class ConversationWorkspaceCapabilityTest(RuntimeConversations):
 class _Capture:
     """A connection that records its launch argv instead of spawning a child."""
 
-    def __init__(self, argv, env):
+    def __init__(self, argv, env, *, native=None, stderr_path=None):
         self.argv, self.env = argv, env
 
 

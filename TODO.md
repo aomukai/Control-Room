@@ -217,16 +217,26 @@ development, VM qualification, filesystem cleanup.
    `origin/stable` and `origin/main`; Mercury's note ships from its `main`. No `TMPDIR`
    change — the sandbox's own `TMPDIR` stays put, so the workshop reaches the mind
    through the bootstrap note only.
+5. **Windows CI: release `personal-host.lock` before test teardown.** Every Windows
+   CI run fails with `PermissionError: [WinError 32]` during `TemporaryDirectory`
+   cleanup of `personal-host.lock` (~60 tests across `test_core_registry`,
+   `test_pending_decisions`, `test_delegation`, `test_memory_access`,
+   `test_simple_chat`, `test_dream_recall`, `test_workspace_card_routes`,
+   `test_reasoning_effort`, `test_memory_outcomes`, `test_agent_sandbox`,
+   `test_workspaces`). `personal/storage_authority.py` `Authority` holds
+   `self.handle` open and closes it only through a `weakref.finalize` on GC;
+   Linux unlinks open files silently, so it is invisible there. Investigate
+   separately; not reproducible on Linux.
 
 ## Deferred decisions
 
-5. **Mercury: keep the Hermes fork or rewrite.** Needs the size of the
+6. **Mercury: keep the Hermes fork or rewrite.** Needs the size of the
    memory-coupling surface versus the value of the Hermes bridges, plus a decision
    on where Mercury is pinned and released.
-6. **Mercury cleanup.** Retire `/home/aomukai/.hermes`, archive any unique legacy
+7. **Mercury cleanup.** Retire `/home/aomukai/.hermes`, archive any unique legacy
    state, and reclaim per-profile toolchains.
 
-7. **Remove the temporary agent-stderr diagnostics.** `personal/agent_stderr.py` plus the
+8. **Remove the temporary agent-stderr diagnostics.** `personal/agent_stderr.py` plus the
    `_AppServer` `stderr_path` wiring drain every launched agent's stderr into
    `<data_root>/agent-logs/<runtime>/<conversation>/` (24 h age pruning at each capture,
    2 MiB per-file cap) and append the launch's exit status when the process dies. Remove
