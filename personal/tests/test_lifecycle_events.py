@@ -15,6 +15,7 @@ import threading
 import unittest
 import uuid
 from contextlib import contextmanager
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
@@ -151,6 +152,10 @@ class LifecycleLogTest(Base):
             turn.remember_message("answer", "the reply")  # the agent's captured answer
         for key, value in fields.items():
             setattr(turn, key, value)
+        if turn.ripcord_payload is not None:
+            # A real acceptance records the handover's own digest. Without it the
+            # turn has no bounded continuation snapshot and cannot be re-adopted.
+            turn.ripcord_digest = sha256(turn.ripcord_payload.encode()).hexdigest()
         self.runtime._sessions[turn.id] = turn
         return turn
 
@@ -275,20 +280,22 @@ class LifecycleLogTest(Base):
         self.assertNotIn("continuation.started", self.kinds())
         self.assertEqual(self.started, [])
 
-    def test_a_pending_continuation_left_by_a_restart_records_the_restart(self):
+    def test_a_pending_continuation_left_by_a_restart_stays_re_adoptable(self):
+        """A restart is not a failure. The sealed checkpoint is still durable and
+        the snapshot written with the row is enough to continue it, so the read
+        path leaves it pending for a fresh host to re-adopt."""
         self.store.seed(self.chat, self.turn_session.id)
         self.finish(self.turn_session, arm=False)
         self.assertEqual(self.turn(self.turn_session.id)["continuation"]["state"], "pending")
         self.store.recovered_scope = None  # a restart: no waiter survived
         recovered = self.turn(self.turn_session.id)
-        self.assertEqual(recovered["continuation"]["state"], "failed")
-        failed = [event for event in self.events() if event["kind"] == "continuation.failed"]
-        self.assertEqual(len(failed), 1)
-        self.assertEqual(failed[0]["turnId"], self.turn_session.id)
-        self.assertEqual(failed[0]["detail"],
-                         {"reason": "The host restarted before the continuation started.",
-                          "restart": True})
-        self.assertTrue(recovered["terminal"])
+        self.assertEqual(recovered["continuation"]["state"], "pending")
+        self.assertNotIn("continuation.failed", self.kinds())
+        self.assertEqual(self.started, [])
+        # The row still carries the bounded snapshot a fresh host rebuilds from.
+        pending = self.store.pending_continuations(self.scope)
+        self.assertEqual([entry["turnId"] for entry in pending], [self.turn_session.id])
+        self.assertEqual(pending[0]["snapshot"]["digest"], self.turn_session.ripcord_digest)
 
 
 class SteerLifecycleTest(Base):

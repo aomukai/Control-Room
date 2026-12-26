@@ -1640,6 +1640,11 @@ def main():
             server.pairing = Pairing.start(library.root, server.server_port)
         except (OSError, sqlite3.Error, ValueError, RuntimeError) as error:
             parser.exit(1, f"Startup failed. {error}\n")
+        # A restart leaves any checkpoint it sealed with its continuation still
+        # pending. Re-adopt them before the host serves, so a rollover continues
+        # with no operator action; best effort, so one turn that cannot be
+        # rebuilt stays pending rather than blocking startup.
+        server.agents.adopt_pending()
         server.library = library
         server.workspaces = workspaces
         server.conversation_route = conversation_route

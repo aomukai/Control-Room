@@ -271,6 +271,10 @@ def migrate_conversations(db):
         "continued_into": "TEXT",
         "continuation_owner": "TEXT",
         "continuation_error": "TEXT",
+        # The bounded snapshot the host needs to rebuild and continue this turn
+        # after a restart (see native_runtime._continuation_snapshot). Written
+        # with the pending continuation and never cleared by a later resolution.
+        "continuation_snapshot": "TEXT",
         # The turn this one continues (a rollover or an answered decision). The
         # chain is structural, so a reader never has to infer it from prose.
         "predecessor": "TEXT",
@@ -404,17 +408,12 @@ class Conversations:
                     self.complete_provenance(db, turn["id"])
                     if turn["capture"]:
                         self.queue(db, turn["chat"], turn["id"], turn["question"], turn["answer"], activity)
-                # A continuation recorded as pending has no waiter after a
-                # restart. Resolve it to a non-pending state so no reader is
-                # left waiting on a continuation that cannot start.
-                reason = "The host restarted before the continuation started."
-                for turn in db.execute("SELECT id, chat FROM turns WHERE continuation='pending'").fetchall():
-                    db.execute("UPDATE turns SET continuation='failed', continuation_error=? WHERE id=?",
-                               (reason, turn["id"]))
-                    # Same transaction as the resolution: the log can never show
-                    # a failed continuation that no event explains.
-                    self._insert_lifecycle(db, scope, turn["chat"], turn["id"], "continuation.failed",
-                                           state="failed", detail={"reason": reason, "restart": True})
+                # A continuation recorded as pending is not resolved here. Its
+                # sealed checkpoint is still durable, and the bounded snapshot
+                # written with it is enough to re-adopt and continue the turn
+                # after a restart (see pending_continuations and
+                # AgentRuntimes.adopt_pending). A restart is never itself a
+                # failure, so no continuation.failed event is fabricated for it.
                 # A decision claimed for answering has no answer after a restart:
                 # the start it belonged to cannot be recovered, so it resolves
                 # like any other continuation with no successor. A decision still
@@ -1216,7 +1215,8 @@ class Conversations:
         return len(steers)
 
     def finish_native(self, scope, conversation_id, turn_id, state, answer=None, *, activity=None,
-                      error=None, observed=None, capture=None, delegations=None, continuation=None):
+                      error=None, observed=None, capture=None, delegations=None, continuation=None,
+                      continuation_snapshot=None):
         if state not in TERMINAL_TURN_STATES:
             raise InputError("Invalid final turn state.")
         if continuation not in (None, "pending"):
@@ -1231,8 +1231,12 @@ class Conversations:
             # A pending continuation is written with the terminal state in the
             # same transaction, so a reader that sees this turn finished also
             # sees, in one read, that its continuation is still to run.
-            db.execute("UPDATE turns SET state=?,answer=?,error=?,continuation=? WHERE id=?",
-                       (state, answer, transcript_text(error, 2000), continuation, turn_id))
+            # COALESCE, not overwrite: a later resolution (started/failed) may
+            # never erase the snapshot a pending continuation was adopted from.
+            db.execute("UPDATE turns SET state=?,answer=?,error=?,continuation=?,"
+                       "continuation_snapshot=COALESCE(?,continuation_snapshot) WHERE id=?",
+                       (state, answer, transcript_text(error, 2000), continuation,
+                        self._continuation_snapshot(continuation_snapshot), turn_id))
             db.execute("UPDATE native_details SET activity=? WHERE turn=?", (activity, turn_id))
             self._note_used(db, turn_id, answer)
             actual: dict = {key: value for key, value in (observed or {}).items()
@@ -1256,12 +1260,15 @@ class Conversations:
                     self.memory_processing.enqueue(db, turn_id)
         self.wake.set()
 
-    def set_continuation(self, scope, conversation_id, turn_id, state, *, session_id=None, error=None):
+    def set_continuation(self, scope, conversation_id, turn_id, state, *, session_id=None, error=None,
+                         snapshot=None):
         """Persist one turn's host-owned continuation state and its successor.
 
         Idempotent and additive: the same state may be recorded again, and a
-        successor id once recorded is never cleared by a later failure. Only the
-        host writes this; ``read`` exposes it per turn as ``continuation``."""
+        successor id once recorded is never cleared by a later failure. A
+        bounded ``snapshot`` once written is never cleared either: it is what a
+        restart rebuilds the pending continuation from. Only the host writes
+        this; ``read`` exposes it per turn as ``continuation``."""
         if state not in (None, "pending", "started", "failed", "awaiting_decision"):
             raise InputError("Invalid continuation state.")
         if session_id is not None and not isinstance(session_id, str):
@@ -1270,8 +1277,10 @@ class Conversations:
             db.execute("BEGIN IMMEDIATE")
             self.native_turn(db, conversation_id, turn_id)
             db.execute("UPDATE turns SET continuation=?, continued_into=COALESCE(?,continued_into), "
-                       "continuation_error=? WHERE id=?",
-                       (state, session_id, transcript_text(error, 2000), turn_id))
+                       "continuation_error=?, continuation_snapshot=COALESCE(?,continuation_snapshot) "
+                       "WHERE id=?",
+                       (state, session_id, transcript_text(error, 2000),
+                        self._continuation_snapshot(snapshot), turn_id))
 
     def record_decision(self, scope, conversation, turn, question, *, continuation=None):
         """Record the host-owned decision one paused checkpoint waits on.
@@ -1349,6 +1358,30 @@ class Conversations:
         except (TypeError, ValueError):
             return None
         return snapshot if isinstance(snapshot, dict) else None
+
+    def pending_continuations(self, scope):
+        """Every host-owned continuation a restart must re-adopt, oldest first.
+
+        A turn whose continuation is still ``pending`` and whose bounded
+        snapshot was recorded is one the host still owes a successor for, and
+        the snapshot alone is enough to rebuild and continue it. A caller-owned
+        continuation appears nowhere here: its caller starts it, never the
+        host. A snapshot that no longer parses is skipped rather than guessed
+        at, so a reader is never handed a continuation it cannot replay."""
+        with self.db(scope) as db:
+            rows = db.execute(
+                "SELECT id, chat, continuation_snapshot FROM turns "
+                "WHERE continuation='pending' AND COALESCE(continuation_owner,'host') != 'caller' "
+                "AND continuation_snapshot IS NOT NULL ORDER BY rowid").fetchall()
+        found = []
+        for row in rows:
+            try:
+                snapshot = json.loads(row["continuation_snapshot"])
+            except (TypeError, ValueError):
+                continue
+            if isinstance(snapshot, dict):
+                found.append({"turnId": row["id"], "conversationId": row["chat"], "snapshot": snapshot})
+        return found
 
     def recoverable_decision(self, scope, conversation):
         """The conversation's still-pending decision the host can rebuild, or None.

@@ -18,6 +18,7 @@ import threading
 import unittest
 import uuid
 from contextlib import closing, contextmanager
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -255,6 +256,10 @@ class RuntimeBase(Base):
             turn.remember_message("answer", "the reply")  # the agent's captured answer
         for key, value in fields.items():
             setattr(turn, key, value)
+        if turn.ripcord_payload is not None:
+            # A real acceptance records the handover's own digest. Without it the
+            # turn has no bounded continuation snapshot and cannot be re-adopted.
+            turn.ripcord_digest = sha256(turn.ripcord_payload.encode()).hexdigest()
         self.runtime._sessions[turn.id] = turn
         return turn
 
@@ -678,6 +683,34 @@ class HeadlessCardRestartTest(unittest.TestCase):
         return SimpleNamespace(card=card, runtime_id=runtime_id, agent=agent, turn=turn,
                                chat=result["conversationId"], decision=decision)
 
+    def adoptable_turn(self):
+        """A real card turn that checkpointed without a question: no process, a
+        real conversation row, and the continuation armed pending with its
+        bounded snapshot — what a restart must re-adopt on its own."""
+        card = self.card()
+        data = {key: card[key] for key in ("runtimeId", "provider", "model", "effort")}
+        data.update(presetId=card["id"], workspaceId="project")
+        router = Handler.__new__(Handler)
+        router.server = SimpleNamespace(library=self.library, presets=self.cards, agents=self.registry)
+        runtime_id, config = router.native_configuration(self.scope, data)
+        result = self.registry.start(runtime_id, self.scope, "project", self.path, None, "test", [],
+                                     rollover=True, **config)
+        agent = self.registry.for_turn(self.scope, result["sessionId"])
+        turn = agent._sessions[result["sessionId"]]
+        turn.worker.join(5)
+        turn.started_turn, turn.recall_enabled = True, True
+        turn.set_status("running")
+        agent._accept_ripcord(turn, {"objective": "ship the re-adopted continuation",
+                                     "verified": "the registry rebuilds the card",
+                                     "next_action": "continue without a prompt"})
+        agent._finish_capture(turn, "completed")
+        with agent._lock:
+            turn.set_status("completed")
+        self.assertEqual(self.turn_row(result["conversationId"], turn.id)["continuation"]["state"],
+                         "pending")
+        return SimpleNamespace(card=card, runtime_id=runtime_id, agent=agent, turn=turn,
+                               chat=result["conversationId"])
+
     def snapshot(self, turn):
         return self.chats.decision_snapshot(self.scope, turn)
 
@@ -733,6 +766,40 @@ class HeadlessCardRestartTest(unittest.TestCase):
         self.assertEqual(fresh.started, [(paused.runtime_id, successor)])
         self.assertEqual(len(self.chats.read(self.scope, paused.chat)["turns"]), 2)
         self.assertEqual(self.kinds().count("decision.answered"), 1)
+
+    def test_a_restart_re_adopts_a_pending_continuation_without_a_prompt(self):
+        """A checkpoint left pending by a restart is continued by the registry
+        itself: the recorded card runtime re-verifies the seal and starts its one
+        successor, with no decision recorded and no operator reply."""
+        from time import monotonic, sleep
+        armed = self.adoptable_turn()
+        predecessor = armed.turn.id
+        self.registry.close()
+        fresh = self.registry = self.restarted()
+        self.assertIsNone(fresh.owns(self.scope, predecessor))
+
+        fresh.adopt_pending()
+        end = monotonic() + 5
+        while monotonic() < end:
+            if self.turn_row(armed.chat, predecessor)["continuation"]["state"] == "started":
+                break
+            sleep(.02)
+        recorded = self.turn_row(armed.chat, predecessor)
+        self.assertEqual(recorded["continuation"]["state"], "started")
+        successor = recorded["continuation"]["sessionId"]
+        # The successor belongs to the recorded card runtime, and only it ran.
+        self.assertEqual(fresh.started, [(armed.runtime_id, successor)])
+        restored = fresh.card_items[armed.runtime_id]
+        self.assertEqual(restored._sessions[successor].resume["runtime_id"], armed.runtime_id)
+        self.assertEqual(self.turn_row(armed.chat, successor)["question"], CONTINUATION_QUESTION)
+        # The sealed checkpoint was re-verified by its digest before the start,
+        # no decision was involved, and no continuation was reported failed.
+        self.assertIn((predecessor, False, armed.turn.ripcord_digest), fresh.verified)
+        self.assertIsNone(self.chats.decision(self.scope, predecessor))
+        self.assertEqual(self.kinds(), ["checkpoint.accepted", "continuation.started"])
+        # A second adoption starts nothing: one successor per checkpoint.
+        fresh.adopt_pending()
+        self.assertEqual(fresh.started, [(armed.runtime_id, successor)])
 
     def test_a_record_without_the_card_identity_is_refused_not_substituted(self):
         """A decision written before the snapshot carried the card's cli and
