@@ -8,6 +8,10 @@ log under <data_root>/agent-logs/<runtime>/<conversation>/. The tree sits
 outside conversation profiles on purpose, so cleanup.clean_profile never
 removes a trace while it is still being diagnosed.
 
+The launch's exit status — code or signal — is appended to the same log when
+the process dies: a silent graceful exit, what Dec-26 looked like, leaves no
+stderr trace that could explain it.
+
 Retention (defaults chosen for this investigation; adjustable):
 - files older than MAX_AGE_SECONDS (24 h) are pruned by mtime at every
   capture start;
@@ -18,6 +22,7 @@ Retention (defaults chosen for this investigation; adjustable):
 TODO.md tracks removal once the Dec-26 termination cause is settled."""
 
 import os
+import signal
 import time
 from pathlib import Path
 
@@ -77,5 +82,37 @@ def drain(stream, fd, limit=MAX_BYTES):
                 written += take
     try:
         os.close(fd)
+    except OSError:
+        pass
+
+
+def record_exit(process, path):
+    """Append the launch's exit status to its turn log once the process dies.
+
+    Stderr shows what an agent said before it ended; the exit status shows how
+    it ended: a graceful self-exit (0), a signal from outside (-N) or an error
+    exit — which stderr alone cannot distinguish when the agent ends silently,
+    as the Dec-26 termination did. ``process.wait()`` is safe next to
+    _AppServer.close()'s own waits (CPython serialises reaping; both observe
+    the same code). Trailing stderr bytes still in the pipe may be appended
+    after this line; harmless for a diagnostic trace."""
+    try:
+        rc = process.wait()
+    except OSError:
+        return
+    if rc < 0:
+        try:
+            detail = f"signal {signal.Signals(-rc).name} ({rc})"
+        except ValueError:
+            detail = f"signal {-rc}"
+    else:
+        detail = f"exit code {rc}"
+    line = f"[control-room] agent ended: {detail} at {time.strftime('%Y-%m-%dT%H:%M:%S%z')}\n"
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND)
+        try:
+            os.write(fd, line.encode())
+        finally:
+            os.close(fd)
     except OSError:
         pass

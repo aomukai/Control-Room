@@ -268,6 +268,10 @@ class _AppServer:
                 fd = os.open(stderr_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
                 threading.Thread(target=agent_stderr.drain,
                                  args=(self.process.stderr, fd), daemon=True).start()
+                # and record how the process ended once it dies — which stderr alone
+                # cannot show when an agent exits silently (the Dec-26 shape).
+                threading.Thread(target=agent_stderr.record_exit,
+                                 args=(self.process, stderr_path), daemon=True).start()
         except BaseException:
             if hasattr(self, "process"):
                 self.terminate()
