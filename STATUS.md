@@ -866,3 +866,35 @@ on its `main`.
 
 - Verdict: PASS. Evidence: workshops/ninereeds/agent-stderr-deploy/evidence/
   (deploy.log, verdict.txt, captures.txt, journal.txt, module-mtimes.txt).
+
+## Harness freedom (stages 2a/2b/2d) deployed on main (2026-12-27)
+- Commit 6928116 on main, "feat(core): a card names its harness, and Codex runs a card's own
+  endpoint": personal/core_presets.py gains the first-class `harness` column and its in-place
+  migration (`_harness_schema`), personal/acp_runtime.py gains `card_harness()` / `codex_card()`
+  and `AgentRuntimes.codex_card_runtime()`, personal/native_runtime.py binds a card's own
+  endpoint/model/effort/key on the Codex command line (`model_providers.control_room_local`,
+  `env_key="CONTROL_ROOM_CODEX_LOCAL_KEY"`), and personal/tests/test_workspace_card_routes.py
+  gains the two route tests. The local `stable` commit 996f9d2 carries the identical tree
+  (`git diff 996f9d2 6928116` empty), so nothing needs pushing.
+- Merged into main by PR #62 (fast-forward series), merge commit 625f85e; 6928116 is an
+  ancestor of HEAD and of origin/main.
+- Deploy: control-room.service PID 2478522 -> 2933889, started Sun 2026-12-27 02:16:05 JST;
+  start newer than every edited module mtime (02:08:40): yes. Readiness on 8765: yes --
+  GET /api/version answers {"capabilities":{"capabilityVersion":1,"effort":{"policy":1}}}.
+- Stage 2d proof, real Codex-harness card execution through Control Room + Mycelium on main
+  6928116 (isolated host :8795, data root outside the repo, failure-free): PASS, 21/21 checks.
+  A card saved with cli="codex" resolves harness=codex/providers as openai-compatible; the
+  started conversation turn launched a real, bwrap-confined `codex app-server` child (argv[0]
+  /usr/bin/bwrap) carrying `-c model_provider="control_room_local"` with the card's
+  base_url "http://127.0.0.1:18081/v1", wire_api="responses", requires_openai_auth=false,
+  model=qwen4-35b-a3b-custom-qwen4-35b-a3b-abliterated and model_reasoning_effort="high";
+  the endpoint key is in the child's ENVIRONMENT (CONTROL_ROOM_CODEX_LOCAL_KEY), named but not
+  valued in argv; the turn's turn_provenance row names the card (presetId + core "Codex Strata
+  2d") and its runtime codex-card-8bc6b9af275a1552725adafe.
+- Mercury consistency: GET :8877/api/core-registry ->
+  {"protocol":"core-registry/v1","registries":[{"id":"main"}]}.
+- Live card store: GET :8765/api/core-presets -> 10 cards, every one carrying `harness`
+  (9 Oh My Pi-family, 1 Codex).
+- Evidence: workshops/ninereeds/verify-2026-12-27/{stage2d_proof.py, stage2d-result.json}
+  (the isolated host data root /home/aomukai/ninereeds-iso2d was removed after the run).
+- Verdict: PASS.
