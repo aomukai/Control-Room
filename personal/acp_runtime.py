@@ -17,6 +17,7 @@ from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
+import agent_stderr
 import rollover
 from agent_sandbox import NativeLaunch, sandbox_command
 from yolo import yolo_enabled
@@ -845,11 +846,15 @@ class ACPRuntime(Runtime):
             if self._uses_omp_memory_skill() and not any(
                     arg.partition("=")[0] == "--session-dir" for arg in self.config["args"]):
                 argv.append(f"--session-dir={profile / '.omp/agent/sessions/--workspace--'}")
-            return ACPConnection([*argv, *self._approval_args(session)], env, native=native)
+            stderr_path = agent_stderr.capture(self._data_root, self.config["id"], session.conversation)
+            return ACPConnection([*argv, *self._approval_args(session)], env, native=native,
+                                 stderr_path=stderr_path)
         args = sandbox_command(profile, session.path, command, "/agent", settings=settings,
                                workspace_id=session.workspace or None, data_root=self._data_root,
                                readonly=readonly)
-        return ACPConnection([*args, *argv_prefix, *self.config["args"], *self._approval_args(session)], env)
+        stderr_path = agent_stderr.capture(self._data_root, self.config["id"], session.conversation)
+        return ACPConnection([*args, *argv_prefix, *self.config["args"], *self._approval_args(session)], env,
+                             stderr_path=stderr_path)
 
     def _identity_bridge(self, session, settings, env):
         """Route a conversation turn through a host-owned identity bridge.

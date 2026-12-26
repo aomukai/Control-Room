@@ -225,3 +225,9 @@ development, VM qualification, filesystem cleanup.
    on where Mercury is pinned and released.
 6. **Mercury cleanup.** Retire `/home/aomukai/.hermes`, archive any unique legacy
    state, and reclaim per-profile toolchains.
+
+7. **Remove the temporary agent-stderr diagnostics.** `personal/agent_stderr.py` plus the
+   `_AppServer` `stderr_path` wiring drain every launched agent's stderr into
+   `<data_root>/agent-logs/<runtime>/<conversation>/` (24 h age pruning at each capture,
+   2 MiB per-file cap) while the Dec-26 mid-turn termination is investigated. Remove once
+   the cause is settled.

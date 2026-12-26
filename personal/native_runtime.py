@@ -26,6 +26,7 @@ from assistant_provider import _split_inline_images, loopback_base_url, memory_e
 from memories import MAX_MESSAGE_BYTES, checked_path, clean_text
 from chatgpt_auth import APP_NAME
 from core_presets import identity_anchor
+import agent_stderr
 import notifications
 import workshops
 
@@ -243,7 +244,7 @@ def _workshop(identity):
 class _AppServer:
     """One Codex connection with a bounded inbox and a single protocol owner."""
 
-    def __init__(self, argv, env, *, native=None):
+    def __init__(self, argv, env, *, native=None, stderr_path=None):
         self.inbox = queue.Queue(maxsize=16)
         self.stopped = threading.Event()
         self.next_id = 0
@@ -253,12 +254,20 @@ class _AppServer:
                 native.prepare(env)
             self.process = subprocess.Popen(
                 argv, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, cwd=native.cwd if native else None,
+                stderr=(subprocess.PIPE if stderr_path else subprocess.DEVNULL),
+                cwd=native.cwd if native else None,
                 start_new_session=bool(native),
             )
             os.set_blocking(self.process.stdin.fileno(), False)
             self.reader = threading.Thread(target=self._read, daemon=True)
             self.reader.start()
+            if stderr_path is not None:
+                # Temporary Dec-26 diagnostic (personal/agent_stderr.py): the agent's
+                # stderr is drained into a per-turn log instead of DEVNULL, so a
+                # termination like the Dec-26 failure leaves a readable trace.
+                fd = os.open(stderr_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                threading.Thread(target=agent_stderr.drain,
+                                 args=(self.process.stderr, fd), daemon=True).start()
         except BaseException:
             if hasattr(self, "process"):
                 self.terminate()
@@ -760,7 +769,9 @@ class Runtime:
                 "-c", 'model_providers.openai_chatgpt_plan.requires_openai_auth=false',
                 "-c", 'model_providers.openai_chatgpt_plan.supports_websockets=false',
             ]
-            return _AppServer(args + ["-c", f"model={json.dumps(model)}"], env, native=native)
+            stderr_path = agent_stderr.capture(self._data_root, self._runtime_id, session.conversation)
+            return _AppServer(args + ["-c", f"model={json.dumps(model)}"], env, native=native,
+                              stderr_path=stderr_path)
         endpoint, model, effort = self._provider_settings()
         # The card's pinned level is the operator's choice and outranks the
         # environment's own default for this runtime.
@@ -777,7 +788,8 @@ class Runtime:
             args += ["-c", f"model={json.dumps(model)}"]
         if effort:
             args += ["-c", f"model_reasoning_effort={json.dumps(effort)}"]
-        return _AppServer(args, env, native=native)
+        stderr_path = agent_stderr.capture(self._data_root, self._runtime_id, session.conversation)
+        return _AppServer(args, env, native=native, stderr_path=stderr_path)
 
     @staticmethod
     def _provider_settings():
