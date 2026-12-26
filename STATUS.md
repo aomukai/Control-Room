@@ -821,3 +821,26 @@ on its `main`.
 - Evidence: workshops/ninereeds/stale-turn-deploy/evidence/ (pre/post JSON, report.txt,
   verdict.txt, ninereeds-deploy.log). Local stable and origin/stable have diverged
   (origin/stable 781bbd0 is not a descendant of 73f3cda); nothing was pushed.
+
+## Temporary agent-stderr diagnostics deployed (2026-12-26)
+- Commit a4206a2764 on stable ("feat(diag): capture each launched agent's stderr per turn
+  (temporary)"): new personal/agent_stderr.py plus the _AppServer stderr_path wiring in
+  personal/native_runtime.py and personal/acp_runtime.py; TODO.md item 7 tracks removal.
+  Every launched agent's stderr is drained with raw writes into
+  <data_root>/agent-logs/<runtime>/<conversation>/<time_ns>.<pid>.log, outside conversation
+  profiles so cleanup.clean_profile cannot delete it. Retention: files older than 24 h are
+  pruned by mtime at each capture; per-file cap 2 MiB after which the drain keeps reading but
+  stops appending. Chosen to investigate the Dec-26 mid-turn termination ("The runtime
+  connection closed." with stderr previously sent to DEVNULL).
+- Micro-tests (workshops/ninereeds/agent-stderr-deploy/microtest.py): real Popen+drain
+  capture, unchanged default, cap and aged pruning -- all pass. Committed locally on stable;
+  not pushed (the branch carries unrelated unpushed commits).
+- Deploy: control-room.service PID 2297933 -> 2443613, started Sat 2026-12-26 16:18:45 JST;
+  start newer than every edited module mtime: yes.
+  Readiness on port 8765: yes. Tracebacks since the restart: 0.
+- End-to-end: live capture files observed after the resumed turn's own launch:
+  1 file(s).
+  - agent-logs/omp-card-e23cc6d39463e77ee27a5ee3/560c6a74fabf45c196afe41aa2dc902c/1798269875074193358.2443613.log (0 bytes):
+
+- Verdict: PASS. Evidence: workshops/ninereeds/agent-stderr-deploy/evidence/
+  (deploy.log, verdict.txt, captures.txt, journal.txt, module-mtimes.txt).
