@@ -844,3 +844,25 @@ on its `main`.
 
 - Verdict: PASS. Evidence: workshops/ninereeds/agent-stderr-deploy/evidence/
   (deploy.log, verdict.txt, captures.txt, journal.txt, module-mtimes.txt).
+
+## Temporary agent-stderr diagnostics: exit-status recording (2026-12-26, rev 2)
+- Commit 30949a7488 on stable ("feat(diag): record each launched agent's exit status beside
+  its stderr trace"): follow-up to a4206a2. When an agent process dies, its turn log gains
+  "[control-room] agent ended: signal SIGTERM (-15)" or "... exit code N": a graceful
+  self-exit (0), an outside signal and an error exit stay distinguishable even when the agent
+  ends silently -- which stderr alone cannot show (the Dec-26 shape). Retention unchanged:
+  24 h age pruning by mtime at each capture; 2 MiB per-file cap.
+- Micro-tests extended (microtest.py): a real Popen killed with SIGTERM records
+  "signal SIGTERM (-15)"; exit code 3 records "exit code 3" -- ALL PASS (5 tests).
+  Committed locally on stable; not pushed (the branch carries unrelated unpushed commits).
+- Deploy: control-room.service PID 2443613 -> 2449114, started Sat 2026-12-26 16:35:35 JST;
+  start newer than every edited module mtime: yes.
+  Readiness on port 8765: yes. Tracebacks since the restart: 0.
+- End-to-end: live capture files observed after the resumed turn's own launch:
+  2 file(s).
+  - agent-logs/omp-card-e23cc6d39463e77ee27a5ee3/560c6a74fabf45c196afe41aa2dc902c/1798269875074193358.2443613.log (0 bytes):
+
+  - agent-logs/omp-card-e23cc6d39463e77ee27a5ee3/560c6a74fabf45c196afe41aa2dc902c/1798270195422270570.2443613.log (0 bytes):
+
+- Verdict: PASS. Evidence: workshops/ninereeds/agent-stderr-deploy/evidence/
+  (deploy.log, verdict.txt, captures.txt, journal.txt, module-mtimes.txt).
