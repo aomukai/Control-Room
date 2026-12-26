@@ -152,10 +152,6 @@
                 <span class="core-select-label">Chat core</span>
                 <select id="core-select-conversation" aria-label="Chat core"></select>
               </label>
-              <label class="core-select">
-                <span class="core-select-label">Agentic core</span>
-                <select id="core-select-local" aria-label="Agentic core"></select>
-              </label>
               <p class="error core-select-error" id="core-select-error" role="alert" hidden></p>
             </div>
           </div>
@@ -260,7 +256,15 @@
                     </div>
                   </div>
                   <div class="pane-resize" id="chat-resize" role="separator" aria-label="Resize Agent chat" aria-orientation="vertical" tabindex="0"></div>
-                  <div id="ide-native-slot"></div>
+                  <div id="ide-native-slot">
+                    <div id="ide-agentic-controls" hidden>
+                      <label class="core-select">
+                        <span class="core-select-label">Agentic core</span>
+                        <select id="core-select-local" aria-label="Agentic core"></select>
+                      </label>
+                      <p class="error" id="agentic-select-error" role="alert" hidden></p>
+                    </div>
+                  </div>
                 </div>
               </div>
             </section>
@@ -791,6 +795,12 @@
                 <p id="simple-chat-scope" class="project-context-badge"></p>
               </div>
               <div class="chat-header-agent simple-chat-toolbar">
+                <button type="button" id="simple-chat-saved" hidden>History</button>
+                <dialog id="simple-chat-picker" aria-labelledby="simple-chat-picker-title">
+                  <h2 id="simple-chat-picker-title">Saved conversations</h2>
+                  <div id="simple-chat-options"></div>
+                  <form method="dialog"><button>Close</button></form>
+                </dialog>
                 <label class="sr-only" for="simple-chat-conversations">Saved conversation</label>
                 <select id="simple-chat-conversations">
                   <option value="">No saved conversation</option>
@@ -804,9 +814,18 @@
               <p class="error" id="simple-chat-error" role="alert"></p>
               <div id="simple-chat-history" class="simple-chat-history" aria-label="Conversation"></div>
               <form id="simple-chat-form" class="chat-input-container">
-                <div class="chat-status-bar" id="simple-chat-statusbar" role="status" aria-live="polite" data-state="ready">
+                <div class="native-activity-strip chat-status-bar" id="simple-chat-statusbar" data-state="ready">
                   <span class="status-dot" aria-hidden="true"></span>
-                  <span class="status-text" id="simple-chat-status">Ready</span>
+                  <span class="status-text" id="simple-chat-status" role="status">Ready</span>
+                  <span class="strip-item">Elapsed <b id="simple-chat-elapsed">0s</b></span>
+                  <span class="strip-item" title="Tool calls this turn">
+                    <svg class="strip-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.6v2.6M12 18.8v2.6M4.7 4.7l1.8 1.8M17.5 17.5l1.8 1.8M2.6 12h2.6M18.8 12h2.6M4.7 19.3l1.8-1.8M17.5 6.5l1.8-1.8"/></svg>
+                    Tool calls <b id="simple-chat-tools">0</b>
+                  </span>
+                  <span class="strip-item" title="Mycelium lookup calls this turn">
+                    <svg class="strip-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 5.5C10.5 4.2 8.4 3.5 5 3.5v15c3.4 0 5.5.7 7 2 1.5-1.3 3.6-2 7-2v-15c-3.4 0-5.5.7-7 2z"/><path d="M12 5.5v15"/></svg>
+                    Mycelium lookups <b id="simple-chat-memories">0</b>
+                  </span>
                 </div>
                 <label class="sr-only" id="simple-chat-question-label" for="simple-chat-question">Message</label>
                 <textarea id="simple-chat-question" placeholder="Write a message…" name="question" rows="3" aria-describedby="simple-chat-status"></textarea>

@@ -1,6 +1,6 @@
 "use strict";
 
-// Floating workbench card chat for cards that name an OpenAI-compatible endpoint.
+// Shared by the personal dashboard and the standard floating card chat.
 // These cards cannot use the IDE/agent "native" chat (it routes a turn through a
 // CLI runtime), so they talk to the plain simple-chat route instead, which keeps
 // saved conversations per (mind, card) server-side. CLI-only cards keep using the
@@ -17,6 +17,12 @@
   let selection = null;
   let savedConversations = [];
   let loading = false;
+  let switching = false;
+  const embedded = () => window.personalDashboard?.isPersonal();
+  window.setChatSwitching = (value) => {
+    switching = value;
+    setBusy(active.sending);
+  };
 
   const view = () => element("simple-chat-view");
   const base = () => (activeView ? `${activeView.base}/simple-chat` : null);
@@ -48,10 +54,12 @@
 
   function setBusy(busy) {
     active.sending = busy;
-    const blocked = busy || loading;
+    const blocked = busy || loading || switching;
+    if (embedded()) element("core-select-conversation").disabled = blocked;
+    element("simple-chat-saved").disabled = blocked || !savedConversations.length;
     element("simple-chat-send").disabled = blocked || !active.card;
     element("simple-chat-stop").disabled = !active.controller;
-    element("simple-chat-question").readOnly = blocked;
+    element("simple-chat-question").readOnly = blocked || !active.card;
     element("simple-chat-new").disabled = blocked;
     element("simple-chat-conversations").disabled = blocked || !savedConversations.length;
   }
@@ -77,9 +85,16 @@
       : "Using conventional chat history. Turn on to use Mycelium for future exchanges.";
   }
 
-  // One simple status at a time in the slim bar above the composer:
-  // "Searching..." (web search/fetch), "Thinking..." (model call or reading an
-  // attachment) or "Ready" (idle). `state` drives the dot colour/animation.
+  function showCounts({ toolCalls, memoryLookups }) {
+    element("simple-chat-tools").textContent = toolCalls;
+    element("simple-chat-memories").textContent = memoryLookups;
+  }
+
+  function resetStrip() {
+    showCounts({ toolCalls: 0, memoryLookups: 0 });
+    element("simple-chat-elapsed").textContent = "0s";
+  }
+
   function setStatus(text, state) {
     const bar = element("simple-chat-statusbar");
     const label = element("simple-chat-status");
@@ -136,19 +151,29 @@
 
   function watchActivity(requestId, token, signal) {
     const box = element("simple-chat-history");
+    resetStrip();
+    const started = performance.now();
+    function tick() {
+      if (token === generation) element("simple-chat-elapsed").textContent = formatNativeElapsed(performance.now() - started);
+    }
+    const clock = setInterval(tick, 1000);
+    signal.addEventListener("abort", () => {
+      clearInterval(clock);
+      tick();
+    }, { once: true });
     let panel, previous, timer;
     async function poll() {
       if (signal.aborted || token !== generation) return;
       try {
-        const { events, waitingForMemory } = await request(`/api/simple-chat/activity/${requestId}`, { signal });
+        const { events, waitingForMemory, activityStats } = await request(`/api/simple-chat/activity/${requestId}`, { signal });
         if (signal.aborted || token !== generation) return;
-        if (waitingForMemory) setStatus("Waiting for Mycelium to save the last exchange…", "busy");
-        else if (previous === "waiting") setStatus("Thinking...", "busy");
-        if (waitingForMemory) previous = "waiting";
+        if (activityStats) showCounts(activityStats);
+        const running = events?.findLast(event => event.status === "running");
+        setStatus(waitingForMemory ? "Waiting for Mycelium to save the last exchange…"
+          : activityStats?.recalling ? "Looking up Mycelium…"
+          : running ? `${actions[running.kind]}…` : "Thinking...", "busy");
         const snapshot = JSON.stringify(events);
         if (events?.length && snapshot !== previous) {
-          const running = events.findLast(event => event.status === "running");
-          setStatus(running ? `${actions[running.kind]}...` : "Thinking...", "busy");
           const pinned = box.scrollHeight - box.scrollTop - box.clientHeight < 24;
           const next = renderActivity(events);
           if (panel) {
@@ -220,10 +245,12 @@
     sel.replaceChildren(option("", savedConversations.length ? "New conversation" : "No saved conversations"),
       ...savedConversations.map(({ id, title }) => option(id, title)));
     sel.value = selection || "";
+    element("simple-chat-saved").disabled = active.sending || loading || switching || !savedConversations.length;
   }
 
   async function loadHistory(card, conversationId = null) {
     const token = ++generation;
+    resetStrip();
     const url = `${base()}/${encodeURIComponent(card.id)}?conversationId=${encodeURIComponent(conversationId || "")}`;
     loading = true;
     setBusy(false);
@@ -351,12 +378,15 @@
 
   window.openSimpleChat = async (card) => {
     const scopeUrl = base();
+    const keepDraft = embedded() && active.scopeUrl === scopeUrl;
+    if (embedded() && active.cardId !== card?.id) setRemember(false);
     if (active.cardId === card?.id && active.scopeUrl === scopeUrl && active.sending) {
       view().hidden = false;
-      element("native-view").hidden = true;
+      if (!embedded()) element("native-view").hidden = true;
       return;
     }
     ++generation;
+    resetStrip();
     active.scopeUrl = scopeUrl;
     active.controller = null;
     loading = false;
@@ -371,11 +401,11 @@
     scope.title = card?.name || "";
     show("simple-chat-error");
     setStatus("Ready", "ready");
-    element("simple-chat-question").value = "";
+    if (!keepDraft) element("simple-chat-question").value = "";
     view().hidden = false;
     const chat = element("native-view");
-    if (chat) chat.hidden = true;
-    attachmentsCtl().clear();
+    if (chat && !embedded()) chat.hidden = true;
+    if (!keepDraft) attachmentsCtl().clear();
     renderAttachmentWarning();
     setBusy(false);
     renderTranscript();
@@ -386,7 +416,7 @@
     const token = generation;
     loadConsentState();
     await history;
-    if (token === generation) element("simple-chat-question").focus();
+    if (token === generation && (!embedded() || mode === "chat-workbench")) element("simple-chat-question").focus();
   };
 
   // Hide the view without touching the saved conversation (click-outside/resume).
@@ -397,7 +427,7 @@
   element("simple-chat-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const card = active.card;
-    if (!card || active.sending || loading || !base()) return;
+    if (!card || active.sending || loading || switching || !base()) return;
     const token = generation;
     const question = element("simple-chat-question").value;
     if (!question.trim() && !attachmentsCtl().items.length) {
@@ -441,11 +471,14 @@
       const conversationId = selection === "recovered" ? null : selection;
       const data = await request(base(), {
         body: { presetId: card.id, requestId, conversationId,
+          ...(embedded() && card.registry && card.digest
+            ? { coreRegistry: card.registry, coreDigest: card.digest } : {}),
           question: question.trim() ? question : "Please see the attached files.", files: resolved.files,
           remember: active.remember },
         signal: controller.signal,
       });
       if (token !== generation) return;
+      if (data.activityStats) showCounts(data.activityStats);
       selection = data.conversationId;
       const notices = [
         data.memoryWarning ? "Reply saved to chat, but Mycelium capture failed. The next turn may lack context." : "",
@@ -486,6 +519,7 @@
   function startNewConversation() {
     if (!active.card || active.sending || loading) return;
     ++generation;
+    resetStrip();
     selection = null;
     active.turns = [];
     renderTranscript();
@@ -506,6 +540,24 @@
     setRemember(true);
   });
 
+  element("simple-chat-saved").addEventListener("click", () => {
+    const picker = element("simple-chat-picker");
+    const select = element("simple-chat-conversations");
+    element("simple-chat-options").replaceChildren(...savedConversations.map(({ id, title }) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = title || "Saved conversation";
+      button.setAttribute("aria-current", String(id === selection));
+      button.addEventListener("click", () => {
+        picker.close();
+        select.value = id;
+        select.dispatchEvent(new Event("change"));
+      });
+      return button;
+    }));
+    picker.showModal();
+  });
+
   element("simple-chat-conversations").addEventListener("change", async (event) => {
     if (!active.card || active.sending || loading) return;
     if (!event.target.value) { startNewConversation(); return; }
@@ -521,7 +573,7 @@
     }
   });
 
-  // A different mind while a card chat is open reloads against the same card.
+  // A different mind while a chat is open reloads against the same card.
   document.addEventListener("mycelium-change", () => {
     if (active.card && view() && !view().hidden) window.openSimpleChat(active.card);
   });

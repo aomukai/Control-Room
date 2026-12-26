@@ -16,7 +16,7 @@ from hermes_store import (
 )
 from tests.support import hardlinks_available, symlinks_available
 
-REAL_HERMES = Path("/home/aomukai/mercury")
+REAL_HERMES = Path("/home/aomukai/mercury-legacy")
 REAL_CHECKER = REAL_HERMES / hermes_store.PIN_CHECKER
 
 

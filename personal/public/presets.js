@@ -429,8 +429,7 @@
 
   function preference(surfaceName) {
     // On the personal dashboard the IDE runs Mercury's Agentic core only: the
-    // separate selector is gone, so the preference is whatever the host
-    // published rather than a per-browser remembered assignment.
+    // choice is stored by Mercury, independently of browser preferences.
     if (surfaceName === "files-view" && window.personalDashboard?.isPersonal?.()) {
       const id = window.personalDashboard.agenticCoreId?.();
       const preset = id ? presets.find((row) => row.id === id) : null;
@@ -584,8 +583,8 @@
   }
 
   function renderIdeCore() {
-    // The personal dashboard removes the IDE's own core selector: the running
-    // core (or why there is none) is read-only text beside the active tasks.
+    // The personal IDE has a Mercury selector above the chat. Keep the
+    // current session binding visible beside active tasks.
     const personal = Boolean(window.personalDashboard?.isPersonal?.());
     const filesView = surface() === "files-view";
     const readout = element("ide-core-readout");
@@ -870,6 +869,7 @@
   const CARD_HINT = "left click: chat  ·  right click: settings";
 
   function renderCards(current) {
+    if (window.personalDashboard?.isPersonal()) return;
     // In the IDE/workspace surface, chat-only cards (no CLI) are hidden entirely.
     const list = surface() === "files-view" ? presets.filter((preset) => preset.cli) : presets;
     element("btn-new-core")?.classList.toggle("is-attention", !list.length && mode === "chat-workbench");
@@ -1491,8 +1491,7 @@
     applyPreset(preset);
   }
   window.refreshIdeCore = renderIdeCore;
-  // The dashboard publishes the Agentic core as it changes (a header select, the
-  // card menu, or a task binding); the IDE's read-only text follows it.
+  // The IDE readout follows changes to the host selection.
   document.addEventListener("agentic-core-change", renderIdeCore);
   ideCard.addEventListener("change", () => {
     if (window.personalDashboard?.isPersonal?.()) return;

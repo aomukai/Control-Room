@@ -166,6 +166,7 @@ def _chat_request(base_url, api_key, payload, extra_headers=None, effort=None, o
     intermediary. It never carries credentials.
     """
     from assistant_provider import _NoRedirect
+    from hooks import env_seconds
 
     from reasoning_effort import chat_parameters
     payload.update(chat_parameters(base_url, payload["model"], effort))
@@ -182,7 +183,7 @@ def _chat_request(base_url, api_key, payload, extra_headers=None, effort=None, o
     try:
         response = build_opener(ProxyHandler({}), _NoRedirect()).open(
             Request(base_url.rstrip("/") + "/chat/completions", headers=headers, data=_json(payload).encode()),
-            timeout=60,
+            timeout=env_seconds("CONTROL_ROOM_ROUTED_CHAT_TIMEOUT", 60) if extra_headers else 60,
         )
         with response:
             if observed is not None and effort is not None:

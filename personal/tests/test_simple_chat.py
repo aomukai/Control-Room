@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import sqlite3
+import socket
 from tempfile import TemporaryDirectory
 from threading import Thread
 import unittest
@@ -655,6 +656,43 @@ class MemoryToolTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
 
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX"), "local datagrams")
+    def test_activity_shows_only_executed_tools_and_omits_recall_contents(self):
+        from unittest.mock import patch
+        from simple_chat import WebActivity
+
+        activity = WebActivity()
+        activity.event_socket = str(self.root / "events")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
+            receiver.bind(activity.event_socket)
+            receiver.settimeout(1)
+            service = SimpleChat(self.root, MemoryLibrary(self.root), FakePresets({}), OpenAICompatible(self.root))
+            options = dict(activity=activity, web_refusal=lambda *_: "disabled", permitted=lambda: True,
+                           recent=None, delivered=[])
+            service._call_tool(SCOPE, "web_search", {"query": "refused"}, **options)
+            service._call_tool(SCOPE, "recall_memories", {"query": "private"}, **options)
+            self.assertEqual(json.loads(receiver.recv(4096)), ["recall_memories", ""])
+            with patch("web_search.search_with_status", return_value=([], "ok")):
+                activity.run("web_search", {"query": "forecast"})
+            self.assertEqual(json.loads(receiver.recv(4096)), ["web_search", "forecast"])
+        self.assertEqual(activity.stats(), {"toolCalls": 2, "memoryLookups": 1, "recalling": False})
+        activity.tool_started("recall_memories")  # Listener disappeared, execution is unaffected.
+
+    def test_plan_lookup_counts_empty_results_and_clears_live_status(self):
+        from recall_tools import RecallTools
+        from simple_chat import WebActivity
+
+        activity = WebActivity()
+
+        def recent():
+            self.assertEqual(activity.stats(), {"toolCalls": 1, "memoryLookups": 1, "recalling": True})
+            return []
+
+        tools = RecallTools(None, SCOPE, lambda *_: None, recent=recent, lookup=activity.lookup)
+        tools.call("recall", {"query": ""})
+        self.assertEqual(activity.stats(), {"toolCalls": 1, "memoryLookups": 1, "recalling": False})
+        self.assertEqual(activity.snapshot(), [])
+
     def test_recall_tool_loop_feeds_results_back(self):
         provider = ToolCallProvider()
         self.addCleanup(provider.close)
@@ -666,6 +704,7 @@ class MemoryToolTest(unittest.TestCase):
         service = SimpleChat(self.root, library, FakePresets({CARD: card}), store)
         result = service.turn(SCOPE, {"presetId": CARD, "question": "where does Andi live?"})
         self.assertEqual(result["reply"], "Andi lives in Noda, Japan.")
+        self.assertEqual(result["activityStats"], {"toolCalls": 1, "memoryLookups": 1, "recalling": False})
         # the model called the tool, we ran it, and fed the result back
         self.assertTrue(any(m.get("role") == "tool" for m in provider.requests[-1]["messages"]))
         self.assertTrue(library.queried)

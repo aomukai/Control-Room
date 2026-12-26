@@ -134,3 +134,61 @@ class IdeContinuation(TestCase):
                     runtime.rollover_ready(scope,first.id,'ws')
             finally:
                 conv.close()
+
+    def test_successive_host_rollovers(self):
+        from contextlib import ExitStack
+        from acp_runtime import AgentRuntimes
+        with TemporaryDirectory() as tmp, TemporaryDirectory() as work, ExitStack() as cleanup:
+            lib = Library(Path(tmp), SOURCE)
+            scope = lib.start_personal_ai('TestMind')['id']
+            conv = Conversations(lib, Path(tmp))
+            cleanup.callback(conv.close)
+            runtime = Runtime(tmp, conversations=conv)
+            runtime.memory_destination = lambda provider: None
+            runtime._run = Mock()
+            runtime._command = Mock(return_value=['codex'])
+            agents = AgentRuntimes(tmp, conv, runtime)
+            cleanup.callback(agents.close)
+            reports = []
+
+            def observe_start(previous):
+                # Read during the gap between insertion and publication of the new ID.
+                result = agents.continue_turn(previous)
+                reports.append(runtime.rollover_ready(scope, previous.id, 'ws'))
+                return result
+
+            runtime.continuation = observe_start
+            result = agents.start('codex', scope, 'ws', work, None, 'start', [],
+                                  identity=lib.identity(scope), rollover=True)
+            chat = result['conversationId']
+            turn = runtime._sessions[result['sessionId']]
+            for index in range(3):
+                turn.worker.join()
+                turn.started_turn = True
+                turn.set_status('running')
+                turn.emit('usage', context_used=90000, context_size=100000)
+                runtime._accept_ripcord(turn, dict(objective='test', verified='checked',
+                                                    next_action=f'stage {index + 1}'))
+                runtime._finish_capture(turn, 'completed')
+                turn.set_status('completed')
+                pending = runtime.events(scope, turn.id, 0)
+                self.assertTrue(pending['rolloverEnabled'])
+                self.assertEqual(pending['continuation']['state'], 'waiting')
+                runtime._schedule_continuation(turn)
+                end = monotonic() + 15
+                while turn.continuation in ('waiting', 'starting'):
+                    self.assertLess(monotonic(), end)
+                    sleep(.05)
+                batch = runtime.events(scope, turn.id, 0)
+                self.assertEqual(batch['status'], 'completed')
+                successor = batch['continuation']['sessionId']
+                self.assertTrue(successor, batch['continuation'])
+                self.assertEqual(reports[index]['continuation']['state'], 'starting')
+                self.assertEqual(batch['events'][-1]['stage'], 'continued')
+                self.assertEqual(batch['events'][-1]['sessionId'], successor)
+                self.assertEqual(runtime.rollover_ready(scope, turn.id, 'ws')['continuation'],
+                                 batch['continuation'])
+                turn = runtime._sessions[successor]
+                self.assertEqual(turn.conversation, chat)
+                self.assertIn(f'Next: stage {index + 1}', turn.editor_context)
+            self.assertEqual(len(conv.read(scope, chat)['turns']), 4)

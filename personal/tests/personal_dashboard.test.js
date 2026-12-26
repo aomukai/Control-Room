@@ -321,3 +321,46 @@ test('a context-menu item names why a scope excludes a registry card', async () 
   assert.equal(agentic.disabled, true);
   assert.equal(agentic.title, reason);
 });
+
+test('personal workbench mounts the existing chat and opens the selected conversation core', async () => {
+  const ctx = fixture();
+  const get = ctx.document.getElementById;
+  const opened = [];
+  ctx.window.openSimpleChat = (card) => opened.push(card?.id);
+  get('agent-list').append(node('card'));
+  await startPersonal(ctx);
+  assert.equal(get('workbench-view').hidden, true);
+  assert.equal(get('agent-list').children.length, 0);
+  assert.deepEqual(get('chat-workbench').children, [get('simple-chat-view')]);
+  assert.equal(get('simple-chat-conversations').hidden, true);
+  assert.equal(get('simple-chat-saved').hidden, false);
+  assert.equal(get('ide-agentic-controls').hidden, false);
+  assert.deepEqual(opened, ['c1']);
+
+  ctx.responses['/api/mercury-settings/select'] = { body: { ok: true } };
+  get('core-select-conversation').value = 'c2';
+  await ctx.pd.changeCoreSelection('conversation');
+  assert.deepEqual(opened, ['c1', 'c2']);
+  await ctx.pd.changeCoreSelection('local');
+  assert.deepEqual(opened, ['c1', 'c2']);
+  ctx.responses['/api/mercury-settings/select'] = { status: 409, body: { error: 'Unavailable' } };
+  get('core-select-conversation').value = 'c1';
+  await ctx.pd.changeCoreSelection('conversation');
+  assert.equal(get('core-select-conversation').value, 'c2');
+  assert.deepEqual(opened, ['c1', 'c2']);
+});
+
+test('an unset chat core does not silently open the first model', async () => {
+  const ctx = fixture();
+  const cores = freshCores();
+  cores.scopes.conversation.selected_id = '';
+  ctx.responses['/api/host-mode'] = { body: { mode: 'personal' } };
+  ctx.responses['/api/mercury-settings/cores'] = { body: cores };
+  ctx.responses['/api/agentic-core'] = { body: AGENTIC };
+  const opened = [];
+  ctx.window.openSimpleChat = (card) => opened.push(card);
+  await ctx.pd.start();
+  assert.deepEqual(opened, [null]);
+  assert.equal(ctx.document.getElementById('core-select-conversation').value, '');
+  assert.match(ctx.document.getElementById('core-select-error').textContent, /Choose/);
+});

@@ -227,7 +227,7 @@ test('personal mode opens a task without touching the core-card select', async (
   assert.equal(ctx.nativeStates.get('card').needsTranscript, true);
 });
 
-test('a task already open in its own conversation is not re-bound', async () => {
+test('an open task refreshes its live binding without changing workspace, core or drafts', async () => {
   const ctx = fixture();
   const workspace = ctx.element('workspace-select');
   workspace.options = [{ value: 'w1' }];
@@ -237,9 +237,15 @@ test('a task already open in its own conversation is not re-bound', async () => 
   cards.value = 'p1';
   ctx.nativeView = { key: 'card', workspaceId: 'w1', runtimeId: 'codex', presetId: 'p1' };
   ctx.window.activeCorePreset = () => ({ id: 'p1' });
-  ctx.state = { conversationId: 'c9', turns: [] };
+  ctx.state = { conversationId: 'c9', turns: [], sessionId: 'old', status: 'completed',
+    draft: 'unsent', queued: [{ question: 'later' }] };
   await ctx.openActiveTask({ id: 'a', conversationId: 'c9', workspaceId: 'w1', presetId: 'p1', states: ['running'] });
-  assert.deepEqual(ctx.calls, []);
+  assert.deepEqual(ctx.calls, ['scope']);
+  const selected = ctx.nativeStates.get('card');
+  assert.equal(selected.conversationId, 'c9');
+  assert.equal(selected.needsTranscript, true);
+  assert.equal(selected.draft, 'unsent');
+  assert.equal(selected.queued, ctx.state.queued);
   assert.deepEqual(workspace.events, []);
   assert.deepEqual(cards.events, []);
 });

@@ -482,14 +482,15 @@ element("ask-form").addEventListener("submit", (event) => {
   }
   workbenchAgent = "codex";
   setMode("chat-workbench");
-  window.openCardChat?.();
-  const composer = element("native-question");
-  if (!element("native-runtime").value) {
+  const personal = window.personalDashboard?.isPersonal();
+  if (!personal) window.openCardChat?.();
+  const composer = element(personal ? "simple-chat-question" : "native-question");
+  if (!personal && !element("native-runtime").value) {
     show("native-error", "Your question is still in Memory. Choose an available CLI runtime first.");
     return;
   }
   if (composer.readOnly || composer.value.trim()) {
-    show("native-error", "Your question is still in Memory. Finish or clear the current Agent chat draft first.");
+    show(personal ? "simple-chat-error" : "native-error", "Your question is still in Memory. Finish or clear the current chat draft first.");
     composer.focus();
     return;
   }
@@ -522,7 +523,7 @@ function renderMode() {
   element("left-sidebar").hidden = !started;
   // The agent chat is no longer embedded in the workbench: it lives in the IDE
   // (workspace mode) and, on the workbench, only inside the floating card chat.
-  if (ide || !started) closeCardChat();
+  if (cardChatOpen && (ide || !started)) closeCardChat();
   if (ide) {
     const chat = element("native-view");
     const slot = element("ide-native-slot");
@@ -766,6 +767,7 @@ function cardIsSimpleChat(preset) {
 }
 
 function openCardChat(preset) {
+  if (window.personalDashboard?.isPersonal()) return;
   const panel = element("card-chat-panel");
   if (!panel) return;
   const card = preset || window.activeCorePreset?.("chat-workbench") || null;

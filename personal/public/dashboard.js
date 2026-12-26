@@ -1,17 +1,11 @@
 "use strict";
 
-// Personal-dashboard layer. The host tells the page which mode it is in
-// (GET /api/host-mode). "personal" is a single-mind dashboard: its core
-// selection moves into the titlebar and its core cards get a scope menu
-// instead of the settings modal. "standard" leaves every control untouched
-// and this whole layer stays inert.
-//
-// Loaded last (deferred) so window.personalDashboard is available to the
-// contextmenu handler in presets.js by the time a user can click a card.
+// A personal host embeds simple chat and uses Mercury's saved conversation
+// and local selections. Standard hosts keep the floating card workbench.
 (() => {
   const SCOPE_ORDER = ["conversation", "local"];
   const SCOPE_SELECT_ID = { conversation: "core-select-conversation", local: "core-select-local" };
-  // Titlebar control labels ("Chat core" drives Mercury's conversation scope).
+  // Mercury persists the two selections independently.
   const SCOPE_SELECT_LABELS = { conversation: "Chat core", local: "Agentic core" };
   // Context-menu labels name the action, not the field.
   const SCOPE_MENU_LABELS = { conversation: "Set as chat core", local: "Set as agentic core" };
@@ -72,10 +66,26 @@
     }
     const selects = element("core-selects");
     if (selects) selects.hidden = !personal;
+    element("ide-agentic-controls").hidden = !personal;
+    if (personal) {
+      element("workbench-view").hidden = true;
+      element("agent-list").replaceChildren();
+      element("chat-workbench").append(element("simple-chat-view"));
+      element("simple-chat-conversations").hidden = true;
+      element("simple-chat-saved").hidden = false;
+    }
     return personal;
   }
 
-  // ---- Header core selects -------------------------------------------------
+  function openDashboardChat() {
+    if (!isPersonal() || !coresPayload || !window.openSimpleChat) return;
+    const { cards, selected_id: selectedId } = coreScopeData(coresPayload, "conversation");
+    const card = cards.find((entry) => entry.id === selectedId);
+    if (!card) showCoreError("Choose an available chat core.");
+    return window.openSimpleChat(card || null);
+  }
+
+  // ---- Chat and IDE core selects -------------------------------------------------
 
   function coreScopeData(cores, scope) {
     return cores?.scopes?.[scope] || { cards: [], selected_id: "" };
@@ -92,7 +102,14 @@
       return option;
     });
     select.replaceChildren(...options);
-    const chosen = cards.some((card) => card.id === selectedId) ? selectedId : cards[0]?.id || "";
+    const chosen = cards.some((card) => card.id === selectedId) ? selectedId : "";
+    if (!chosen) {
+      const prompt = document.createElement("option");
+      prompt.value = "";
+      prompt.textContent = "Choose a core";
+      prompt.disabled = true;
+      select.append(prompt);
+    }
     select.value = chosen;
     return chosen;
   }
@@ -105,8 +122,8 @@
     }
   }
 
-  function showCoreError(message = "") {
-    const note = element("core-select-error");
+  function showCoreError(message = "", scope = "conversation") {
+    const note = element(scope === "local" ? "agentic-select-error" : "core-select-error");
     if (!note) return;
     note.textContent = message;
     note.hidden = !message;
@@ -142,11 +159,12 @@
     }
   }
 
-  // Read-only text in place of the IDE's core selector: the core a live task is
+  // Read-only text alongside the IDE selector: the core a live task is
   // bound to, else the Agentic core a new turn would use, else why neither is
   // available. The failure state is styled, never silently blank.
   function renderAgenticReadout(readout = element("ide-core-readout")) {
     if (!readout) return;
+    readout.classList.toggle("is-bound", Boolean(runningCore));
     readout.textContent = runningCore
       || (agentic.state === "ready" ? agentic.core?.name : "")
       || agentic.reason || "";
@@ -183,9 +201,12 @@
       if (!response.ok || !data) throw new Error(errorMessage(data, `Core settings unavailable (HTTP ${response.status}).`));
       coresPayload = data;
       renderCoreSelects();
+      void openDashboardChat();
       return data;
     } catch (error) {
       showCoreError(error.message);
+      showCoreError(error.message, "local");
+      if (!coresPayload) window.openSimpleChat?.(null);
       return null;
     }
   }
@@ -206,22 +227,25 @@
     return data;
   }
 
-  // A user change against a header select. On failure the control snaps back to
+  // A user change against a core select. On failure the control snaps back to
   // the core that was live before the attempt and the error is shown.
   async function changeCoreSelection(scope) {
     const select = element(SCOPE_SELECT_ID[scope]);
     if (!select) return;
     const previous = coreScopeData(coresPayload, scope).selected_id || "";
     const coreId = select.value;
-    showCoreError();
+    showCoreError("", scope);
     select.disabled = true;
+    if (scope === "conversation") window.setChatSwitching?.(true);
     try {
       await selectCore(scope, coreId);
-      await refreshAgenticCore();
+      if (scope === "conversation") await openDashboardChat();
+      else await refreshAgenticCore();
     } catch (error) {
       select.value = previous;
-      showCoreError(error.message);
+      showCoreError(error.message, scope);
     } finally {
+      if (scope === "conversation") window.setChatSwitching?.(false);
       select.disabled = false;
     }
   }

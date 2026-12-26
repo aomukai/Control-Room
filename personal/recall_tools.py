@@ -1,5 +1,6 @@
 """Read-only memory tools and an optional native turn handoff capability."""
 
+from contextlib import nullcontext
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -41,7 +42,8 @@ class RecallTools:
         for tool in TOOLS
     ]
 
-    def __init__(self, library, scope, on_recall, *, recent=None):
+    def __init__(self, library, scope, on_recall, *, recent=None, lookup=nullcontext):
+        self.lookup = lookup
         self.recent = recent
         self.library = library
         self.scope = scope
@@ -54,13 +56,15 @@ class RecallTools:
             query = arguments["query"]
             if query != "":
                 query = clean_text(query, label="Search query", max_bytes=1024)
-            matches = (self.recent() if self.recent and not query
-                       else self.library.memories(self.scope, query, limit=RECALL_PLAN_LIMIT))
+            with self.lookup():
+                matches = (self.recent() if self.recent and not query
+                           else self.library.memories(self.scope, query, limit=RECALL_PLAN_LIMIT))
             self.on_recall([row["id"] for row in matches], name)
             return {"memories": memory_excerpts(matches)}
         if name == "inspect_memory" and set(arguments) == {"id"}:
             key = clean_text(arguments["id"], label="Memory ID", max_bytes=128)
-            item = self.library.inspect(self.scope, key)
+            with self.lookup():
+                item = self.library.inspect(self.scope, key)
             message = item.get('message')
             if message:
                 # The complete message already contains the requested fragment.

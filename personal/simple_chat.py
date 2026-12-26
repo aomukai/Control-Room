@@ -38,6 +38,7 @@ from pathlib import Path
 import json
 import os
 import re
+import socket
 import sqlite3
 from uuid import uuid4
 from hashlib import sha256
@@ -175,6 +176,37 @@ class WebActivity:
         self.events = []
         self.waiting = False
         self.sources = {}
+        self.event_socket = None
+        self.lookups = 0
+        self.active_lookups = 0
+
+    @contextmanager
+    def lookup(self):
+        with self.lock:
+            self.lookups += 1
+            self.active_lookups += 1
+        try:
+            self.tool_started("recall_memories")
+            yield
+        finally:
+            with self.lock:
+                self.active_lookups -= 1
+
+    def stats(self):
+        with self.lock:
+            return {"toolCalls": len(self.events) + self.lookups,
+                    "memoryLookups": self.lookups, "recalling": bool(self.active_lookups)}
+
+    def tool_started(self, name, label=""):
+        """Optional local presentation for a routed chat. Never expose tool receipts."""
+        if self.event_socket is None:
+            return
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+                sender.setblocking(False)
+                sender.sendto(json.dumps([name, label[:80]]).encode(), self.event_socket)
+        except OSError:
+            pass  # The requesting client may have gone away or have no activity display.
 
     def snapshot(self):
         with self.lock:
@@ -205,6 +237,7 @@ class WebActivity:
             if len(self.events) >= 12:
                 return "Web lookup limit reached. Answer using the evidence already available."
             self.events.append(event)
+        self.tool_started(name, value)
         status, count = "failed", None
         try:
             if not value or len(value) > (512 if kind == "search" else 4096):
@@ -799,9 +832,10 @@ class SimpleChat:
         elif not permitted():
             return "refused", "Memory access is disabled."
         else:
-            output = self._run_tool_call(scope, name, arguments, recent, delivered)
             if name != "recall_memories":
-                return "refused", output  # _run_tool_call: "That tool is unavailable."
+                return "refused", self._run_tool_call(scope, name, arguments, recent, delivered)
+            with activity.lookup():
+                output = self._run_tool_call(scope, name, arguments, recent, delivered)
         return ("uncertain" if self._unverified(output) else "executed"), output
 
     @staticmethod
@@ -864,7 +898,8 @@ class SimpleChat:
     def activity(self, scope, key):
         with self._live_lock:
             item = self._live.get((scope, key))
-        return {"events": item.snapshot() if item else [], "waitingForMemory": bool(item and item.waiting)}
+        return {"events": item.snapshot() if item else [], "waitingForMemory": bool(item and item.waiting),
+                "activityStats": item.stats() if item else None}
 
     def turn(self, scope, data):
         with activity(self.library):
@@ -1075,6 +1110,10 @@ class SimpleChat:
             turn_id = data.get("requestId")
             turn_id = turn_id if isinstance(turn_id, str) and turn_id else uuid4().hex
             route_headers = self._route_headers(preset, base_url, api_key, scope, thread, turn_id)
+            event_dir = os.environ.get("CONTROL_ROOM_CHAT_ACTIVITY_DIR")
+            if route_headers and event_dir and hasattr(socket, "AF_UNIX"):
+                # The request ID is a UUID validated in _guarded_turn.
+                activity.event_socket = str(Path(event_dir) / turn_id)
             native = remember and self.conversations is not None and bool(self.library.personal_ai())
             session_note, recent_memory = None, None
             if native:
@@ -1130,7 +1169,7 @@ class SimpleChat:
                     self.library, scope,
                     on_recall=lambda ids, tool: recalled.extend(
                         {"id": key, "kind": "requested", "channel": tool} for key in ids),
-                    recent=recent_memory)} if identity else {}
+                    recent=recent_memory, lookup=activity.lookup)} if identity else {}
                 if native:
                     options["session_note"] = (session_note if "recall" in options or not all_turns else
                                                "[Continuation] Memory access is unavailable. Ask for missing context.")
@@ -1257,7 +1296,7 @@ class SimpleChat:
             evidence["acknowledgedEffort"] = actual["effort"]
         captured = self._record_memory(scope, preset, question, answer, thread=thread, evidence=evidence,
                                        model=model, memory_events=recalled) if remember else None
-        response = {"reasoning": evidence, "memoryWarning": bool(native and not captured), "reply": answer, "turns": turns,
+        response = {"activityStats": activity.stats(), "reasoning": evidence, "memoryWarning": bool(native and not captured), "reply": answer, "turns": turns,
                     "sources": sources, "webActivity": events, "conversationId": thread}
         if withheld:
             notices.append(
