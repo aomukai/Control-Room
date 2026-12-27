@@ -647,12 +647,12 @@ class AcpConversationBoundaryTest(unittest.TestCase):
         runtime = self.runtime(family="oh-my-pi")
         conversation = self.session(CONVERSATION_PROFILE, mode="read", path=self.path)
         ide = self.session("ide", path=self.path)
-        with patch.object(acp_runtime, "yolo_enabled", return_value=True):
+        with patch.object(acp_runtime, "approval_granted", return_value=True):
             self.assertTrue(runtime._may_auto_approve(conversation))
             self.assertTrue(runtime._may_auto_approve(ide))
             self.assertEqual(runtime._approval_args(conversation), ["--approval-mode=yolo"])
             self.assertEqual(runtime._approval_args(ide), ["--approval-mode=yolo"])
-        with patch.object(acp_runtime, "yolo_enabled", return_value=False):
+        with patch.object(acp_runtime, "approval_granted", return_value=False):
             self.assertEqual(runtime._approval_args(conversation), [])
             self.assertEqual(runtime._approval_args(ide), [])
 

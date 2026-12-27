@@ -365,7 +365,7 @@ class RestartKeepsAutoApprovalTest(RuntimeBase):
         self.assertIs(successor.auto_approve, True, "the resumed turn prompted with Auto-approve on")
         self.assertEqual(successor.predecessor, turn.id)
 
-    def test_a_snapshot_without_the_field_never_gains_auto_approval(self):
+    def test_a_snapshot_without_the_field_never_gains_the_recorded_approval(self):
         turn = self.paused()
         self.forget_approval(turn)
         runtime = self.restarted()
@@ -373,6 +373,20 @@ class RestartKeepsAutoApprovalTest(RuntimeBase):
         self.assertFalse(runtime._recovered_predecessor(self.scope, self.chat, reference).auto_approve)
         report = runtime.answer_decision(self.scope, turn.id, reference, "Yes")
         self.assertFalse(runtime._sessions[report["sessionId"]].auto_approve)
+
+    def test_a_resumed_chain_goes_quiet_when_the_operator_turns_the_window_on(self):
+        """The reported spam. A chain that recorded no approval still prompts
+        only while the window is off: with the operator's Auto-approve on, the
+        resumed turn runs as the switch says, not as the record says."""
+        turn = self.paused(auto_approve=False)
+        runtime = self.restarted()
+        reference = decision_id(self.chat, turn.id)
+        report = runtime.answer_decision(self.scope, turn.id, reference, "Yes")
+        successor = runtime._sessions[report["sessionId"]]
+        self.assertIs(successor.auto_approve, False)
+        self.assertTrue(runtime._auto_approve(successor))
+        self.assertIs(runtime._recovered_predecessor(self.scope, self.chat, reference), None,
+                      "the resumed turn left no live predecessor behind")
 
     def test_a_dropped_approval_is_recovered_by_a_fresh_operator_message(self):
         """A chain poisoned before the fix keeps its False, but once the pause is

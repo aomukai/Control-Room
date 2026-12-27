@@ -19,7 +19,7 @@ from uuid import uuid4
 import agent_stderr
 import rollover
 from agent_sandbox import NativeLaunch, sandbox_command
-from yolo import yolo_enabled
+from yolo import approval_granted
 from assistant_provider import _split_inline_images, MAX_INLINE_IMAGE_BASE64, loopback_base_url
 from memories import InputError, checked_path, clean_text, MAX_MESSAGE_BYTES
 from omp_catalog import OmpCatalog
@@ -895,9 +895,9 @@ class ACPRuntime(Runtime):
         """Whether YOLO may grant the runtime's own permission request outright.
 
         YOLO: approve every runtime request without surfacing a card. The
-        operator's window applies to every profile, a conversation included."""
-        enabled = getattr(session, "auto_approve", None)
-        return yolo_enabled(self._data_root) if enabled is None else enabled
+        operator's window is the master switch and applies to every profile, a
+        conversation included, whatever the session recorded."""
+        return approval_granted(self._data_root, getattr(session, "auto_approve", None))
 
     def _approval_args(self, session):
         # YOLO (auto-approve) for Oh My Pi: tell the CLI to never prompt, the way

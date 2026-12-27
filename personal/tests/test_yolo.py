@@ -3,7 +3,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from yolo import read_settings, write_settings, yolo_enabled, sandbox_enabled
+from yolo import (approval_granted, read_settings, write_settings, yolo_enabled,
+                  sandbox_enabled)
 
 
 class YoloSettingsTest(unittest.TestCase):
@@ -58,6 +59,22 @@ class YoloSettingsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             (Path(root) / "agent-settings.json").write_text("not json")
             self.assertFalse(yolo_enabled(root))
+
+    def test_the_window_grants_approval_whatever_the_session_recorded(self):
+        """A session that recorded False — a chain whose predecessor ran with the
+        window off, or whose snapshot predates the field — must still obey the
+        window the operator turns on, or Auto-approve is dead for that chain."""
+        with tempfile.TemporaryDirectory() as root:
+            self.assertFalse(approval_granted(root, False))
+            write_settings(root, yolo=True)
+            self.assertTrue(approval_granted(root, None))
+            self.assertTrue(approval_granted(root, False))
+            self.assertTrue(approval_granted(root, True))
+            # Turning the window off never revokes a grant a session recorded.
+            write_settings(root, yolo=False)
+            self.assertFalse(approval_granted(root, None))
+            self.assertFalse(approval_granted(root, False))
+            self.assertTrue(approval_granted(root, True))
 
 
 if __name__ == "__main__":

@@ -21,7 +21,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from agent_sandbox import NativeLaunch, native_allowed, sandbox_command, session_environment
-from yolo import read_settings, yolo_enabled
+from yolo import approval_granted, read_settings
 from assistant_provider import _split_inline_images, loopback_base_url, memory_excerpts
 from memories import MAX_MESSAGE_BYTES, InputError, checked_path, clean_text
 from chatgpt_auth import APP_NAME
@@ -2797,8 +2797,7 @@ class Runtime:
                 self._notification(session, method, params)
 
     def _auto_approve(self, session):
-        enabled = session.auto_approve
-        return yolo_enabled(self._data_root) if enabled is None else enabled
+        return approval_granted(self._data_root, session.auto_approve)
 
     def _request_approval(self, session, server, rpc_id, method, params):
         if self._auto_approve(session):
