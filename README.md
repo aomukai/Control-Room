@@ -147,3 +147,29 @@ The [architecture decision](docs/architecture/CONTINUITY.md) describes the curre
 ## License
 
 Control Room is released under the [MIT License](LICENSE). The source is at [github.com/aomukai/Control-Room](https://github.com/aomukai/Control-Room).
+
+### Long commands in native Codex IDE sessions
+
+On Linux with a running systemd user manager, a writable Codex IDE turn with
+the IDE sandbox off can start a command that survives the turn and a Control
+Room restart. From the agent's shell, for example, run
+
+```sh
+python3 "$CONTROL_ROOM_HELPERS/durable_work.py" start build-42 "Build the project" -- make all
+python3 "$CONTROL_ROOM_HELPERS/durable_work.py" list
+```
+
+The command runs in the current directory under the user's service manager,
+with its environment and no interactive input. Use absolute executable paths
+for project tools. A stable ID identifies one command in this memory store,
+conversation and workspace. Retry with the same ID, description, directory
+and arguments to recover the record. Choose a new ID for a deliberate rerun.
+A pending submission can be retried with the original invocation. Inspect an
+interrupted job before rerunning it, since it may have made partial changes.
+
+Later native turns receive open jobs and the five latest completions with
+paths to combined output and exit records. The data root retains arguments
+and output under `native-work/`. Keep secrets out of them. Stopping a turn
+or revoking workspace access does not stop an already launched service.
+To stop one manually, use `systemctl --user stop UNIT` with the unit name
+from `list`. Ordinary shell commands and subagents still follow their runtime’s lifetime.

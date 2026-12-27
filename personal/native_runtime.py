@@ -746,6 +746,10 @@ class Runtime:
             env.update(session_env)
             env["CODEX_HOME"] = "/profile/.codex"
             env["CONTROL_ROOM_HELPERS"] = helpers
+            if session.workspace:
+                from durable_work import scope
+                env["CONTROL_ROOM_WORK"] = str(scope(
+                    self._data_root, session.mycelium, session.conversation, session.workspace))
             if session.recall_server is not None:
                 env["CONTROL_ROOM_RECALL_URL"] = session.recall_server.url
             args += ["-c", 'shell_environment_policy.inherit="all"']
@@ -2334,6 +2338,12 @@ class Runtime:
             inputs.extend({"type": "image", "url": f"data:{mime};base64,{data}"} for mime, data in images)
             if not session.identity_text:
                 inputs.append({"type": "text", "text": context})
+            if session.native and session.workspace:
+                from durable_work import briefing, scope
+                jobs = scope(self._data_root, session.mycelium, session.conversation, session.workspace)
+                work_context = briefing(jobs)
+                if work_context:
+                    inputs.append({"type": "text", "text": work_context})
             if session.editor_context:
                 inputs.append({"type": "text", "text": session.editor_context})
             recall = self._turn_recall(session)
