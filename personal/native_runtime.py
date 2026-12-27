@@ -494,6 +494,9 @@ class _Session:
     # from this turn to a workspace, and the caller's explicit per-turn recall
     # selection for a conversation (never the IDE agent).
     native: bool = False
+    card_job: Path | None = None
+    private_checkout: str | None = None
+    helper_source: str | None = None
     work_service: object | None = field(default=None, repr=False)
     auto_approve: bool | None = None
     profile: str = "ide"
@@ -1404,6 +1407,8 @@ class Runtime:
                     runtime_name=self._runtime_name, provenance=provenance, identity=identity,
                     continuation_owner=continuation_owner, predecessor=session.predecessor,
                 )
+            if _helper and len(_helper) > 2:
+                session.helper_source = _helper[2]
             worker = threading.Thread(
                 target=self._run_with_work, args=(session, command, question, excerpts), daemon=True,
             )
@@ -1829,7 +1834,12 @@ class Runtime:
             # Record the decision and publish the resolution *before* the pending
             # request is consumed: a failure while resolving then leaves it
             # pending and answerable, never dropped with no decision delivered.
-            session.decisions.append((pending.rpc_id, decision))
+            if session.card_job:
+                from durable_work import publish
+                if not publish(session.card_job / ("decision-" + request_id), decision):
+                    raise ValueError("Approval already resolved.")
+            else:
+                session.decisions.append((pending.rpc_id, decision))
             if decision == "approve":
                 session.capture_approvals["auto-approved" if approval == "auto" else "approved"] += 1
             else:
@@ -1887,6 +1897,9 @@ class Runtime:
             if restart and not self._restart_available(s):
                 raise ValueError("Restart requires a host-owned IDE turn on the Control Room service with rollover depth remaining.")
             s.restart_requested = restart
+            if s.card_job:
+                from card_worker import command
+                command(s.card_job, "ripcord", None)
             s.ripcord_requested = True
             s.emit("rollover", stage="requested")
             return {"status": "requested"}
@@ -2217,6 +2230,9 @@ class Runtime:
                 if decision is not None:
                     self._cancel_decision(session, decision)
             if session.status not in TERMINAL:
+                if session.card_job:
+                    from card_worker import command
+                    command(session.card_job, "cancel", None)
                 session.set_status("cancelling")
                 stopped.append(session.id)
             status = session.status

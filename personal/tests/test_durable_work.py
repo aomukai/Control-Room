@@ -201,3 +201,82 @@ class WorkTest(unittest.TestCase):
             finally:
                 release.set()
                 server.shutdown()
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux user services")
+    def test_acp_restart(self):
+        import shutil
+        if not shutil.which("systemd-run") or subprocess.run(
+                ["systemctl", "--user", "show-environment"], stdout=subprocess.DEVNULL).returncode:
+            self.skipTest("no systemd user manager")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "jobs"
+            project = Path(tmp) / "project"
+            project.mkdir()
+            def git(*args):
+                subprocess.run(["git", *args], cwd=project, check=True, capture_output=True)
+            git("init")
+            (project / "file").write_text("committed")
+            git("add", "file")
+            git("-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-m", "initial")
+            (project / "file").write_text("dirty")
+            script = Path(tmp) / "fixture.py"
+            script.write_text("""
+import json, sys, time, pathlib, os
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg['method']
+    if method == 'initialize':
+        result = dict(protocolVersion=1)
+    elif method == 'session/new':
+        assert pathlib.Path('file').read_text() == 'committed'
+        result = dict(sessionId='test')
+    else:
+        text = msg['params']['prompt'][0]['text']
+        with open('file','a') as f:
+            f.write(text)
+        until = time.time()+10
+        while not os.path.exists('release') and time.time()<until:
+            time.sleep(.05)
+        print(json.dumps(dict(method='session/update', params=dict(sessionId='test', update=dict(
+            sessionUpdate='agent_message_chunk', content=dict(type='text', text=text))))), flush=True)
+        result = dict(stopReason='end_turn')
+    print(json.dumps(dict(id=msg['id'], result=result)), flush=True)
+""")
+            request = dict(action="acp", id="proof", objective="first", command=[sys.executable, str(script)])
+            launcher = ("import durable_work as w,sys,time,json,pathlib;"
+                        "s=w.TurnWork(pathlib.Path(sys.argv[1]),sys.argv[2]);"
+                        "print(s.address,flush=True);time.sleep(30)")
+            job = root / "proof"
+            checkout = job / "checkout"
+            def wait_for(predicate):
+                for _ in range(200):
+                    if predicate():
+                        return
+                    time.sleep(.05)
+                self.fail((job / "output").read_text() if (job / "output").exists() else "no output")
+            with subprocess.Popen([sys.executable, "-B", "-c", launcher, str(root),
+                                   str(project)], cwd=Path(work.__file__).parent,
+                                  stdout=subprocess.PIPE, text=True) as proc:
+                try:
+                    address = proc.stdout.readline().strip()
+                    self.assertTrue(address.startswith("/tmp/cr-work-"))
+                    self.addCleanup(shutil.rmtree, Path(address).parent, True)
+                    subprocess.check_call([sys.executable, "-B", Path(work.__file__).with_name("work_client.py"),
+                                           "acp", "proof", "first", "--", *request["command"]],
+                                          env=dict(os.environ, CONTROL_ROOM_WORK_SOCKET=address),
+                                          stdout=subprocess.DEVNULL)
+                    wait_for(lambda: (checkout / "file").exists() and "first" in (checkout / "file").read_text())
+                finally:
+                    proc.kill()
+                    proc.wait()
+            with closing(work.TurnWork(root, project)) as successor:
+                self.assertEqual(successor.dispatch(request)["state"], "running")
+                for _ in range(2):
+                    successor.dispatch(dict(action="send", id="proof", token="once", text="second"))
+                (checkout / "release").touch()
+                wait_for(lambda: (job / "result").exists())
+                info = successor.dispatch(dict(action="read", id="proof"))
+                self.assertEqual(info["answer"], "second")
+                self.assertEqual(info["replies"], 2)
+                self.assertEqual((checkout / "file").read_text(), "committedfirstsecond")
+                self.assertEqual((project / "file").read_text(), "dirty")

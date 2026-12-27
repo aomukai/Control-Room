@@ -310,8 +310,17 @@ class RestartGuard(TestCase):
             with self.assertRaises(ValueError):
                 restart_for_checkpoint(server, session)
             run.assert_not_called()
-            server.agents.active_sessions.return_value = []
+            server.agents.active_sessions.return_value = [dict(turnId="worker", durableHelper=True)]
+            query = server.conversations.db.return_value.__enter__.return_value.execute
+            query.return_value.fetchone.return_value = ("unattached",)
+            with self.assertRaises(ValueError):
+                restart_for_checkpoint(server, session)
+            query.return_value.fetchone.return_value = None
             run.return_value.returncode = 0
+            restart_for_checkpoint(server, session)
+            self.assertEqual(query.call_args.args[1], ('["worker"]',))
+            run.reset_mock()
+            server.agents.active_sessions.return_value = []
             restart_for_checkpoint(server, session)
             run.assert_called_once_with(["systemctl", "--user", "--no-block", "restart",
                                          "control-room.service"], capture_output=True, timeout=10)

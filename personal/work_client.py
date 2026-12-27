@@ -28,13 +28,17 @@ def main():
             subparser.add_argument("token")
         if action in ("send", "steer"):
             subparser.add_argument("text")
+    acp = actions.add_parser("acp")
+    acp.add_argument("id")
+    acp.add_argument("objective")
+    acp.add_argument("command", nargs="+")
     run = actions.add_parser("start")
     run.add_argument("id")
     run.add_argument("description")
     run.add_argument("command", nargs="+")
     args = parser.parse_args()
     request = vars(args)
-    if args.action in ("delegate", "local") and args.objective == "-":
+    if args.action in ("delegate", "local", "acp") and args.objective == "-":
         request["objective"] = sys.stdin.read()
     if args.action == "start":
         request["cwd"] = os.getcwd()

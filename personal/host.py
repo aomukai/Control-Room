@@ -68,7 +68,7 @@ SIMPLE_CHAT_ROUTE = re.compile(
 # The bridge to Mercury's settings API: two routes, reached through the same
 # loopback tool proxy Mercury already runs, authenticated by the browser session
 # cookie this host forwards verbatim.
-MERCURY_SETTINGS_ROUTE = re.compile(r"/api/mercury-settings/(cores|select)")
+MERCURY_SETTINGS_ROUTE = re.compile(r"/api/mercury-settings/(cores|select|bridges)")
 # The Agentic (local) core a personal-dashboard IDE turn runs on: the core
 # fields a tab may still send, which the host deliberately ignores for one.
 AGENTIC_CORE_ROUTE = "/api/agentic-core"
@@ -126,10 +126,14 @@ def restart_for_checkpoint(server, session):
         pending = server.conversations.pending_continuations(scope)
         if [row["turnId"] for row in pending] != [session.id]:
             raise ValueError("Expected exactly one recoverable checkpoint.")
-        if server.agents.active_sessions(scope) or server.simple_chat._live:
+        live = server.agents.active_sessions(scope)
+        if any(not item.get("durableHelper") for item in live) or server.simple_chat._live:
             raise ValueError("Another turn is active.")
+        surviving = [item["turnId"] for item in live]
         with server.conversations.db(scope) as db:
-            if db.execute("SELECT 1 FROM turns WHERE state='running' LIMIT 1").fetchone():
+            if db.execute("""SELECT 1 FROM turns WHERE state='running'
+                    AND id NOT IN (SELECT value FROM json_each(?)) LIMIT 1""",
+                    (json.dumps(surviving),)).fetchone():
                 raise ValueError("Another turn is active.")
         result = subprocess.run(["systemctl", "--user", "--no-block", "restart", "control-room.service"],
                                 capture_output=True, timeout=10)
@@ -519,7 +523,13 @@ class Handler(BaseHTTPRequestHandler):
         cookie = f"{pairing.cookie_name}={pairing.session}"
         url = mercury_settings.base_url()
         try:
-            if action == "cores":
+            if action == "bridges":
+                if not getattr(self.server, "personal_dashboard", False) or self.command not in ("GET", "POST"):
+                    raise KeyError(action)
+                data = self.body(("action",), ("platform", "settings")) if self.command == "POST" else None
+                status, payload = mercury_settings._request(
+                    url, self.command, "/settings/bridges", cookie, pairing.host, data)
+            elif action == "cores":
                 status, payload = mercury_settings.cores(url, cookie, pairing.host)
             else:
                 data = self.body(("scope", "coreId"))
