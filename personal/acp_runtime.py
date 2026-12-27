@@ -1884,6 +1884,29 @@ class AgentRuntimes:
                 scope, workspace, path, conversation, question, memories, **options
             )
 
+    def start_subagent(self, scope, parent_id, objective, *, selection=None):
+        """Commission a workspace-free child with its own continuation chain.
+
+        Only the host supplies a selection, the resolved (runtime, options)
+        returned by native_configuration. Never accept raw agent options.
+        """
+        runtime = self.for_turn(scope, parent_id)
+        with runtime._lock:
+            parent = runtime._get(scope, parent_id)
+            if parent.status != "running" or parent.closing or not parent.recall_enabled:
+                raise ValueError("A live parent with memory access is required.")
+            options = dict(parent.resume)
+            if selection is not None:
+                runtime_id, resolved = selection
+                options = dict(runtime_id=runtime_id, identity=options["identity"],
+                               provider=resolved["provider"], model=resolved.get("model"),
+                               effort=resolved.get("effort"), core_preset=resolved["core_preset"])
+            options.update(profile=CONVERSATION_PROFILE, continuation_owner="host",
+                           rollover=True, _parent=(parent.conversation, parent.id))
+        # Empty bindings keep ACP on its conversation transport, including on
+        # subsequent rollovers. Never inherit the parent's execution grant.
+        return self.start(options.pop("runtime_id"), scope, "", "", None, objective, [], **options)
+
     def continue_turn(self, session):
         """Start the host-owned continuation of a saved checkpoint.
 
