@@ -492,6 +492,7 @@ class _Session:
     # from this turn to a workspace, and the caller's explicit per-turn recall
     # selection for a conversation (never the IDE agent).
     native: bool = False
+    work_service: object | None = field(default=None, repr=False)
     auto_approve: bool | None = None
     profile: str = "ide"
     grant: dict | None = None
@@ -746,10 +747,8 @@ class Runtime:
             env.update(session_env)
             env["CODEX_HOME"] = "/profile/.codex"
             env["CONTROL_ROOM_HELPERS"] = helpers
-            if session.workspace:
-                from durable_work import scope
-                env["CONTROL_ROOM_WORK"] = str(scope(
-                    self._data_root, session.mycelium, session.conversation, session.workspace))
+            if getattr(session, "work_service", None):
+                env["CONTROL_ROOM_WORK_SOCKET"] = session.work_service.address
             if session.recall_server is not None:
                 env["CONTROL_ROOM_RECALL_URL"] = session.recall_server.url
             args += ["-c", 'shell_environment_policy.inherit="all"']
@@ -1401,7 +1400,7 @@ class Runtime:
                     continuation_owner=continuation_owner, predecessor=session.predecessor,
                 )
             worker = threading.Thread(
-                target=self._run, args=(session, command, question, excerpts), daemon=True,
+                target=self._run_with_work, args=(session, command, question, excerpts), daemon=True,
             )
             session.worker = worker
             self._sessions[session.id] = session
@@ -2240,6 +2239,13 @@ class Runtime:
             + json.dumps({"myceliumId": session.mycelium, "recollections": entries}, ensure_ascii=False)
         )
 
+    def _run_with_work(self, session, command, question, excerpts):
+        """Bind host tools before dispatching to any IDE protocol adapter."""
+        from durable_work import bind_turn
+
+        with bind_turn(self._data_root, session):
+            return self._run(session, command, question, excerpts)
+
     def _run(self, session, command, question, excerpts):
         server = None
         try:
@@ -2338,12 +2344,6 @@ class Runtime:
             inputs.extend({"type": "image", "url": f"data:{mime};base64,{data}"} for mime, data in images)
             if not session.identity_text:
                 inputs.append({"type": "text", "text": context})
-            if session.native and session.workspace:
-                from durable_work import briefing, scope
-                jobs = scope(self._data_root, session.mycelium, session.conversation, session.workspace)
-                work_context = briefing(jobs)
-                if work_context:
-                    inputs.append({"type": "text", "text": work_context})
             if session.editor_context:
                 inputs.append({"type": "text", "text": session.editor_context})
             recall = self._turn_recall(session)

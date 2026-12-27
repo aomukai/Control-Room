@@ -819,6 +819,8 @@ class ACPRuntime(Runtime):
             native = NativeLaunch(profile, session.path, settings, workspace_id=session.workspace,
                                   data_root=self._data_root)
             env["CONTROL_ROOM_HELPERS"] = str(Path(__file__).resolve().parent)
+            if getattr(session, "work_service", None):
+                env["CONTROL_ROOM_WORK_SOCKET"] = session.work_service.address
             argv = [str(Path(command).resolve(strict=True))]
             argv.extend(native.argument(arg) for arg in (*argv_prefix, *self.config["args"]))
             # Keep OMP's session lookup, usage meter and delegated transcripts in

@@ -1,5 +1,5 @@
 """Long commands for unrestricted native sessions on Linux with systemd --user."""
-import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -7,6 +7,8 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import socketserver
+import threading
 import sys
 import tempfile
 import time
@@ -65,13 +67,13 @@ def describe(job):
     return info
 
 
-def start(root, name, description, argv):
+def start(root, name, description, argv, *, cwd=None):
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) or not argv or len(description) > 200:
         raise ValueError("Use a short stable ID, description (max 200 characters) and command.")
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     job = root / name
     job.mkdir(mode=0o700, exist_ok=True)
-    request = dict(argv=argv, description=description, cwd=os.getcwd())
+    request = dict(argv=argv, description=description, cwd=cwd or os.getcwd())
     if not publish(job / "request", request):
         if request != json.loads((job / "request").read_text()):
             raise ValueError("This ID already names different work.")
@@ -93,9 +95,7 @@ def listing(root):
 
 
 def briefing(root):
-    if not shutil.which("systemd-run") and not root.exists():
-        return ""
-    usage = ('For long commands use python3 "$CONTROL_ROOM_HELPERS/durable_work.py" '
+    usage = ('For long commands use python3 "$CONTROL_ROOM_HELPERS/work_client.py" '
              'start ID "description" -- executable args. Use list to check results. '
              'Jobs run in independent user services with the service environment. '
              'Reuse the same ID on retry. Read the log path for output. '
@@ -112,22 +112,79 @@ def briefing(root):
         return usage + "Work status unavailable. Check before retrying. " + str(error)
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    actions = parser.add_subparsers(dest="action", required=True)
-    actions.add_parser("list")
-    run = actions.add_parser("start")
-    run.add_argument("id")
-    run.add_argument("description")
-    run.add_argument("command", nargs="+")
-    args = parser.parse_args()
-    root = Path(os.environ["CONTROL_ROOM_WORK"])
-    print(json.dumps(listing(root) if args.action == "list" else
-                     start(root, args.id, args.description, args.command)))
+@contextmanager
+def bind_turn(data_root, session):
+    """The host supplies the validated access decision and scope, never the client."""
+    if not (session.native and session.workspace and shutil.which("systemd-run")):
+        yield
+        return
+    root = scope(data_root, session.mycelium, session.conversation, session.workspace)
+    try:
+        service = TurnWork(root, session.path)
+    except OSError:
+        # Lack of a private listener must not prevent an ordinary IDE turn.
+        yield
+        return
+    previous = session.editor_context
+    try:
+        session.work_service = service
+        session.editor_context = "\n".join(filter(None, (previous, briefing(root))))
+        yield
+    finally:
+        session.editor_context = previous
+        session.work_service = None
+        service.close()
 
 
-if __name__ == "__main__":
-    if sys.argv[1:2] == ["_worker"]:
-        worker(Path(sys.argv[2]))
-    else:
-        main()
+class _Request(socketserver.StreamRequestHandler):
+    def handle(self):
+        self.connection.settimeout(5)
+        try:
+            raw = self.rfile.readline(131073)
+            if len(raw) > 131072 or not raw.endswith(b"\n"):
+                raise ValueError("Invalid work request.")
+            reply = {"value": self.server.dispatch(json.loads(raw))}
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError,
+                subprocess.SubprocessError) as error:
+            reply = {"error": str(error)}
+        self.wfile.write(json.dumps(reply).encode() + b"\n")
+
+
+class TurnWork:
+    """A private, turn-scoped listener. Jobs outlive the listener and host."""
+
+    def __init__(self, root, workspace):
+        self.root = root
+        self.workspace = Path(workspace).resolve(strict=True)
+        # Keep the socket path below Linux's limit even with a long profile path.
+        self.directory = tempfile.TemporaryDirectory(prefix="cr-work-", dir="/tmp")
+        self.address = str(Path(self.directory.name) / "work")
+        self.server = socketserver.UnixStreamServer(self.address, _Request)
+        self.server.dispatch = self.dispatch
+        self.thread = threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join()
+        self.directory.cleanup()
+
+    def dispatch(self, request):
+        if request == {"action": "list"}:
+            return listing(self.root)
+        if (not isinstance(request, dict) or request.get("action") != "start"
+                or set(request) != {"action", "id", "description", "command", "cwd"}
+                or not all(isinstance(request[k], str) for k in ("id", "description", "cwd"))
+                or not isinstance(request["command"], list)
+                or not all(isinstance(a, str) and chr(0) not in a for a in request["command"])):
+            raise ValueError("Invalid work request.")
+        cwd = Path(request["cwd"]).resolve(strict=True)
+        if not cwd.is_dir() or not cwd.is_relative_to(self.workspace):
+            raise ValueError("Start work inside the granted workspace.")
+        return start(self.root, request["id"], request["description"], request["command"],
+                     cwd=str(cwd))
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["_worker"]:
+    worker(Path(sys.argv[2]))

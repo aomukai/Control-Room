@@ -148,16 +148,24 @@ The [architecture decision](docs/architecture/CONTINUITY.md) describes the curre
 
 Control Room is released under the [MIT License](LICENSE). The source is at [github.com/aomukai/Control-Room](https://github.com/aomukai/Control-Room).
 
-### Long commands in native Codex IDE sessions
+### Control Room long commands across IDE harnesses
 
-On Linux with a running systemd user manager, a writable Codex IDE turn with
-the IDE sandbox off can start a command that survives the turn and a Control
-Room restart. From the agent's shell, for example, run
+On Linux with a running systemd user manager, Control Room provides the
+same durable command service to Codex and ACP harnesses (including OpenCode
+and Oh My Pi) in writable IDE turns with the sandbox off. Confined turns
+and workspace-free chat have no host command service. Jobs survive a turn
+or Control Room restart. From the agent's shell, for example, run
 
 ```sh
-python3 "$CONTROL_ROOM_HELPERS/durable_work.py" start build-42 "Build the project" -- make all
-python3 "$CONTROL_ROOM_HELPERS/durable_work.py" list
+python3 "$CONTROL_ROOM_HELPERS/work_client.py" start build-42 "Build the project" -- make all
+python3 "$CONTROL_ROOM_HELPERS/work_client.py" list
 ```
+
+The helper sends requests to a private socket owned by Control Room for
+the current turn. The host selects the registry and checks that the working
+directory is inside the granted workspace. The registry key excludes the
+harness and model. Switching either within the same conversation preserves
+the job list.
 
 The command runs in the current directory under the user's service manager,
 with its environment and no interactive input. Use absolute executable paths

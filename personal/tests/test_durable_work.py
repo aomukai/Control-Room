@@ -1,4 +1,8 @@
 import json
+import os
+from contextlib import closing
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 from pathlib import Path
 import subprocess
 import sys
@@ -43,10 +47,19 @@ class WorkTest(unittest.TestCase):
             argv = [sys.executable, "-c", script]
             launcher = ("import sys, time, pathlib; sys.path.insert(0, sys.argv[1]); "
                         "import durable_work as w; "
-                        "w.start(pathlib.Path.cwd(), 'proof', 'proof', sys.argv[2:]); time.sleep(20)")
+                        "s=w.TurnWork(pathlib.Path.cwd(), pathlib.Path.cwd()); "
+                        "print(s.address, flush=True); time.sleep(20)")
+            client = Path(work.__file__).with_name("work_client.py")
+            command = [sys.executable, "-B", client, "start", "proof", "proof", "--", *argv]
             with subprocess.Popen([sys.executable, "-B", "-c", launcher,
-                                   str(Path(work.__file__).parent), *argv], cwd=root) as process:
+                                   str(client.parent)], stdout=subprocess.PIPE,
+                                  text=True, cwd=root) as process:
                 try:
+                    address = process.stdout.readline().strip()
+                    self.assertTrue(address.startswith("/tmp/cr-work-"))
+                    self.addCleanup(shutil.rmtree, Path(address).parent, True)
+                    subprocess.check_output(command, cwd=root,
+                                            env=dict(os.environ, CONTROL_ROOM_WORK_SOCKET=address))
                     log = root / "proof/output"
                     for _ in range(100):
                         if log.exists() and log.stat().st_size:
@@ -65,9 +78,46 @@ class WorkTest(unittest.TestCase):
                 time.sleep(.05)
             original = work.listing(root)[0]
             self.assertEqual(original["exit"], 0)
-            import os
-            retry = subprocess.check_output(
-                [sys.executable, "-B", work.__file__, "start", "proof", "proof", "--", *argv],
-                cwd=root, env=dict(os.environ, CONTROL_ROOM_WORK=tmp))
+            with closing(work.TurnWork(root, root)) as successor:
+                retry = subprocess.check_output(command, cwd=root,
+                                                env=dict(os.environ, CONTROL_ROOM_WORK_SOCKET=successor.address))
             self.assertEqual(json.loads(retry), original)
             self.assertEqual(log.read_text(), "started\nfinished\n")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux native IDE")
+    def test_protocol_switch_and_confinement(self):
+        from native_runtime import Runtime
+        from acp_runtime import ACPRuntime
+
+        with tempfile.TemporaryDirectory() as tmp, patch("shutil.which", return_value="systemd-run"):
+            root = Path(tmp)
+            workspace = root / "project"
+            workspace.mkdir()
+            for adapter, native in [(Runtime, True), (ACPRuntime, True), (ACPRuntime, False)]:
+                runtime = object.__new__(adapter)
+                runtime._data_root = root
+                session = SimpleNamespace(native=native, workspace="grant", mycelium="store",
+                                          conversation="chat", path=workspace, editor_context="initial",
+                                          work_service=None)
+                def run(turn, *args):
+                    if not native:
+                        self.assertIsNone(turn.work_service)
+                        self.assertEqual(turn.editor_context, "initial")
+                        return
+                    service = turn.work_service
+                    self.assertIn("work_client.py", turn.editor_context)
+                    self.assertRaises(ValueError, service.dispatch, dict(action="list", root=tmp))
+                    self.assertRaises(ValueError, service.dispatch, dict(
+                        action="start", cwd=tmp, command=["true"], description="test", id="outside"))
+                    if adapter is Runtime:
+                        job = service.root / "first"
+                        job.mkdir(parents=True)
+                        work.publish(job / "request", dict(description="shared build"))
+                        work.publish(job / "result", dict(exit=0, finished=1))
+                    else:
+                        self.assertIn("shared build", turn.editor_context)
+                        self.assertEqual(service.dispatch({"action": "list"})[0]["state"], "done")
+                runtime._run = Mock(side_effect=run)
+                runtime._run_with_work(session, None, "", [])
+                runtime._run.assert_called_once()
+                self.assertIsNone(session.work_service)
