@@ -16,6 +16,15 @@ ROUTE = "/v1/responses"
 MODEL = re.compile(r"[A-Za-z0-9._:/-]{1,128}")
 SAFE_CODE = re.compile(r"[a-z][a-z0-9_]{0,95}")
 SAFE_REQUEST_ID = re.compile(r"req_[a-zA-Z0-9_-]{1,120}")
+# The Codex client names the conversation it continues on every request, and the
+# provider routes its prompt cache by that identity. The bridge must carry these
+# upstream: replaying them as an anonymous client is what leaves a continuation
+# with only the static prompt prefix cached.
+AFFINITY_HEADERS = (
+    "session-id", "thread-id", "x-client-request-id", "x-codex-window-id",
+    "x-codex-turn-metadata", "x-codex-beta-features", "originator",
+)
+HEADER_VALUE = re.compile(r"[\x21-\x7e][\x20-\x7e]{0,2047}")
 MAX_BODY = 8 * 1024 * 1024
 MAX_LINE = 2 * 1024 * 1024
 MAX_STREAM = 32 * 1024 * 1024
@@ -81,6 +90,22 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass  # Never log capability headers, request bodies, or tool context.
 
+    def _affinity(self):
+        """The conversation identity the client sent, or ``None`` when malformed.
+
+        Only the allow-listed names leave this process, each as a single bounded
+        printable value, so a client cannot smuggle a header or a newline
+        upstream through the bridge."""
+        carried = {}
+        for name in AFFINITY_HEADERS:
+            values = self.headers.get_all(name, [])
+            if not values:
+                continue
+            if len(values) != 1 or not HEADER_VALUE.fullmatch(values[0]):
+                return None
+            carried[name] = values[0]
+        return carried
+
     def do_POST(self):
         proxy = self.server.proxy
         headers = self.headers
@@ -97,6 +122,10 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if self.path != ROUTE:
             self._error(404, "Unknown local model transport route.")
+            return
+        affinity = self._affinity()
+        if affinity is None:
+            self._error(400, "Expected one well-formed copy of each conversation header.")
             return
         sizes = headers.get_all("Content-Length", [])
         if (
@@ -137,22 +166,26 @@ class _Handler(BaseHTTPRequestHandler):
         if not proxy._claim():
             self._error(429, "This Codex turn reached the local model transport request limit.")
             return
-        self._forward(proxy, body)
+        self._forward(proxy, body, affinity)
 
-    def _forward(self, proxy, body):
+    def _forward(self, proxy, body, affinity):
         connection = _connection()
         network = None
         stream_started = False
+        headers = {
+            "Authorization": "Bearer " + proxy._token,
+            "Content-Type": "application/json", "Accept": "text/event-stream",
+            "User-Agent": "Control-Room/1.0", "originator": "Control Room",
+        }
+        # The client's own conversation identity outranks the anonymous default
+        # above, so a continuation reaches the provider as the same conversation.
+        headers.update(affinity)
         try:
             connection.connect()
             network = connection.sock
             if not proxy._track(network):
                 return
-            connection.request("POST", ROUTE, body, {
-                "Authorization": "Bearer " + proxy._token,
-                "Content-Type": "application/json", "Accept": "text/event-stream",
-                "User-Agent": "Control-Room/1.0", "originator": "Control Room",
-            })
+            connection.request("POST", ROUTE, body, headers)
             if proxy.effort is not None:
                 proxy.observed["transmittedEffort"] = proxy.effort
             with connection.getresponse() as response:

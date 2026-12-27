@@ -976,3 +976,43 @@ on its `main`.
   version.json, cookies.txt, status-section.md} for the verify-only pass, and
   evidence/attempt-1/ for the restarting pass.
 - Verdict: PASS.
+
+## Astra prompt cache: plan-bridge identity fix written and tested, effect test blocked (2026-12-27)
+- The Codex Plan bridge (`personal/plan_proxy.py`) discarded the client's conversation
+  identity and re-issued every upstream request as an anonymous `Control Room` client. It now
+  allow-lists and forwards `session-id`, `thread-id`, `x-client-request-id`, `x-codex-window-id`,
+  `x-codex-turn-metadata`, `x-codex-beta-features` and `originator`, each accepted only as one
+  bounded printable value and otherwise refused with 400 before any upstream request; the plan
+  token still replaces `Authorization`, and the anonymous `User-Agent`/`originator` defaults
+  remain the fallback. Branch `fix/plan-bridge-conversation-identity` off `3747420` (== `origin/main`).
+  `personal/tests/test_plan_proxy_affinity.py` 4 passed; `test_reasoning_effort.py` +
+  `test_chatgpt_plan_web.py` 14 passed, 1 skipped.
+- The effect is **not** measured. The ChatGPT plan window answers
+  `subscription_sharing_usage_limit_exceeded` (zero-token, ~1 s) on every attempt since
+  2026-12-26T19:01:42Z, and a one-request turn earlier in the same session did succeed, so the
+  window opens and closes within minutes and cannot be predicted. Nothing is merged and nothing is
+  deployed; the live host still serves the pre-fix module, because a module loads once per process
+  (`host.py:1590` imports `native_runtime` lazily, and `native_runtime` imports `plan_proxy` at its
+  top level), and MainPID 2956264 started 03:15:17 — before this fix was written.
+- Measurement is armed and cheap: detached `workshops/ninereeds/astra-cache-probe/run_window.sh`
+  polls every 60 s with `replay_cache_probe.py matrix` — the exact body a real Codex client sent,
+  replayed three times per header arm at `api.openai.com/v1/responses` — and then runs the codex
+  A/B `live_affinity_ab.py`, so the two probes cannot race for one window. Results land in that
+  directory (`window_result.txt`, `live_ab_result.txt`).
+- New evidence *against* the header hypothesis, recorded in
+  `workshops/ninereeds/astra-cache-findings.md` §6-8: codex already sent `prompt_cache_key` (the
+  session uuid) in the request body, which the bridge forwarded verbatim, and both A/B arms
+  reported the same single request (`input=11475 cached=7424`). Two more clients' headers stay
+  dropped and untested (`x-codex-exclude`, `x-codex-exclude-stream-fields`,
+  `x-openai-internal-codex-responses-lite`). Independently measured for the record: the other
+  plan-route client, `chatgpt_plan.py` (the OMP card, which sends no codex header and no
+  `prompt_cache_key`), reports 6.95% cached over 371 requests in 13 `control-plan/gpt-6.3-astra`
+  sessions (521,216 cached of 7,501,660 input; only 33 requests cached at all) — the endpoint
+  does serve cached tokens, it just never finds a matching conversation prefix.
+- Until the measurement lands: run Astra on card `f903c81955284319a212ec2de4944dbb` (**Astra Low ·
+  Codex Native (defaults)**), the only route with a verified extending cache (~99%); treat
+  `da4adfb0` (Codex Plan) as the expensive route. The plan token's audience is
+  `https://api.openai.com/v1`, so the bridge cannot simply borrow codex's own
+  `chatgpt.com/backend-api` transport. Loading any bridge change into production needs a
+  `control-room.service` restart, which SIGKILLs live agent sessions — an operator decision.
+- Verdict: PENDING — fix written and unit-tested; nothing merged or deployed.
