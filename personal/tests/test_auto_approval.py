@@ -10,15 +10,17 @@ manual path and existing clients unchanged.
 Run with PYTHONPATH=personal python3 -B -m unittest discover -s personal/tests.
 """
 
+import json
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 from acp_runtime import ACPRuntime
+from conversations import decision_id
 from host import NATIVE_ROUTE, Handler
 from memories import InputError
-from native_runtime import APPROVAL_DETAIL_CAP, CONVERSATION_PROFILE
+from native_runtime import APPROVAL_DETAIL_CAP, CONVERSATION_PROFILE, Runtime
 from tests.test_pending_decisions import RuntimeBase
 from yolo import write_settings
 
@@ -305,6 +307,86 @@ class AcpApprovalTest(_DecideRoute):
         self.assertEqual((status, payload), (200, {"status": "running"}))
         self.assertEqual(turn.capture_approvals["auto-approved"], 1)
         self.assertEqual(list(turn.decisions), [(7, "approve")])
+
+
+class RestartKeepsAutoApprovalTest(RuntimeBase):
+    """A host restart must not silently drop Auto-approve from a resumed chain.
+
+    A continuation inherits its predecessor's effective approval rather than
+    re-reading the operator's window. ``_rebuilt_predecessor`` rebuilds the
+    predecessor a restart left without a live session, so it must report the
+    flag the live predecessor carried. Before the snapshot recorded it, the
+    rebuilt turn kept ``_Session``'s ``None`` default, the successor read that as
+    not-True, and an automatic continuation prompted even with Auto-approve on."""
+
+    def setUp(self):
+        super().setUp()
+        write_settings(self.tmp.name, sandbox=False, yolo=True)
+
+    def paused(self, turn_id="b" * 32, *, auto_approve=True):
+        """A live checkpoint that stopped for the user, carrying ``auto_approve``."""
+        turn = self.session(turn_id, prose=False, ripcord_payload=None, auto_approve=auto_approve)
+        self.store.seed(self.chat, turn.id, state="running")
+        self.accept(turn, ask_user="Which file should I change?")
+        self.finish(turn)
+        return turn
+
+    def restarted(self):
+        """A fresh runtime on the same store: no live session survives."""
+        runtime = Runtime(self.tmp.name, conversations=self.store)
+        runtime._sealed_checkpoint = lambda session, workspace, read=False: "body"
+        runtime._run = lambda *args, **kwargs: None
+        runtime._recall_enabled = lambda *args: True
+        return runtime
+
+    def forget_approval(self, turn):
+        """Strip the field from the durable snapshot: a row written before it
+        existed, which recovery must read as unknown."""
+        snapshot = self.store.decision_snapshot(self.scope, turn.id)
+        self.assertIs(snapshot["auto_approve"], True)
+        snapshot.pop("auto_approve")
+        with self.store.db(self.scope) as db:
+            db.execute("UPDATE pending_decisions SET continuation=? WHERE scope=? AND turn=?",
+                       (json.dumps(snapshot), self.scope, turn.id))
+
+    def test_the_snapshot_records_the_effective_approval(self):
+        turn = self.paused()
+        self.assertTrue(turn.auto_approve)
+        self.assertIs(self.store.decision_snapshot(self.scope, turn.id)["auto_approve"], True)
+
+    def test_a_rebuilt_predecessor_restores_auto_approval_to_its_successor(self):
+        turn = self.paused()
+        runtime = self.restarted()
+        reference = decision_id(self.chat, turn.id)
+        predecessor = runtime._recovered_predecessor(self.scope, self.chat, reference)
+        self.assertIs(predecessor.auto_approve, True)
+        report = runtime.answer_decision(self.scope, turn.id, reference, "Yes")
+        successor = runtime._sessions[report["sessionId"]]
+        self.assertIs(successor.auto_approve, True, "the resumed turn prompted with Auto-approve on")
+        self.assertEqual(successor.predecessor, turn.id)
+
+    def test_a_snapshot_without_the_field_never_gains_auto_approval(self):
+        turn = self.paused()
+        self.forget_approval(turn)
+        runtime = self.restarted()
+        reference = decision_id(self.chat, turn.id)
+        self.assertFalse(runtime._recovered_predecessor(self.scope, self.chat, reference).auto_approve)
+        report = runtime.answer_decision(self.scope, turn.id, reference, "Yes")
+        self.assertFalse(runtime._sessions[report["sessionId"]].auto_approve)
+
+    def test_a_dropped_approval_is_recovered_by_a_fresh_operator_message(self):
+        """A chain poisoned before the fix keeps its False, but once the pause is
+        resolved a new user turn has no predecessor and reads the window afresh."""
+        turn = self.paused(auto_approve=False)
+        reference = decision_id(self.chat, turn.id)
+        self.store.claim_decision(self.scope, turn.id, reference)
+        self.store.mark_decision_cancelled(self.scope, turn.id, reference, "Abandoned.")
+        runtime = self.restarted()
+        report = runtime.start(self.scope, "ws", self.workspace_path, self.chat,
+                               "Start a fresh task.", [], rollover=True)
+        successor = runtime._sessions[report["sessionId"]]
+        self.assertIsNone(successor.predecessor)
+        self.assertIs(successor.auto_approve, True)
 
 
 if __name__ == "__main__":

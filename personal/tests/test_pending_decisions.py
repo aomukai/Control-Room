@@ -32,6 +32,7 @@ from memories import InputError, Library as MemoryLibrary, STATE_KINDS, ensure_c
 from memory_access import MemoryAccess
 from native_runtime import CONTINUATION_QUESTION, Runtime, _Session
 from openai_provider import OpenAICompatible
+from yolo import write_settings
 
 PAYLOAD = ("Objective: ship the durable decision pause\n"
            "Verified: the store round-trips it\n"
@@ -800,6 +801,33 @@ class HeadlessCardRestartTest(unittest.TestCase):
         # A second adoption starts nothing: one successor per checkpoint.
         fresh.adopt_pending()
         self.assertEqual(fresh.started, [(armed.runtime_id, successor)])
+
+    def test_a_re_adopted_continuation_keeps_the_operators_auto_approval(self):
+        """The resumed automatic continuation must not prompt for approval with
+        Auto-approve on. A restart rebuilt its predecessor from the durable
+        snapshot, so the snapshot must carry the predecessor's effective flag."""
+        from time import monotonic, sleep
+        write_settings(self.root, sandbox=False, yolo=True)
+        armed = self.adoptable_turn()
+        self.assertTrue(armed.turn.auto_approve)
+        with self.chats.db(self.scope) as db:
+            stored = db.execute("SELECT continuation_snapshot FROM turns WHERE id=?",
+                                (armed.turn.id,)).fetchone()
+        self.assertIs(json.loads(stored["continuation_snapshot"])["auto_approve"], True)
+        self.registry.close()
+        fresh = self.registry = self.restarted()
+        fresh.adopt_pending()
+        end = monotonic() + 5
+        while monotonic() < end:
+            if self.turn_row(armed.chat, armed.turn.id)["continuation"]["state"] == "started":
+                break
+            sleep(.02)
+        recorded = self.turn_row(armed.chat, armed.turn.id)
+        self.assertEqual(recorded["continuation"]["state"], "started")
+        successor = recorded["continuation"]["sessionId"]
+        restored = fresh.card_items[armed.runtime_id]
+        self.assertIs(restored._sessions[successor].auto_approve, True,
+                      "the re-adopted continuation prompted with Auto-approve on")
 
     def test_a_record_without_the_card_identity_is_refused_not_substituted(self):
         """A decision written before the snapshot carried the card's cli and

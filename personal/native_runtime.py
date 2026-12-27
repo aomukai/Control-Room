@@ -1435,7 +1435,9 @@ class Runtime:
         against the durable conversation row, so a rebuilt turn is never the one
         a default would guess. ``waiting`` is the difference between the two
         pauses: a decision waits for the user's reply, a pending continuation
-        waits only for its sealed checkpoint to be armed."""
+        waits only for its sealed checkpoint to be armed. The recorded approval
+        restores the flag the live predecessor carried, so a rebooted chain does
+        not silently drop the operator's Auto-approve."""
         if self._conversations is None or not isinstance(snapshot, dict):
             return None
         digest, resume = snapshot.get("digest"), snapshot.get("resume")
@@ -1470,6 +1472,13 @@ class Runtime:
         session.continuation_owner = owner if owner in ("host", "caller") else "host"
         session.profile = profile
         session.resume = dict(resume)
+        # The predecessor's effective approval travels with the chain: a
+        # continuation inherits it and never re-reads the operator's window, so
+        # the rebooted predecessor must report the same flag the live one did.
+        # A snapshot written before this field existed is unknown, so it fails
+        # closed — the successor never gains an approval its predecessor was
+        # never recorded as having.
+        session.auto_approve = snapshot.get("auto_approve") is True
         return session
 
     def _recovered_predecessor(self, mycelium_id, conversation_id, decision_id):
@@ -2122,7 +2131,9 @@ class Runtime:
         against Mycelium, the binding says which turn it belongs to, and the
         options are exactly the ones this turn was started with. The per-request
         memory grant is deliberately absent: it is ephemeral consent, required
-        again on a fresh start."""
+        again on a fresh start. The effective auto-approval is recorded because a
+        continuation inherits its predecessor's flag rather than re-reading the
+        operator's window, so a rebooted predecessor must reproduce it."""
         resume = session.resume if isinstance(session.resume, dict) else {}
         preset = resume.get("core_preset")
         runtime_id = resume.get("runtime_id")
@@ -2133,6 +2144,7 @@ class Runtime:
         return {
             "digest": session.ripcord_digest,
             "owner": session.continuation_owner,
+            "auto_approve": session.auto_approve is True,
             "workspaceId": session.workspace,
             "path": session.path,
             "resume": {
