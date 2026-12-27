@@ -55,7 +55,14 @@ class ExecutionModeTest(unittest.TestCase):
 
     def test_explicit_disable_keeps_unsupported_runtimes_unavailable(self):
         self._disable_sandbox()
-        for runtime_id in (None, "oh-my-pi", "codex", "custom"):
+        # Windows direct launch also covers Oh My Pi and the per-card runtimes
+        # built from its isolated profiles (plus OpenCode cards).
+        for runtime_id in ("oh-my-pi", "omp-card-abc", "opencode-card-abc"):
+            self.assertEqual(
+                execution_mode(self.root, runtime_id, platform="win32", bwrap=""),
+                "direct",
+            )
+        for runtime_id in (None, "codex", "custom"):
             with self.assertRaisesRegex(RuntimeError, "supported only for OpenCode"):
                 execution_mode(self.root, runtime_id, platform="win32", bwrap="")
 

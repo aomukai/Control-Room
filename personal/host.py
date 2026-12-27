@@ -878,11 +878,12 @@ class Handler(BaseHTTPRequestHandler):
             elif self.command == "POST" and key is None:
                 self.json(201, presets.create(self.body(
                     ("name",),
-                    ("endpoint", "model", "cli", "internet", "parentId", "contextWindow", "maxTokens", "effort"),
+                    ("endpoint", "model", "cli", "harness", "internet", "parentId", "contextWindow",
+                     "maxTokens", "effort"),
                 )))
             elif self.command == "PUT" and key is not None:
                 data = self.body((), ("name", "contextWindow", "maxTokens", "endpoint", "model",
-                                      "cli", "internet", "parentId", "effort"))
+                                      "cli", "harness", "internet", "parentId", "effort"))
                 self.json(200, presets.configure(key, data))
             elif self.command == "DELETE" and key is not None:
                 self.json(200, presets.archive(key))
@@ -948,10 +949,10 @@ class Handler(BaseHTTPRequestHandler):
         provider = route.get("provider", "configured")
         if provider not in ("configured", "chatgpt-plan", "openai-compatible"):
             raise InputError("Choose an available provider.")
-        from acp_runtime import omp_card
+        from acp_runtime import omp_card, opencode_card
         if card_id and provider == "chatgpt-plan":
             return ("openai", "OpenAI")
-        if card_id and omp_card(route):
+        if card_id and (omp_card(route) or opencode_card(route)):
             agent = self.server.agents.card_runtime(route, required=False)
             destination = agent.memory_destination("configured")
         elif provider == "openai-compatible":
@@ -970,9 +971,9 @@ class Handler(BaseHTTPRequestHandler):
         """Display-only endpoint and model for the memory notice, never a key."""
         model = route.get("model") if isinstance(route.get("model"), str) else None
         endpoint = None
-        from acp_runtime import omp_card
+        from acp_runtime import omp_card, opencode_card
         try:
-            if card_id and omp_card(route):
+            if card_id and (omp_card(route) or opencode_card(route)):
                 endpoint = self.server.agents.card_runtime(route, required=False).config.get("endpoint")
             elif route.get("provider", "configured") == "openai-compatible":
                 endpoint = self.server.openai_providers.agent_snapshot(route.get("runtimeId"))[0].get("baseUrl")

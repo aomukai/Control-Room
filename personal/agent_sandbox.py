@@ -179,6 +179,13 @@ def resolve_mounts(workspace_id=None, *, data_root=None, path=None):
 
 
 DIRECT_HOST_RUNTIMES = frozenset({"opencode"})
+# Windows local extension: Oh My Pi runs natively too (its ACP runtime and the
+# per-card omp-card-* runtimes use the same executable and isolated profile).
+def _direct_host_runtime(runtime_id):
+    return (bool(runtime_id)
+            and (runtime_id in DIRECT_HOST_RUNTIMES or runtime_id == "oh-my-pi"
+                 or str(runtime_id).startswith("omp-card-")
+                 or str(runtime_id).startswith("opencode-card-")))
 
 
 def execution_mode(data_root=None, runtime_id=None, *, platform=None, bwrap=None):
@@ -213,9 +220,9 @@ def execution_mode(data_root=None, runtime_id=None, *, platform=None, bwrap=None
             "Sandboxed agent runtimes require Linux Bubblewrap and cannot run on this platform. "
             "Explicitly disable the sandbox in Settings to run a supported runtime directly on the host."
         )
-    if not runtime_id or runtime_id not in DIRECT_HOST_RUNTIMES:
+    if not _direct_host_runtime(runtime_id):
         raise RuntimeError(
-            "Direct host execution without Bubblewrap is supported only for OpenCode. "
+            "Direct host execution without Bubblewrap is supported only for OpenCode and Oh My Pi. "
             "This runtime is unavailable on this platform."
         )
     return "direct"

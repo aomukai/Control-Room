@@ -23,7 +23,7 @@ from agent_sandbox import NativeLaunch, direct_launch, execution_mode, sandbox_c
 from yolo import yolo_enabled
 from assistant_provider import _split_inline_images, MAX_INLINE_IMAGE_BASE64, loopback_base_url
 from memories import InputError, checked_path, clean_text, MAX_MESSAGE_BYTES
-from omp_catalog import OmpCatalog
+from omp_catalog import OmpCatalog, KEY_ENV as PROVIDER_KEY_ENV
 from omp_tunnel import prepare_tunnel
 from zvec_grep import mcp_server as _zvec_grep_mcp
 from native_runtime import (Runtime, _AppServer, DISPLAY_MESSAGE_CHARS, MAX_EVENTS, TURN_TIMEOUT,
@@ -35,6 +35,44 @@ from runtime_discovery import RUNTIME_ID, RuntimeSettings, custom_row, discovere
 from transcript import render_records, transcript_records
 
 logger = logging.getLogger(__name__)
+
+# Windows has no dir_fd, O_NOFOLLOW/O_DIRECTORY/O_NONBLOCK or os.pread. The OMP
+# session readers below use descriptor-relative traversal on POSIX and a checked
+# path walk on Windows (refusing symlinks and other reparse points).
+_WINDOWS = sys.platform == "win32"
+_WINDOWS_REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+
+def _windows_untrusted_name(name):
+    return (not isinstance(name, str) or name in ("", ".", "..")
+            or "/" in name or "\\" in name)
+
+
+def _windows_plain_file(info):
+    """A Windows file entry that is one regular file and not a link/reparse point."""
+    return (not stat.S_ISLNK(info.st_mode)
+            and not (getattr(info, "st_file_attributes", 0) & _WINDOWS_REPARSE)
+            and stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+
+
+def _windows_checked_dir(root, parts):
+    """Walk parts below root on Windows without following symlinks or junctions."""
+    current = Path(root)
+    try:
+        for part in (None, *parts):
+            if part is not None:
+                if _windows_untrusted_name(part):
+                    return None
+                current = current / part
+            info = os.lstat(current)
+            if (stat.S_ISLNK(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & _WINDOWS_REPARSE
+                    or not stat.S_ISDIR(info.st_mode)):
+                return None
+        return current
+    except OSError:
+        return None
+
 
 # Mid-turn steering extension (claude-agent-acp / codex-acp; ACP spec proposal
 # `session/inject`, still open). Advertised via top-level `_meta.steering.supported`
@@ -174,8 +212,10 @@ class _OmpDelegations:
 
     def _sessions_dir(self):
         if not re.fullmatch(r"[a-f0-9-]{36}", self.sid or "") or any(
-                p in ("", ".", "..") or "/" in p for p in self.parts):
+                p in ("", ".", "..") or "/" in p or "\\" in p for p in self.parts):
             return None
+        if _WINDOWS:
+            return _windows_checked_dir(self.root, self.parts)
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
         try:
             fd = os.open(self.root, flags)
@@ -193,6 +233,33 @@ class _OmpDelegations:
 
     @staticmethod
     def _read_regular(fd, name, limit):
+        if _windows_untrusted_name(name):
+            return None
+        if not isinstance(fd, int):
+            try:
+                path = Path(fd) / name
+                info = os.lstat(path)
+                if not _windows_plain_file(info) or info.st_size > limit:
+                    return None
+                file = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+            except OSError:
+                return None
+            try:
+                st = os.fstat(file)
+                if not _windows_plain_file(st) or st.st_size > limit:
+                    return None
+                chunks, remaining = [], st.st_size
+                while remaining > 0:
+                    chunk = os.read(file, min(1024 * 1024, remaining))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+                return b"".join(chunks)
+            except OSError:
+                return None
+            finally:
+                os.close(file)
         try:
             file = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
         except OSError:
@@ -221,17 +288,21 @@ class _OmpDelegations:
             if data is None:
                 return []
             stem = names[0][: -len(".jsonl")]
-            try:
-                artfd = os.open(stem, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=dirfd)
-            except OSError:
-                artfd = None
+            if isinstance(dirfd, int):
+                try:
+                    artfd = os.open(stem, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=dirfd)
+                except OSError:
+                    artfd = None
+            else:
+                artfd = _windows_checked_dir(dirfd, (stem,))
             return self._parse(data, artfd)
         except OSError:
             return []
         finally:
-            if artfd is not None:
+            if isinstance(artfd, int):
                 os.close(artfd)
-            os.close(dirfd)
+            if isinstance(dirfd, int):
+                os.close(dirfd)
 
     def _parse(self, data, artfd):
         rows = []
@@ -455,29 +526,52 @@ class _OmpUsage:
 
     def sample(self):
         if not re.fullmatch(r"[a-f0-9-]{36}", self.sid or "") or any(
-                p in ("", ".", "..") or "/" in p for p in self.parts):
+                p in ("", ".", "..") or "/" in p or "\\" in p for p in self.parts):
             return None
-        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
         try:
-            fd = os.open(self.root, flags)
-            try:
-                for part in self.parts:
-                    nxt = os.open(part, flags, dir_fd=fd)
-                    os.close(fd)
-                    fd = nxt
-                names = [n for n in os.listdir(fd) if n.endswith("_" + self.sid + ".jsonl")]
+            if _WINDOWS:
+                directory = _windows_checked_dir(self.root, self.parts)
+                if directory is None:
+                    return None
+                names = [n for n in os.listdir(directory) if n.endswith("_" + self.sid + ".jsonl")]
                 if len(names) != 1:
                     return None
-                file = os.open(names[0], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-            finally:
-                os.close(fd)
+                path = directory / names[0]
+                if not _windows_plain_file(os.lstat(path)):
+                    return None
+                file = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+            else:
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+                fd = os.open(self.root, flags)
+                try:
+                    for part in self.parts:
+                        nxt = os.open(part, flags, dir_fd=fd)
+                        os.close(fd)
+                        fd = nxt
+                    names = [n for n in os.listdir(fd) if n.endswith("_" + self.sid + ".jsonl")]
+                    if len(names) != 1:
+                        return None
+                    file = os.open(names[0], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                finally:
+                    os.close(fd)
             try:
                 st = os.fstat(file)
                 sign = (st.st_ino, st.st_size, st.st_mtime_ns)
                 if self.signature == sign or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
                     return None
                 offset = max(0, st.st_size - 512 * 1024)
-                data = os.pread(file, st.st_size - offset, offset)
+                if _WINDOWS:
+                    os.lseek(file, offset, os.SEEK_SET)
+                    chunks, remaining = [], st.st_size - offset
+                    while remaining > 0:
+                        chunk = os.read(file, min(1024 * 1024, remaining))
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        remaining -= len(chunk)
+                    data = b"".join(chunks)
+                else:
+                    data = os.pread(file, st.st_size - offset, offset)
                 self.signature = sign
             finally:
                 os.close(file)
@@ -508,6 +602,24 @@ def _redirect_card_provider(document, endpoint, key_env, base_url):
                 and profile.get("apiKey") == key_env):
             profile["baseUrl"] = base_url
             profile["apiKey"] = CAPABILITY_ENV
+            return True
+    return False
+
+
+def _redirect_opencode_provider(document, endpoint, key_env, base_url):
+    """Point a card's OpenCode provider at the bridge, leaving every other one alone."""
+    from identity_bridge import CAPABILITY_ENV
+    providers = document.get("providers") if isinstance(document, dict) else None
+    if not isinstance(providers, dict):
+        return False
+    for profile in providers.values():
+        if not isinstance(profile, dict):
+            continue
+        settings = profile.get("settings")
+        if (isinstance(settings, dict) and settings.get("baseURL") == endpoint
+                and profile.get("env") == [key_env]):
+            settings["baseURL"] = base_url
+            profile["env"] = [CAPABILITY_ENV]
             return True
     return False
 
@@ -553,6 +665,12 @@ class ACPRuntime(Runtime):
                     or provider != "configured" or model is not None):
                 raise ValueError("The selected card does not match the Oh My Pi profile.")
             # ACP gets the model from its isolated profile, not a Codex override.
+            core_preset = {**core_preset, "runtimeId": self._runtime_id, "provider": provider, "model": None}
+        elif opencode_card(core_preset):
+            if (self.config.get("cardId") != core_preset.get("id")
+                    or provider != "configured" or model is not None):
+                raise ValueError("The selected card does not match the OpenCode profile.")
+            # ACP gets the model from its isolated OpenCode config, not a Codex override.
             core_preset = {**core_preset, "runtimeId": self._runtime_id, "provider": provider, "model": None}
         return super()._selected_effort(provider, model, effort, core_preset)
 
@@ -876,9 +994,13 @@ class ACPRuntime(Runtime):
                     "This core is a trusted registry's card behind a local tool proxy, but its "
                     "endpoint credentials are unavailable; refusing to run the turn unrouted.")
             return None
-        target = "/profile/.omp/agent/models.yml"
+        targets = {
+            "/profile/.omp/agent/models.yml": _redirect_card_provider,
+            "/profile/.config/opencode/opencode.json": _redirect_opencode_provider,
+        }
         for index, (source, mounted) in enumerate(settings):
-            if mounted != target:
+            redirect = targets.get(mounted)
+            if redirect is None:
                 continue
             bridge = None
             try:
@@ -887,9 +1009,9 @@ class ACPRuntime(Runtime):
                                                     conversation=session.conversation,
                                                     turn=session.id, route=route,
                                                     destination=destination)
-                if not _redirect_card_provider(document, endpoint, KEY_ENV, bridge.base_url):
+                if not redirect(document, endpoint, KEY_ENV, bridge.base_url):
                     raise ValueError("The card provider is absent from its generated profile.")
-                settings[index] = (bridge.profile_file(document), target)
+                settings[index] = (bridge.profile_file(document), mounted)
             except (OSError, ValueError) as error:
                 if bridge is not None:
                     bridge.close()
@@ -1611,6 +1733,13 @@ def codex_card(card):
     return card_harness(card) == "codex"
 
 
+def opencode_card(card):
+    """Whether a card resolves to an OpenCode runtime on its own endpoint and model."""
+    if not card or not card.get("endpoint") or not card.get("model"):
+        return False
+    return card_harness(card) == "opencode"
+
+
 class AgentRuntimes:
     def __init__(self, root, conversations, codex, config_file=None, omp_model=None, providers=None,
                  delegates=None, registry=None):
@@ -1800,6 +1929,8 @@ class AgentRuntimes:
         with self.lock:
             if codex_card(card):
                 return self.codex_card_runtime(card, required=required)
+            if opencode_card(card):
+                return self.opencode_card_runtime(card, required=required)
             if not omp_card(card) or card["cli"] in self.custom.rows or (
                     card["cli"] in self.configured and card["cli"] not in self.omp_ids):
                 raise InputError("Choose a supported harness and a saved endpoint and model "
@@ -1848,6 +1979,89 @@ class AgentRuntimes:
                 agent._plan = self.items["codex"]._plan
             return agent
 
+    def opencode_card_runtime(self, card, *, required=True):
+        """An OpenCode card bound to its own saved endpoint and model.
+
+        OpenCode reads its provider and model from its isolated profile config.
+        The generated profile names the card's endpoint and model and references
+        the bearer through an environment variable, never a file secret; a
+        trusted registry card is routed through the per-turn identity bridge
+        exactly like an Oh My Pi card.
+        """
+        if self.providers is None:
+            raise InputError("Choose a saved OpenAI-compatible endpoint.")
+        provider, key = self.providers.agent_snapshot(card["endpoint"])
+        endpoint = provider.get("baseUrl")
+        if not isinstance(endpoint, str) or not endpoint:
+            raise InputError("Choose a saved OpenAI-compatible endpoint.")
+        base = self.items.get("opencode")
+        command = base.config.get("command") if base is not None else None
+        if required and not command:
+            raise InputError("Install OpenCode to use this card in a workspace.")
+        provider_id = "control-room-card"
+        model_entry = {"name": card["model"]}
+        limits = {}
+        if isinstance(card.get("contextWindow"), int):
+            limits["context"] = card["contextWindow"]
+        if isinstance(card.get("maxTokens"), int):
+            limits["output"] = card["maxTokens"]
+        if limits:
+            model_entry["limit"] = limits
+        document = {
+            "model": f"{provider_id}/{card['model']}",
+            "providers": {
+                provider_id: {
+                    "name": provider.get("name") or "Control Room card",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "env": [PROVIDER_KEY_ENV],
+                    "settings": {"baseURL": endpoint},
+                    "models": {card["model"]: model_entry},
+                }
+            },
+        }
+        digest = sha256(json.dumps([card["id"], endpoint, card["model"]]).encode()).hexdigest()[:24]
+        key_id = "opencode-card-" + digest
+        folder = Path(self.temporary.name) / "opencode-cards"
+        folder.mkdir(parents=True, exist_ok=True)
+        config_file = folder / (key_id + ".json")
+        config_file.write_text(json.dumps(document, indent=2), encoding="utf-8")
+        row = {
+            "id": key_id,
+            "name": (card.get("name") or ("OpenCode - " + card["model"]))[:64],
+            "command": command or "opencode",
+            "args": list(base.config.get("args") or ["acp"]) if base is not None else ["acp"],
+            "settings": {"/profile/.config/opencode/opencode.json": str(config_file)},
+            "modelBinding": [f"{provider_id}/{card['model']}", endpoint],
+        }
+        metadata = {
+            "family": "opencode",
+            "model": card["model"],
+            "modelProvider": provider.get("name") or provider_id,
+            "endpoint": endpoint,
+            "cardId": card["id"],
+        }
+        if isinstance(card.get("contextWindow"), int):
+            metadata["contextWindow"] = card["contextWindow"]
+        if isinstance(card.get("maxTokens"), int):
+            metadata["maxTokens"] = card["maxTokens"]
+        config = {**self._prepare(row, required=required, env={PROVIDER_KEY_ENV: key} if key else {}),
+                  **metadata}
+        from identity_bridge import card_destination, card_route
+        route = card_route(card)
+        if route is not None:
+            config["registry"], config["registryEndpoint"] = route
+            config["registryDestination"] = card_destination(card)
+        agent = self.card_items.get(key_id)
+        if agent is None or agent.config != config:
+            if agent is not None and self._running(agent):
+                raise InputError("Finish the active turn before changing endpoint settings.")
+            if agent is None:
+                agent = self.card_items[key_id] = self._agent_runtime(config)
+            else:
+                agent.config = config
+                agent._runtime_name = config["name"]
+        return agent
+
     def codex_card_runtime(self, card, *, required=True):
         """A native Codex runtime bound to one card's own endpoint, model and effort.
 
@@ -1880,7 +2094,7 @@ class AgentRuntimes:
         return agent
 
     def _workspace_agent(self, runtime_id, workspace, path, card, *, scopeless=False):
-        if not (omp_card(card) or codex_card(card)):
+        if not (omp_card(card) or codex_card(card) or opencode_card(card)):
             return None
         # A scopeless conversation names its card but no workspace; the card
         # runtime is resolved all the same (its selection is still validated),
@@ -1920,7 +2134,8 @@ class AgentRuntimes:
             # A scopeless card conversation must stay on the card's own ACP
             # runtime: its grant, thread and continuity live in that runtime's
             # database, so it is never diverted to the workspace-less Workbench.
-            scopeless = options.get("profile") == CONVERSATION_PROFILE and (omp_card(card) or codex_card(card))
+            scopeless = options.get("profile") == CONVERSATION_PROFILE and (
+                omp_card(card) or codex_card(card) or opencode_card(card))
             agent = self._workspace_agent(runtime_id, workspace, path, card, scopeless=scopeless)
             if agent is None:
                 agent = self.items.get(runtime_id)
@@ -2059,7 +2274,8 @@ class AgentRuntimes:
             card = resume.get("core_preset")
             # A restarted card conversation resolves the same way it started:
             # scopeless, on the card's own runtime, never the Workbench.
-            scopeless = resume.get("profile") == CONVERSATION_PROFILE and (omp_card(card) or codex_card(card))
+            scopeless = resume.get("profile") == CONVERSATION_PROFILE and (
+                omp_card(card) or codex_card(card) or opencode_card(card))
             agent = self._workspace_agent(runtime_id, workspace, path, card, scopeless=scopeless)
             if agent is None:
                 agent = self.items.get(runtime_id)
