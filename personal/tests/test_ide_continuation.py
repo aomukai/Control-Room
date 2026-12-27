@@ -250,6 +250,11 @@ class IdeContinuation(TestCase):
                 self.assertEqual(result["conversation"], chat)
                 self.assertEqual(result["state"], "running")
                 self.assertIsNone(result["answer"])
+                report = dispatch(agents, parent, dict(action="steer", id="scout", text="follow up"))
+                self.assertEqual(report["pending"], 1)
+                self.assertEqual(list(turn.steers), ["follow up"])
+                stopped = dispatch(agents, parent, dict(action="cancel", id="scout"))
+                self.assertIn(turn.id, stopped["stopped"])
                 with conv.db(scope) as db:
                     rows = db.execute("""SELECT snapshot FROM turn_provenance p
                         JOIN turns t ON t.id=p.turn WHERE t.chat=?""", (chat,)).fetchall()

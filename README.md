@@ -179,7 +179,7 @@ Later native turns receive open jobs and the five latest completions with
 paths to combined output and exit records. The data root retains arguments
 and output under `native-work/`. Keep secrets out of them. Stopping a turn
 or revoking workspace access does not stop an already launched service.
-To stop one manually, use `systemctl --user stop UNIT` with the unit name
+Use `stop ID` to cancel a job or `read ID` to inspect its record. To stop one manually, use `systemctl --user stop UNIT` with the unit name
 from `list`. Ordinary shell commands and subagents still follow their runtime’s lifetime.
 
 ### Local helper cards
@@ -205,6 +205,30 @@ Use a new ID for different work. Only active cards with a loopback provider
 are listed. Loopback includes tunnels, so check where a provider forwards
 data before sharing it. Finished results survive a restart. An active model
 call can still be interrupted by a host restart.
+
+Use `steer review "Follow up ..."` on a running child whose runtime supports
+steering. Use `cancel review` to stop it. These commands follow the child
+through its own rollovers.
+
+For a local model request that must survive a Control Room restart, use
+`local`. The independent user service calls the card's loopback Chat
+Completions endpoint directly. It has no agent tools or Mycelium access.
+
+```sh
+python3 "$client" local audit CARD_ID "Check the parser" --file src/parser.py
+python3 "$client" send audit note1 "Also check empty input"
+python3 "$client" list
+python3 "$client" read audit
+```
+
+Each `--file` includes a snapshot of a workspace text file (128 KiB total).
+The private job directory retains the objective, snapshots, messages and
+responses. Reuse a message ID when retrying delivery. The worker processes
+accepted messages in order after the current reply. Once it finishes it
+rejects new messages. Use `read` for the last answer and the log path for
+all replies. Use `stop audit` to stop the worker. Commands and local model
+requests share an ID namespace. The endpoint and user service manager must
+stay available throughout the request.
 
 ### Optional local GPU pool
 

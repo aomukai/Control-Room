@@ -17,13 +17,24 @@ def main():
     delegate.add_argument("id")
     delegate.add_argument("card")
     delegate.add_argument("objective")
+    for action in ("read", "stop", "cancel", "steer", "send", "local"):
+        subparser = actions.add_parser(action)
+        subparser.add_argument("id")
+        if action == "local":
+            subparser.add_argument("card")
+            subparser.add_argument("objective")
+            subparser.add_argument("--file", action="append", default=[])
+        if action == "send":
+            subparser.add_argument("token")
+        if action in ("send", "steer"):
+            subparser.add_argument("text")
     run = actions.add_parser("start")
     run.add_argument("id")
     run.add_argument("description")
     run.add_argument("command", nargs="+")
     args = parser.parse_args()
     request = vars(args)
-    if args.action == "delegate" and args.objective == "-":
+    if args.action in ("delegate", "local") and args.objective == "-":
         request["objective"] = sys.stdin.read()
     if args.action == "start":
         request["cwd"] = os.getcwd()

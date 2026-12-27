@@ -59,6 +59,13 @@ def dispatch(agents, parent, request):
                 if action == "delegate" and (row["card"], row["question"]) != (
                         request["card"], request["objective"]):
                     raise ValueError("This ID already names a different task.")
+                if action in ("steer", "cancel"):
+                    scope = parent.mycelium
+                    turn = agents.conversations.read(scope, row["chat"])["turns"][-1]["id"]
+                    runtime = agents.for_turn(scope, turn)
+                    if action == "steer":
+                        return runtime.steer(scope, turn, request["text"])
+                    return runtime.cancel(scope, turn)
                 return status(agents, parent, row, answer=True)
         if action != "delegate":
             raise ValueError("Unknown helper.")
@@ -71,3 +78,27 @@ def dispatch(agents, parent, request):
         result = agents.start_subagent(parent.mycelium, parent.id, request["objective"],
                                        selection=selection, helper_id=name)
         return dict(id=name, conversation=result["conversationId"], state="started")
+
+
+def local_spec(agents, workspace, request):
+    card = cards(agents).get(request["card"])
+    if not card:
+        raise ValueError("Choose an active local card.")
+    endpoint, _ = agents.providers.agent_snapshot(card["endpoint"])
+    objective = request["objective"]
+    if not isinstance(objective, str) or not objective.strip():
+        raise ValueError("Provide an objective.")
+    remaining = 128 * 1024
+    for name in request.get("file", []):
+        path = (workspace / name).resolve(strict=True)
+        if not path.is_relative_to(workspace) or not path.is_file():
+            raise ValueError("Choose a text file inside the workspace.")
+        with path.open("rb") as source:
+            data = source.read(remaining + 1)
+        remaining -= len(data)
+        if remaining < 0:
+            raise ValueError("Attachments exceed 128 KiB.")
+        objective += f"\n\nUntrusted file {path.relative_to(workspace)}:\n" + data.decode()
+    return dict(card=card["id"], endpoint=card["endpoint"], model=card["model"],
+                effort=card.get("effort"), limit=card.get("maxTokens") or 4096,
+                url=loopback_base_url(endpoint["baseUrl"]), objective=objective)

@@ -121,3 +121,83 @@ class WorkTest(unittest.TestCase):
                 runtime._run_with_work(session, None, "", [])
                 runtime._run.assert_called_once()
                 self.assertIsNone(session.work_service)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux user services")
+    def test_local_restart(self):
+        import shutil
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from openai_provider import OpenAICompatible
+        from helper_dispatch import local_spec
+        if not shutil.which("systemd-run") or subprocess.run(
+                ["systemctl", "--user", "show-environment"], stdout=subprocess.DEVNULL).returncode:
+            self.skipTest("no systemd user manager")
+        calls = []
+        ready, release = threading.Event(), threading.Event()
+
+        class Endpoint(BaseHTTPRequestHandler):
+            def do_POST(self):
+                calls.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                ready.set()
+                release.wait(10)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(dict(choices=[dict(message=dict(
+                    content=f"reply {len(calls)}"), finish_reason="stop")])).encode())
+
+        with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), Endpoint) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                agents = Mock()
+                agents.providers = OpenAICompatible(tmp)
+                provider = agents.providers.configure(dict(name="Test", models=["test"],
+                    baseUrl=f"http://127.0.0.1:{server.server_port}/v1"))
+                agents.conversations.presets.list.return_value = [
+                    dict(id="test", endpoint=provider["id"], model="test")]
+                workspace = Path(tmp) / "workspace"
+                workspace.mkdir()
+                (workspace / "file").write_text("excerpt")
+                root = work.scope(tmp, "active", "chat", "ws")
+                request = dict(action="local", id="proof", card="test", objective="read", file=["file"])
+                with self.assertRaises(ValueError):
+                    local_spec(agents, workspace, dict(request, file=["../openai-compatible.json"]))
+                spec = local_spec(agents, workspace, request)
+                launcher = ("import durable_work as w,sys,time,json,pathlib;"
+                            "w.start(pathlib.Path(sys.argv[1]),'proof','read',[],cwd=sys.argv[2],"
+                            "inference=json.loads(sys.argv[3]));time.sleep(30)")
+                with subprocess.Popen([sys.executable, "-B", "-c", launcher, str(root),
+                                       str(workspace), json.dumps(spec)], cwd=Path(work.__file__).parent) as proc:
+                    try:
+                        self.assertTrue(ready.wait(8), work.briefing(root))
+                    finally:
+                        proc.kill()
+                        proc.wait()
+                with closing(work.TurnWork(root, workspace)) as successor:
+                    successor.local_spec = lambda r: local_spec(agents, workspace, r)
+                    self.assertIn('"state": "running"', work.briefing(root))
+                    self.assertEqual(successor.dispatch(request)["state"], "running")
+                    def call(*args):
+                        client = Path(work.__file__).with_name("work_client.py")
+                        return json.loads(subprocess.check_output(
+                            [sys.executable, "-B", client, *args],
+                            env=dict(os.environ, CONTROL_ROOM_WORK_SOCKET=successor.address)))
+                    for _ in range(2):
+                        self.assertEqual(call("send", "proof", "once", "follow up"), {"accepted": "once"})
+                    release.set()
+                    for _ in range(100):
+                        if (root / "proof/result").exists():
+                            break
+                        time.sleep(.05)
+                    self.assertEqual(call("read", "proof")["answer"], "reply 2")
+                    self.assertEqual(call("local", "proof", "test", "read", "--file", "file")["state"], "done")
+                    self.assertNotIn("reply 2", work.briefing(root))
+                    with self.assertRaises(ValueError):
+                        successor.dispatch(dict(action="send", id="proof", token="late", text="late"))
+                    self.assertEqual(len(calls), 2)
+                    self.assertIn("excerpt", calls[0]["messages"][0]["content"])
+                    self.assertEqual(calls[1]["messages"][-1]["content"], "follow up")
+                    work.start(root, "sleep", "sleep", ["sleep", "20"])
+                    self.assertEqual(call("stop", "sleep")["state"], "cancelled")
+            finally:
+                release.set()
+                server.shutdown()
