@@ -192,8 +192,8 @@ def active_task_feed(scope, agents, conversations, workspaces):
         if session["created"] and session["created"] > updated:
             updated = session["created"]
         entry["updated"] = updated
-        entry["states"] = sorted(set(entry["states"]) | {"running"}
-                                 | ({"approval"} if session["approvals"] else set()))
+        entry["states"] = (["approval"] if session["approvals"] else
+                           entry["states"] or ["running"])
     names = workspace_names(workspaces)
     tasks = []
     for entry in entries.values():

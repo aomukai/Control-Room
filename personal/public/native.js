@@ -387,6 +387,7 @@ function stopPendingRollover(view, state) {
 }
 
 function resetTurnActivity(state) {
+  state.eventsTruncated = false;
   state.turnTools = 0;
   state.turnMemories = 0;
   state.turnIn = null;
@@ -488,6 +489,12 @@ function finishRollover(view, state) {
       } else throw new Error("Invalid checkpoint response.");
     } catch (error) {
       if (view.rolloverJob !== job) return;
+      if ((error.name === "TypeError" || [502, 503, 504].includes(error.status))
+          && Date.now() - waitingSince < 600000 && !job.controller.signal.aborted) {
+        rolloverStatus("Reconnecting to Control Room…");
+        job.timer = setTimeout(check, 1500);
+        return;
+      }
       cancelRollover(view);
       state.error = `Continuation stopped: ${error.message}`;
       refreshNativeControls(state);
@@ -736,7 +743,7 @@ function activeTaskRow(task) {
     dismiss.title = "Cancel this unanswered decision";
     dismiss.addEventListener("click", async () => {
       try {
-        await request(`${activeView.base}/${encodeURIComponent(task.turnId)}/cancel`, { body: {} });
+        await request(`${activeView.base}/native/${encodeURIComponent(task.turnId)}/cancel`, { body: {} });
       } catch (error) {
         show("active-tasks-error", error.message);
         return;
@@ -1140,7 +1147,7 @@ function refreshNativeControls(state) {
     ? "Send at the agent’s next step, or queue if unavailable (Ctrl+Enter)" : "Send (Ctrl+Enter)";
   setNativeStatus(state);
   syncNativeElapsedTimer();
-  show("native-error", state.error);
+  show("native-error", state.error || (state.eventsTruncated ? "Some earlier agent events are unavailable." : ""));
   const queued = state.queued?.length || 0;
   renderQueuedFollowUps(state, nativeView.workspaceId);
   show("native-capture", followUp ? "Files go with the next message, not into the running turn." : queued
@@ -1592,10 +1599,8 @@ async function pollNative(view) {
       if (state.error === state.pollError) state.error = "";
       state.pollError = "";
     }
-    if (result.truncated) {
-      cancelRollover(view);
-      state.error = "Some earlier agent events are unavailable.";
-    }
+    // Missing early activity does not invalidate a host-verified checkpoint.
+    if (result.truncated) state.eventsTruncated = true;
     // A restored view has no /start job. Reattach before processing checkpoint
     // events, including when the host is still preparing the next session.
     state.restartEnabled = Boolean(result.restartEnabled);

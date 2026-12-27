@@ -650,8 +650,8 @@ class AcpConversationBoundaryTest(unittest.TestCase):
         with patch.object(acp_runtime, "approval_granted", return_value=True):
             self.assertTrue(runtime._may_auto_approve(conversation))
             self.assertTrue(runtime._may_auto_approve(ide))
-            self.assertEqual(runtime._approval_args(conversation), ["--approval-mode=yolo"])
-            self.assertEqual(runtime._approval_args(ide), ["--approval-mode=yolo"])
+            self.assertEqual(runtime._approval_args(conversation), [])
+            self.assertEqual(runtime._approval_args(ide), [])
         with patch.object(acp_runtime, "approval_granted", return_value=False):
             self.assertEqual(runtime._approval_args(conversation), [])
             self.assertEqual(runtime._approval_args(ide), [])

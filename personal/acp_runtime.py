@@ -900,14 +900,7 @@ class ACPRuntime(Runtime):
         return approval_granted(self._data_root, getattr(session, "auto_approve", None))
 
     def _approval_args(self, session):
-        # YOLO (auto-approve) for Oh My Pi: tell the CLI to never prompt, the way
-        # the Codex path sets approvalPolicy "never" (native_runtime.py). Without
-        # this, omp still raises a session/request_permission that the dispatcher
-        # must grant on the client's behalf; passing the mode skips that round
-        # trip so a live turn never waits on an approval. Non-OMP ACP runtimes do
-        # not understand the flag, so it is scoped to the oh-my-pi family.
-        if (self.config.get("family") == "oh-my-pi" and self._may_auto_approve(session)):
-            return ["--approval-mode=yolo"]
+        # Keep permission requests flowing even if the operator revokes YOLO mid-turn.
         return []
 
     def _session_options(self, session):
@@ -2045,30 +2038,33 @@ class AgentRuntimes:
         bounded snapshot is enough to rebuild the turn, so the host adopts it at
         startup exactly as it would have armed it live: the same waiter verifies
         the seal and starts the single successor, with no operator prompt.
-        Best effort and idempotent: one scope or one turn that cannot be rebuilt
-        is left pending, never raised, and a second call starts nothing."""
+        Best effort and idempotent: unavailable bindings fail visibly, storage errors
+        leave work pending, and a second call starts nothing."""
         try:
             scopes = self.conversations.stored_scopes()
         except (OSError, sqlite3.Error, ValueError, KeyError):
             return
         for scope in scopes:
             try:
-                pending = self.conversations.pending_continuations(scope)
+                pending = self.conversations.pending_continuations(scope, recovering=True)
             except (OSError, sqlite3.Error, ValueError, KeyError):
                 continue
             for turn in pending:
                 try:
-                    self._adopt_one(scope, turn)
-                except (InputError, OSError, RuntimeError, sqlite3.Error, ValueError, KeyError):
+                    try:
+                        self._adopt_one(scope, turn)
+                    except (ValueError, KeyError):
+                        self.conversations.fail_unrecoverable(scope, turn["conversationId"], turn["turnId"])
+                except (OSError, RuntimeError, sqlite3.Error, ValueError, KeyError):
                     continue
 
     def _adopt_one(self, scope, turn):
-        """Adopt one pending continuation, or leave it pending. Never raises."""
+        """Rebuild a checkpoint or report a binding failure."""
         snapshot = turn["snapshot"]
         runtime = self._restart_transport(snapshot)
         session = runtime._adopted_continuation(scope, turn["conversationId"], turn["turnId"], snapshot)
         if session is None:
-            return
+            raise ValueError("Checkpoint binding is unavailable.")
         with runtime._lock:
             if session.id in runtime._sessions:
                 return  # already live or already adopted: one successor per turn

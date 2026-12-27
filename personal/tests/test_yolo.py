@@ -70,11 +70,10 @@ class YoloSettingsTest(unittest.TestCase):
             self.assertTrue(approval_granted(root, None))
             self.assertTrue(approval_granted(root, False))
             self.assertTrue(approval_granted(root, True))
-            # Turning the window off never revokes a grant a session recorded.
             write_settings(root, yolo=False)
             self.assertFalse(approval_granted(root, None))
             self.assertFalse(approval_granted(root, False))
-            self.assertTrue(approval_granted(root, True))
+            self.assertFalse(approval_granted(root, True))
 
 
 if __name__ == "__main__":

@@ -139,6 +139,25 @@ class DecisionStoreTest(Base):
         other = Store(self.tmp.name, self.scope)
         self.assertEqual(other.decision(self.scope, self.turn_id), self.store.decision(self.scope, self.turn_id))
 
+    def test_new_turn_retires_only_its_own_conversations_pause(self):
+        self.store.begin_native(self.scope, "e" * 32, "3" * 32, "Other work")
+        self.assertEqual(self.store.decision(self.scope, self.turn_id)["state"], "pending")
+        self.store.begin_native(self.scope, self.chat, "4" * 32, "Start over")
+        decision = self.store.decision(self.scope, self.turn_id)
+        self.assertEqual(decision["state"], "cancelled")
+        self.assertEqual(decision["question"], "Which file?")
+        self.assertEqual(self.store.active_turns(self.scope), [])
+        self.assertIn("decision.cancelled", self.kinds())
+
+    def test_missing_snapshot_is_resolved_only_during_startup_adoption(self):
+        turn = "7" * 32
+        self.store.seed(self.chat, turn)
+        self.store.set_continuation(self.scope, self.chat, turn, "pending")
+        self.assertEqual(self.store.pending_continuations(self.scope), [])
+        self.assertEqual(self.turn(turn)["continuation"]["state"], "pending")
+        self.assertEqual(self.store.pending_continuations(self.scope, recovering=True), [])
+        self.assertEqual(self.turn(turn)["continuation"]["state"], "failed")
+
     def test_record_decision_is_idempotent(self):
         again = self.store.record_decision(self.scope, self.chat, self.turn_id, "A different question?")
         self.assertEqual(again, self.decision)
@@ -768,6 +787,16 @@ class HeadlessCardRestartTest(unittest.TestCase):
         self.assertEqual(len(self.chats.read(self.scope, paused.chat)["turns"]), 2)
         self.assertEqual(self.kinds().count("decision.answered"), 1)
 
+    def test_invalid_checkpoint_binding_fails_instead_of_staying_active(self):
+        armed = self.adoptable_turn()
+        with self.chats.db(self.scope) as db:
+            db.execute("UPDATE turns SET continuation_snapshot='{}' WHERE id=?", (armed.turn.id,))
+        self.registry.close()
+        fresh = self.registry = self.restarted()
+        fresh.adopt_pending()
+        self.assertEqual(self.turn_row(armed.chat, armed.turn.id)["continuation"]["state"], "failed")
+        self.assertEqual(self.chats.active_turns(self.scope), [])
+
     def test_a_restart_re_adopts_a_pending_continuation_without_a_prompt(self):
         """A checkpoint left pending by a restart is continued by the registry
         itself: the recorded card runtime re-verifies the seal and starts its one
@@ -791,6 +820,8 @@ class HeadlessCardRestartTest(unittest.TestCase):
         # The successor belongs to the recorded card runtime, and only it ran.
         self.assertEqual(fresh.started, [(armed.runtime_id, successor)])
         restored = fresh.card_items[armed.runtime_id]
+        report = restored.events(self.scope, predecessor, 9999)
+        self.assertEqual(report["continuation"]["sessionId"], successor)
         self.assertEqual(restored._sessions[successor].resume["runtime_id"], armed.runtime_id)
         self.assertEqual(self.turn_row(armed.chat, successor)["question"], CONTINUATION_QUESTION)
         # The sealed checkpoint was re-verified by its digest before the start,

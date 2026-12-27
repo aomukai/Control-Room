@@ -75,13 +75,13 @@ class Continuity(RuntimeBase):
             self.assertEqual(self.runtime.events(self.scope, turn.id, 0)["executionMode"],
                              "native" if expected else "confined")
 
-    def test_rollover_keeps_the_operator_sandbox_and_narrows_the_recorded_approval(self):
+    def test_rollover_keeps_the_operator_sandbox_and_records_current_approval(self):
         before = self.session("b" * 32, native=False, auto_approve=False)
         result = self.runtime.start(self.scope, "ws", self.workspace_path, self.chat, CONTINUATION_QUESTION, [],
                                     resume_from=before.id, rollover=True, own_continuation=True)
         after = self.runtime._sessions[result["sessionId"]]
         self.assertTrue(after.native)  # the operator's install-wide sandbox setting still applies
-        self.assertFalse(after.auto_approve)  # the record narrows; it never widens
+        self.assertTrue(after.auto_approve)
         self.assertTrue(self.runtime._auto_approve(after))  # the operator's window is still on
         self.assertEqual(after.predecessor, before.id)
 
@@ -248,7 +248,7 @@ for line in sys.stdin:
                                native=native, auto_approve=yolo)
             server = Mock()
             cwd = str(self.ws) if native else "/workspace"
-            approval = "never" if yolo else "on-request"
+            approval = "on-request"
             policy = "dangerFullAccess" if native else "workspaceWrite"
             server.call.side_effect = [{}, {"thread": {"id": "saved"}, "cwd": cwd,
                                             "sandbox": {"type": policy}, "approvalPolicy": approval},

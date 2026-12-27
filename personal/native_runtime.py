@@ -1349,8 +1349,7 @@ class Runtime:
                                recall_ids=tuple(dict.fromkeys(recall_ids or ())))
             settings = read_settings(self._data_root)
             session.native = native_allowed(settings, profile, execution_path)
-            session.auto_approve = bool(settings["yolo"]
-                                        and (previous is None or previous.auto_approve is True))
+            session.auto_approve = settings["yolo"]
             # What a host-owned continuation of this turn's checkpoint needs to
             # start through the registry again (permissions are re-checked there).
             session.resume = {
@@ -1436,8 +1435,7 @@ class Runtime:
         a default would guess. ``waiting`` is the difference between the two
         pauses: a decision waits for the user's reply, a pending continuation
         waits only for its sealed checkpoint to be armed. The recorded approval
-        restores the flag the live predecessor carried, so a rebooted chain does
-        not silently drop the operator's Auto-approve."""
+        describes the predecessor only."""
         if self._conversations is None or not isinstance(snapshot, dict):
             return None
         digest, resume = snapshot.get("digest"), snapshot.get("resume")
@@ -1472,13 +1470,8 @@ class Runtime:
         session.continuation_owner = owner if owner in ("host", "caller") else "host"
         session.profile = profile
         session.resume = dict(resume)
-        # The predecessor's effective approval travels with the chain: a
-        # continuation inherits it and never re-reads the operator's window, so
-        # the rebooted predecessor must report the same flag the live one did.
-        # A snapshot written before this field existed is unknown, so it fails
-        # closed — the successor never gains an approval its predecessor was
-        # never recorded as having.
-        session.auto_approve = snapshot.get("auto_approve") is True
+        recorded = snapshot.get("auto_approve")
+        session.auto_approve = recorded if type(recorded) is bool else None
         return session
 
     def _recovered_predecessor(self, mycelium_id, conversation_id, decision_id):
@@ -1797,6 +1790,9 @@ class Runtime:
             raise ValueError("Invalid event cursor.")
         with self._lock:
             session = self._get(mycelium_id, session_id)
+            if session.adopted_after_restart:
+                # The browser cursor belongs to the previous host's event stream.
+                after = 0
             if after > session.cursor:
                 raise ValueError("Invalid event cursor.")
             items = [event for event in session.events if event["cursor"] > after]
@@ -2131,9 +2127,7 @@ class Runtime:
         against Mycelium, the binding says which turn it belongs to, and the
         options are exactly the ones this turn was started with. The per-request
         memory grant is deliberately absent: it is ephemeral consent, required
-        again on a fresh start. The effective auto-approval is recorded because a
-        continuation inherits its predecessor's flag rather than re-reading the
-        operator's window, so a rebooted predecessor must reproduce it."""
+        again on a fresh start. Approval is recorded for history only."""
         resume = session.resume if isinstance(session.resume, dict) else {}
         preset = resume.get("core_preset")
         runtime_id = resume.get("runtime_id")
@@ -2317,11 +2311,10 @@ class Runtime:
             # (or a read one) it is read-only. The operator's YOLO shortcut
             # applies to every profile.
             conversation = session.profile == CONVERSATION_PROFILE
-            yolo = self._auto_approve(session)
             writable = not conversation or (session.grant or {}).get("mode") == "write"
             common = {
                 "cwd": session.path if session.native else SANDBOX_CWD,
-                "approvalPolicy": "never" if yolo else "on-request",
+                "approvalPolicy": "on-request",
                 "approvalsReviewer": "user",
             }
             thread_params = {**common, "sandbox": "workspace-write" if writable else "read-only"}

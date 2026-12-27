@@ -114,7 +114,7 @@ test('an unanswered decision offers Dismiss, which cancels it and re-reads the f
     return url.endsWith('/cancel') ? {} : { count: 0, tasks: [] };
   };
   await dismiss.click();
-  assert.ok(ctx.calls.includes('request:/api/mycelia/mind/t1/cancel'));
+  assert.ok(ctx.calls.includes('request:/api/mycelia/mind/native/t1/cancel'));
   assert.ok(ctx.calls.includes('request:/api/mycelia/mind/active-tasks'));
   assert.equal(ctx.element('active-tasks-list').children.length, 0);
   assert.equal(ctx.element('active-tasks-count').text, '0');

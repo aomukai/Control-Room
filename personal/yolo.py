@@ -1,7 +1,7 @@
 """Operator-wide agent run settings (auto-approve / "YOLO" mode).
 
 The flag lives outside the runtimes so it can be toggled live: both the Codex
-(native) and ACP/OMP runtimes read it fresh at the start of every turn. It only
+(native) and ACP/OMP runtimes read it fresh for every approval request. It only
 relaxes the runtime's *own* approval prompts; the Bubblewrap sandbox that
 confines the agent to its workspace is unaffected.
 """
@@ -63,16 +63,8 @@ def yolo_enabled(data_root):
 
 
 def approval_granted(data_root, recorded):
-    """Whether a runtime's own permission request may be answered without a card.
-
-    The operator's Auto-approve window is the master switch the UI shows and the
-    only lever the operator has, so it is read live whenever it is on: a session
-    that recorded ``False`` — a continuation of a predecessor that ran with the
-    window off, or a snapshot written before the field existed — must still obey
-    it, or the switch would be dead for that chain. A session that recorded
-    ``True`` keeps that grant for the rest of its chain, so turning the window
-    off never silently revokes an approval a turn is already running with."""
-    return True if recorded is True else yolo_enabled(data_root)
+    """Recorded settings are historical. Check the operator switch per request."""
+    return yolo_enabled(data_root)
 
 
 def sandbox_enabled(data_root):

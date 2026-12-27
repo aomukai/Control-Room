@@ -284,7 +284,7 @@ test('a restored IDE follows delayed and same-batch handoffs with independent cu
     part('function refreshNativeControls', 'function renderNativeScope'), ctx);
   const calls = [];
   const replies = [
-    { status: 'completed', cursor: 87, rolloverEnabled: true, continuation: { state: 'waiting' },
+    { status: 'completed', cursor: 87, truncated: true, rolloverEnabled: true, continuation: { state: 'waiting' },
       events: [{ type: 'rollover', stage: 'checkpoint', turnId: 't1' }] },
     { ready: true, continuation: { state: 'started', sessionId: 't2' } },
     { status: 'completed', cursor: 91, rolloverEnabled: true, events: [
@@ -331,4 +331,17 @@ test('restart shares the checkpoint guard and sends only one request', async () 
   await Promise.all([restart.click(), f.button.click()]);
   assert.equal(restart.disabled, true);
   assert.deepEqual(f.checks.map(([url]) => url), ['/native/t1/restart']);
+});
+
+test('a restart disconnect retries observation and adopts exactly one successor', async () => {
+  const f = await fixture();
+  const request = f.ctx.request;
+  f.ctx.request = async () => { throw new TypeError('NetworkError'); };
+  await f.finish();
+  assert.deepEqual(await f.tick(2), [1500, 1500]);
+  f.ctx.request = request;
+  f.ctx.continuation = { state: 'started', sessionId: 't2' };
+  await f.tick(1);
+  assert.equal(f.state.sessionId, 't2');
+  assert.equal(f.starts.length, 1);
 });

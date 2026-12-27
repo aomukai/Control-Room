@@ -310,14 +310,7 @@ class AcpApprovalTest(_DecideRoute):
 
 
 class RestartKeepsAutoApprovalTest(RuntimeBase):
-    """A host restart must not silently drop Auto-approve from a resumed chain.
-
-    A continuation inherits its predecessor's effective approval rather than
-    re-reading the operator's window. ``_rebuilt_predecessor`` rebuilds the
-    predecessor a restart left without a live session, so it must report the
-    flag the live predecessor carried. Before the snapshot recorded it, the
-    rebuilt turn kept ``_Session``'s ``None`` default, the successor read that as
-    not-True, and an automatic continuation prompted even with Auto-approve on."""
+    """Rebuilt turns take their approval policy from current settings."""
 
     def setUp(self):
         super().setUp()
@@ -364,6 +357,10 @@ class RestartKeepsAutoApprovalTest(RuntimeBase):
         successor = runtime._sessions[report["sessionId"]]
         self.assertIs(successor.auto_approve, True, "the resumed turn prompted with Auto-approve on")
         self.assertEqual(successor.predecessor, turn.id)
+        write_settings(self.tmp.name, yolo=False)
+        self.assertFalse(runtime._auto_approve(successor))
+        write_settings(self.tmp.name, yolo=True)
+        self.assertTrue(runtime._auto_approve(successor))
 
     def test_a_snapshot_without_the_field_never_gains_the_recorded_approval(self):
         turn = self.paused()
@@ -372,7 +369,7 @@ class RestartKeepsAutoApprovalTest(RuntimeBase):
         reference = decision_id(self.chat, turn.id)
         self.assertFalse(runtime._recovered_predecessor(self.scope, self.chat, reference).auto_approve)
         report = runtime.answer_decision(self.scope, turn.id, reference, "Yes")
-        self.assertFalse(runtime._sessions[report["sessionId"]].auto_approve)
+        self.assertTrue(runtime._sessions[report["sessionId"]].auto_approve)
 
     def test_a_resumed_chain_goes_quiet_when_the_operator_turns_the_window_on(self):
         """The reported spam. A chain that recorded no approval still prompts
@@ -383,14 +380,13 @@ class RestartKeepsAutoApprovalTest(RuntimeBase):
         reference = decision_id(self.chat, turn.id)
         report = runtime.answer_decision(self.scope, turn.id, reference, "Yes")
         successor = runtime._sessions[report["sessionId"]]
-        self.assertIs(successor.auto_approve, False)
+        self.assertIs(successor.auto_approve, True)
         self.assertTrue(runtime._auto_approve(successor))
         self.assertIs(runtime._recovered_predecessor(self.scope, self.chat, reference), None,
                       "the resumed turn left no live predecessor behind")
 
     def test_a_dropped_approval_is_recovered_by_a_fresh_operator_message(self):
-        """A chain poisoned before the fix keeps its False, but once the pause is
-        resolved a new user turn has no predecessor and reads the window afresh."""
+        """A new user turn has no predecessor and reads the window afresh."""
         turn = self.paused(auto_approve=False)
         reference = decision_id(self.chat, turn.id)
         self.store.claim_decision(self.scope, turn.id, reference)

@@ -170,7 +170,7 @@ class FeedTest(Base):
     def test_an_approval_request_adds_the_approval_state(self):
         self.seed("1" * 32)
         payload = self.feed([session("1" * 32, status="approval", approvals=("req-1",))])
-        self.assertEqual(self.task(payload, "1" * 32)["states"], ["approval", "running"])
+        self.assertEqual(self.task(payload, "1" * 32)["states"], ["approval"])
 
     def test_a_pending_decision_is_a_decision_and_a_snapshot_is_a_checkpoint(self):
         self.seed("1" * 32)

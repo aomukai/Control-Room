@@ -1166,6 +1166,20 @@ class Conversations:
                     self.native_turn(db, *parent)
                 if parent[0] == conversation_id:
                     raise InputError("A subagent needs its own conversation.")
+            if not predecessor:
+                # Only an independent turn in this conversation supersedes a pause.
+                # An answer in flight owns its decision until it commits or rolls back.
+                reason = "Superseded by a new turn in this conversation."
+                for pause in db.execute(
+                    "SELECT turn,id FROM pending_decisions WHERE scope=? AND conversation=? AND state='pending'",
+                    (scope, conversation_id),
+                ).fetchall():
+                    self._cancel_pending(db, scope, conversation_id, pause["turn"], pause["id"], reason)
+                for checkpoint in db.execute(
+                    "SELECT id FROM turns WHERE chat=? AND continuation='pending' "
+                    "AND COALESCE(continuation_owner,'host')='host'", (conversation_id,),
+                ).fetchall():
+                    self._fail_pending(db, scope, conversation_id, checkpoint["id"], reason)
             initial_retrieval = list(dict.fromkeys(provenance.get("retrievalIds") or []))
             db.execute("INSERT INTO turns(id,chat,created,question,core,state,capture,evidence,continuation_owner,"
                        "predecessor) VALUES(?,?,?,?,?,'running',1,?,?,?)",
@@ -1383,28 +1397,44 @@ class Conversations:
             return None
         return snapshot if isinstance(snapshot, dict) else None
 
-    def pending_continuations(self, scope):
+    def _fail_pending(self, db, scope, chat, turn, reason):
+        changed = db.execute(
+            "UPDATE turns SET continuation='failed',continuation_error=? "
+            "WHERE id=? AND chat=? AND continuation='pending' AND continued_into IS NULL "
+            "AND COALESCE(continuation_owner,'host')='host'", (reason, turn, chat))
+        if changed.rowcount:
+            self._insert_lifecycle(db, scope, chat, turn, "continuation.failed",
+                                   state="failed", detail={"reason": reason})
+
+    def fail_unrecoverable(self, scope, chat, turn):
+        with self.db(scope) as db:
+            self._fail_pending(db, scope, chat, turn,
+                               "The host could not restore the checkpoint binding. Review the saved conversation.")
+
+    def pending_continuations(self, scope, *, recovering=False):
         """Every host-owned continuation a restart must re-adopt, oldest first.
 
         A turn whose continuation is still ``pending`` and whose bounded
         snapshot was recorded is one the host still owes a successor for, and
         the snapshot alone is enough to rebuild and continue it. A caller-owned
         continuation appears nowhere here: its caller starts it, never the
-        host. A snapshot that no longer parses is skipped rather than guessed
-        at, so a reader is never handed a continuation it cannot replay."""
+        host. Only startup recovery resolves unreadable snapshots. The restart
+        preflight is read-only and requires a usable snapshot."""
         with self.db(scope) as db:
             rows = db.execute(
                 "SELECT id, chat, continuation_snapshot FROM turns "
                 "WHERE continuation='pending' AND COALESCE(continuation_owner,'host') != 'caller' "
-                "AND continuation_snapshot IS NOT NULL ORDER BY rowid").fetchall()
+                "ORDER BY rowid").fetchall()
         found = []
         for row in rows:
             try:
                 snapshot = json.loads(row["continuation_snapshot"])
-            except (TypeError, ValueError):
-                continue
+            except (TypeError, ValueError, RecursionError):
+                snapshot = None
             if isinstance(snapshot, dict):
                 found.append({"turnId": row["id"], "conversationId": row["chat"], "snapshot": snapshot})
+            elif recovering:
+                self.fail_unrecoverable(scope, row["chat"], row["id"])
         return found
 
     def recoverable_decision(self, scope, conversation):
@@ -1497,16 +1527,19 @@ class Conversations:
                 return self._decision(row)
             if row["state"] not in ("pending", "starting"):
                 raise InputError("This decision is no longer pending.")
-            db.execute("UPDATE pending_decisions SET state='cancelled',reason=?,resolved=? WHERE id=?",
-                       (reason, now(), id))
-            db.execute("UPDATE turns SET continuation='failed',continuation_error=? WHERE id=?",
-                       (reason, turn))
-            self._insert_lifecycle(db, scope, conversation, turn, "decision.cancelled",
-                                   state="cancelled", detail={"decisionId": id, "reason": reason})
-            self._insert_lifecycle(db, scope, conversation, turn, "continuation.failed",
-                                   state="failed", detail={"reason": reason})
-            return self._decision(db.execute("SELECT * FROM pending_decisions WHERE id=?",
-                                             (id,)).fetchone())
+            return self._cancel_pending(db, scope, conversation, turn, id, reason)
+
+    def _cancel_pending(self, db, scope, conversation, turn, id, reason):
+        db.execute("UPDATE pending_decisions SET state='cancelled',reason=?,resolved=? WHERE id=?",
+                   (reason, now(), id))
+        db.execute("UPDATE turns SET continuation='failed',continuation_error=? WHERE id=?",
+                   (reason, turn))
+        self._insert_lifecycle(db, scope, conversation, turn, "decision.cancelled",
+                               state="cancelled", detail={"decisionId": id, "reason": reason})
+        self._insert_lifecycle(db, scope, conversation, turn, "continuation.failed",
+                               state="failed", detail={"reason": reason})
+        return self._decision(db.execute("SELECT * FROM pending_decisions WHERE id=?",
+                                         (id,)).fetchone())
 
     def release_decision(self, scope, turn, id):
         """Return a claimed decision to pending: the start it belonged to
