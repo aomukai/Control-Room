@@ -21,7 +21,10 @@ def main():
     parser.add_argument("--blockers", default="")
     parser.add_argument("--ask-user", default=argparse.SUPPRESS, help="Display these questions and wait for a reply")
     parser.add_argument("--continuation", choices=("resume", "wait"), default=argparse.SUPPRESS)
+    parser.add_argument("--restart", action="store_true")
     fields = {} if checking else vars(parser.parse_args())
+    if fields.pop("restart", False):
+        tool = "restart_control_room"
     match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})(/[a-zA-Z0-9_-]{43})",
                          os.environ.get("CONTROL_ROOM_RECALL_URL", ""))
     if not match or int(match[1]) > 65535:

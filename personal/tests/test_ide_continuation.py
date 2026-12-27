@@ -219,8 +219,20 @@ class IdeContinuation(TestCase):
                 if index == 3:
                     break
                 turn.emit('usage', context_used=90000, context_size=100000)
-                runtime._accept_ripcord(turn, dict(objective='test', verified='checked',
-                                                    next_action=f'stage {index + 1}'))
+                restarting = not child and index == 0
+                if restarting:
+                    agents.restart_host = Mock()
+                    runtime._start_recall(turn)
+                    try:
+                        subprocess.check_call([sys.executable, "-B", "ripcord.py", "--restart",
+                            "--continuation", "resume", "--objective", "test", "--verified", "checked",
+                            "--next-action", "stage 1"], cwd=Path(__file__).resolve().parents[1],
+                            env={**os.environ, "CONTROL_ROOM_RECALL_URL": turn.recall_url})
+                    finally:
+                        runtime._close_recall(turn)
+                else:
+                    runtime._accept_ripcord(turn, dict(objective='test', verified='checked',
+                                                        next_action=f'stage {index + 1}'))
                 runtime._finish_capture(turn, 'completed')
                 turn.set_status('completed')
                 pending = runtime.events(scope, turn.id, 0)
@@ -228,6 +240,17 @@ class IdeContinuation(TestCase):
                 self.assertEqual(pending['continuation']['state'], 'waiting')
                 runtime._schedule_continuation(turn)
                 end = monotonic() + 15
+                if restarting:
+                    while not agents.restart_host.called:
+                        self.assertLess(monotonic(), end)
+                        sleep(.05)
+                    agents.restart_host.assert_called_once_with(turn)
+                    self.assertEqual([r["turnId"] for r in conv.pending_continuations(scope)], [turn.id])
+                    self.assertEqual(reports, [])
+                    del runtime._sessions[turn.id]
+                    agents.adopt_pending()
+                    agents.adopt_pending()
+                    turn = runtime._sessions[turn.id]
                 while turn.continuation in ('waiting', 'starting'):
                     self.assertLess(monotonic(), end)
                     sleep(.05)
@@ -242,6 +265,7 @@ class IdeContinuation(TestCase):
                                  batch['continuation'])
                 turn = runtime._sessions[successor]
                 self.assertEqual(turn.conversation, chat)
+                self.assertEqual("Control Room restarted, please continue." in turn.editor_context, restarting)
                 self.assertIn(f'Next: stage {index + 1}', turn.editor_context)
             self.assertEqual(len(conv.read(scope, chat)['turns']), 4)
             if child:
@@ -262,3 +286,32 @@ class IdeContinuation(TestCase):
                     provenance = json.loads(row[0])
                     self.assertEqual(provenance["parentTurnId"], parent.id)
                     self.assertEqual(provenance["parentConversationId"], parent.conversation)
+
+
+class RestartGuard(TestCase):
+    def test_only_restart_an_idle_service_with_one_recoverable_checkpoint(self):
+        from unittest.mock import MagicMock, patch
+        from host import restart_for_checkpoint
+        server = MagicMock()
+        session = Mock(id="turn", mycelium="scope")
+        server.agents.active_sessions.return_value = []
+        server.simple_chat._live = {}
+        server.conversations.db.return_value.__enter__.return_value.execute.return_value.fetchone.return_value = None
+        with patch("host.storage_cutover.unit_name", return_value=None) as unit, \
+                patch("host.subprocess.run") as run:
+            with self.assertRaises(ValueError):
+                restart_for_checkpoint(server, session)
+            unit.return_value = "control-room"
+            server.conversations.pending_continuations.return_value = []
+            with self.assertRaises(ValueError):
+                restart_for_checkpoint(server, session)
+            server.conversations.pending_continuations.return_value = [{"turnId": "turn"}]
+            server.agents.active_sessions.return_value = [{"turnId": "other"}]
+            with self.assertRaises(ValueError):
+                restart_for_checkpoint(server, session)
+            run.assert_not_called()
+            server.agents.active_sessions.return_value = []
+            run.return_value.returncode = 0
+            restart_for_checkpoint(server, session)
+            run.assert_called_once_with(["systemctl", "--user", "--no-block", "restart",
+                                         "control-room.service"], capture_output=True, timeout=10)

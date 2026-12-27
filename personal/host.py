@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
 import threading
 import traceback
 import uuid
@@ -51,7 +52,7 @@ PROVIDER_TEMPLATE_ROUTE = re.compile(r"/api/provider-templates(?:/([a-f0-9]{32})
 EXPLORE_ROUTE = re.compile(r"/api/mycelia/([a-f0-9]{32})/memories/([^/]{1,2048})")
 WORKSPACE_ROUTE = re.compile(r"/api/workspaces/([a-zA-Z0-9_-]{1,128})/(files|file|search)")
 NATIVE_ROUTE = re.compile(
-    r"/api/mycelia/([a-f0-9]{32})/native/(start|history|([a-zA-Z0-9_-]{1,128})/(events|decide|cancel|steer|rollover|ripcord|answer|grant))"
+    r"/api/mycelia/([a-f0-9]{32})/native/(start|history|([a-zA-Z0-9_-]{1,128})/(events|decide|cancel|steer|rollover|ripcord|restart|answer|grant))"
 )
 # The durable, ordered lifecycle log of one mind (see Conversations.lifecycle):
 # GET a page of checkpoint/continuation/steering facts, oldest first by default.
@@ -114,6 +115,26 @@ PAIR_PAGE = b"""<!doctype html>
 </main>
 </html>
 """
+
+
+def restart_for_checkpoint(server, session):
+    """Only the installed host can enqueue a restart, after durable publication."""
+    if storage_cutover.unit_name() != "control-room":
+        raise ValueError("Restart requires the Control Room user service.")
+    scope = session.mycelium
+    with server.agents.lock:
+        pending = server.conversations.pending_continuations(scope)
+        if [row["turnId"] for row in pending] != [session.id]:
+            raise ValueError("Expected exactly one recoverable checkpoint.")
+        if server.agents.active_sessions(scope) or server.simple_chat._live:
+            raise ValueError("Another turn is active.")
+        with server.conversations.db(scope) as db:
+            if db.execute("SELECT 1 FROM turns WHERE state='running' LIMIT 1").fetchone():
+                raise ValueError("Another turn is active.")
+        result = subprocess.run(["systemctl", "--user", "--no-block", "restart", "control-room.service"],
+                                capture_output=True, timeout=10)
+        if result.returncode:
+            raise RuntimeError("The service manager declined the restart.")
 
 
 def workspace_names(workspaces):
@@ -1203,6 +1224,9 @@ class Handler(BaseHTTPRequestHandler):
         elif operation == "cancel" and self.command == "POST":
             self.body()
             self.json(200, runtime.cancel(mycelium_id, session_id))
+        elif operation == "restart" and self.command == "POST":
+            self.body()
+            self.json(200, runtime.request_ripcord(mycelium_id, session_id, restart=True))
         elif operation == "ripcord" and self.command == "POST":
             self.body()
             self.json(200, runtime.request_ripcord(mycelium_id, session_id))
@@ -1644,6 +1668,8 @@ def main():
         # pending. Re-adopt them before the host serves, so a rollover continues
         # with no operator action; best effort, so one turn that cannot be
         # rebuilt stays pending rather than blocking startup.
+        if storage_cutover.unit_name() == "control-room":
+            server.agents.restart_host = lambda session: restart_for_checkpoint(server, session)
         server.agents.adopt_pending()
         server.library = library
         server.workspaces = workspaces

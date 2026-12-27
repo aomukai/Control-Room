@@ -24,3 +24,13 @@ python3 "$CONTROL_ROOM_HELPERS"/ripcord.py --objective 'Fix CSV export' \
 ```
 
 Only report a successful handoff after confirmation. If rejected or unavailable, tell the user; do not try another destination.
+
+## Restart and resume
+
+When a host change needs a restart, tell the user before calling
+`restart_control_room` with the same checkpoint fields and `continuation: "resume"`.
+The CLI equivalent is `ripcord.py --restart --continuation resume` with the
+usual objective, verified state and next action. Use this only for the
+installed service and when no other turns are active. A user clicking
+Restart & resume already requested the restart, so an ordinary resume
+checkpoint suffices. After startup, verify the change and continue the task.

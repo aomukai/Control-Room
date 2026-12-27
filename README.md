@@ -182,6 +182,17 @@ or revoking workspace access does not stop an already launched service.
 Use `stop ID` to cancel a job or `read ID` to inspect its record. To stop one manually, use `systemctl --user stop UNIT` with the unit name
 from `list`. Ordinary shell commands and subagents still follow their runtime’s lifetime.
 
+### Restart and resume
+
+On the installed Linux user service, enable rollover in the IDE. During an
+eligible turn, **Restart & resume** requests a checkpoint. Once verified,
+the service restarts and resumes the same conversation and core in a fresh
+runtime turn. The agent receives “Control Room restarted, please continue.”
+An agent can request the same handoff with `restart_control_room` or
+`ripcord.py --restart --continuation resume` and the usual checkpoint fields.
+If another turn is active or the checkpoint cannot be recovered, the host
+skips the restart. A checkpoint asking for your input pauses instead.
+
 ### Local helper cards
 
 A native IDE turn can use the same client to ask a saved local card for help.

@@ -1170,6 +1170,7 @@ class ACPRuntime(Runtime):
                         outcome = result.get("outcome") if isinstance(result, dict) else None
                         with self._lock:
                             session.ripcord_sent = None
+                            session.restart_requested = False
                             session.ripcord_requested = False
                         if outcome == "promptRequired":
                             session.emit("rollover", stage="failed", message=(
