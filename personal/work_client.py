@@ -3,18 +3,28 @@ import argparse
 import json
 import os
 import socket
+import sys
 
 
 def main():
     parser = argparse.ArgumentParser()
     actions = parser.add_subparsers(dest="action", required=True)
     actions.add_parser("list")
+    actions.add_parser("cards")
+    actions.add_parser("helpers")
+    actions.add_parser("result").add_argument("id")
+    delegate = actions.add_parser("delegate")
+    delegate.add_argument("id")
+    delegate.add_argument("card")
+    delegate.add_argument("objective")
     run = actions.add_parser("start")
     run.add_argument("id")
     run.add_argument("description")
     run.add_argument("command", nargs="+")
     args = parser.parse_args()
     request = vars(args)
+    if args.action == "delegate" and args.objective == "-":
+        request["objective"] = sys.stdin.read()
     if args.action == "start":
         request["cwd"] = os.getcwd()
     with socket.socket(socket.AF_UNIX) as client:

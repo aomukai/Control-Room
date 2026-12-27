@@ -1078,7 +1078,7 @@ class Runtime:
               *, provider="configured", model=None, editor_context=None, identity=None, core_preset=None,
               effort=None, rollover=False, resume_from=None, continuation_owner=None,
               own_continuation=False, decision_id=None, profile=None, recall_ids=None,
-              _previous=None, _parent=None):
+              _previous=None, _parent=None, _helper=None):
         if type(rollover) is not bool or (resume_from is not None and (
                 not rollover or not conversation_id or not isinstance(resume_from, str)
                 or question != CONTINUATION_QUESTION or editor_context)):
@@ -1362,7 +1362,7 @@ class Runtime:
                     "runtime": self._runtime_id, "runtimeName": self._runtime_name,
                     "provider": provider, "workspace": execution_workspace or None,
                     "profile": profile, "predecessor": session.predecessor,
-                    "subagentParent": _parent,
+                    "subagentParent": _parent, "helper": _helper,
                     "executionGrant": ({"workspaceId": session.grant["workspaceId"],
                                         "mode": session.grant["mode"]} if session.grant else None),
                     "retrievalIds": [item["id"] for item in excerpts],
@@ -2244,7 +2244,7 @@ class Runtime:
         """Bind host tools before dispatching to any IDE protocol adapter."""
         from durable_work import bind_turn
 
-        with bind_turn(self._data_root, session):
+        with bind_turn(self._data_root, session, getattr(self, "agent_registry", None)):
             return self._run(session, command, question, excerpts)
 
     def _run(self, session, command, question, excerpts):

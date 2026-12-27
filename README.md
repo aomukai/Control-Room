@@ -181,3 +181,55 @@ and output under `native-work/`. Keep secrets out of them. Stopping a turn
 or revoking workspace access does not stop an already launched service.
 To stop one manually, use `systemctl --user stop UNIT` with the unit name
 from `list`. Ordinary shell commands and subagents still follow their runtime’s lifetime.
+
+### Local helper cards
+
+A native IDE turn can use the same client to ask a saved local card for help.
+The parent can run Codex or an ACP harness. The selected card determines the
+child's own harness, model and reasoning settings. For example, in the parent shell
+
+```sh
+client="$CONTROL_ROOM_HELPERS/work_client.py"
+python3 "$client" cards
+python3 "$client" delegate review CARD_ID "Check this invariant ..."
+python3 "$client" helpers
+python3 "$client" result review
+```
+
+Use `-` for the objective to send a task and selected excerpts on stdin.
+A child runs in its own conversation with Mycelium recall, capture and
+rollover. It receives no workspace grant. Supply source excerpts for an
+investigation or request a patch for the parent to review and apply. Reusing
+an ID with the same card and objective returns the existing conversation.
+Use a new ID for different work. Only active cards with a loopback provider
+are listed. Loopback includes tunnels, so check where a provider forwards
+data before sharing it. Finished results survive a restart. An active model
+call can still be interrupted by a host restart.
+
+### Optional local GPU pool
+
+Run `python3 personal/model_pool.py /absolute/path/to/pool.json` under a
+user service to share one GPU between local cards. Use a trusted config
+outside the checkout. For example, a minimal configuration is
+
+```json
+{
+  "backend": 18190,
+  "idle_seconds": 900,
+  "models": [
+    {"id": "scout", "port": 18090,
+     "argv": ["/opt/llama-server", "-m", "/models/scout.gguf", "--alias", "scout",
+              "--host", "127.0.0.1", "--port", "{port}"]}
+  ]
+}
+```
+
+Each model needs its own front port and an argv that runs a foreground
+server on the shared backend port. Use the card's exact model ID as the
+server alias. Point clients at the front port, e.g. `http://127.0.0.1:18090/v1`.
+The front ports are unauthenticated loopback listeners intended for a trusted
+single-user machine. Listing models does not load them. A generation request
+starts the selected server. Requests serialize through the end of streaming.
+Switching models waits for the previous process to exit. An idle server is
+unloaded after the configured interval. Keep independently hosted models
+such as remote servers and SSH tunnels outside the pool.

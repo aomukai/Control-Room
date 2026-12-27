@@ -1147,6 +1147,7 @@ class Conversations:
             provenance = dict(provenance or {})
             # A child owns an ordinary native conversation. Recover its lineage
             # from the sealed chain even when the original parent is gone.
+            helper = provenance.get("helper")
             parent = provenance.get("subagentParent")
             if predecessor:
                 prior = db.execute("""SELECT p.snapshot FROM turns t JOIN turn_provenance p
@@ -1181,6 +1182,7 @@ class Conversations:
                 openaiRecall=provenance.get("openaiRecall") if type(provenance.get("openaiRecall")) is bool else None,
                 memoryDestination=provenance.get("memoryDestination"),
                 profile=provenance.get("profile"), predecessor=predecessor,
+                helperId=helper[0] if helper else None, helperWorkspace=helper[1] if helper else None,
                 parentConversationId=parent[0] if parent else None,
                 parentTurnId=parent[1] if parent else None,
                 executionGrant=provenance.get("executionGrant"),

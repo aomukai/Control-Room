@@ -1571,6 +1571,7 @@ class AgentRuntimes:
         # agent_snapshot (see codex_card_runtime).
         self.providers = providers
         self.items = {"codex": codex}
+        codex.agent_registry = self
         codex.continuation = self.continue_turn
         codex.registry = registry
         self.card_items = {}
@@ -1645,6 +1646,7 @@ class AgentRuntimes:
     def _agent_runtime(self, config):
         """One ACP runtime that reports saved checkpoints back to this registry."""
         runtime = ACPRuntime(self.root, self.conversations, config)
+        runtime.agent_registry = self
         runtime.continuation = self.continue_turn
         runtime.registry = self.registry
         return runtime
@@ -1815,6 +1817,7 @@ class AgentRuntimes:
         if agent is None:
             agent = Runtime(self.root, conversations=self.conversations, plan=self.items["codex"]._plan,
                             runtime_name=("Codex · " + model)[:64], runtime_id=runtime_id)
+            agent.agent_registry = self
             agent.continuation = self.continue_turn
             agent.registry = self.registry
             self.card_items[runtime_id] = agent
@@ -1884,7 +1887,7 @@ class AgentRuntimes:
                 scope, workspace, path, conversation, question, memories, **options
             )
 
-    def start_subagent(self, scope, parent_id, objective, *, selection=None):
+    def start_subagent(self, scope, parent_id, objective, *, selection=None, helper_id=None):
         """Commission a workspace-free child with its own continuation chain.
 
         Only the host supplies a selection, the resolved (runtime, options)
@@ -1902,7 +1905,8 @@ class AgentRuntimes:
                                provider=resolved["provider"], model=resolved.get("model"),
                                effort=resolved.get("effort"), core_preset=resolved["core_preset"])
             options.update(profile=CONVERSATION_PROFILE, continuation_owner="host",
-                           rollover=True, _parent=(parent.conversation, parent.id))
+                           rollover=True, _parent=(parent.conversation, parent.id),
+                           _helper=(helper_id, parent.workspace) if helper_id else None)
         # Empty bindings keep ACP on its conversation transport, including on
         # subsequent rollovers. Never inherit the parent's execution grant.
         return self.start(options.pop("runtime_id"), scope, "", "", None, objective, [], **options)
