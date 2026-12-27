@@ -6,7 +6,7 @@ When a user asks you to install or set up Control Room, use this runbook. `READM
 
 ### 1. Check prerequisites
 
-- Linux is recommended; Windows supports chat, memory and the IDE interface, but native agent runtimes are Linux-only.
+- Linux is recommended; Windows supports chat, memory and the IDE interface. Sandboxed agent runtimes require Linux Bubblewrap; on Windows or Linux without Bubblewrap, only an explicitly sandbox-disabled OpenCode runtime can launch directly on the host.
 - Python 3.10+ with `venv`, Node.js/npm, git, and network access for the first install.
 - For native agents in the IDE (Codex, Oh My Pi, OpenCode): Linux with Bubblewrap (`bwrap --version`). Install it if missing (`sudo apt install bubblewrap` on Debian/Ubuntu).
 - Oh My Pi Workbench also needs Bun 1.4.4+ or the standalone `omp` executable. OpenCode/Codex need their own CLI installed.
@@ -87,6 +87,8 @@ For an existing OpenCode/Oh My Pi/Codex CLI, select its CLI runtime when creatin
 - **“A turn is still active in this workspace.”** Control Room allows one native turn per workspace. Wait for it to finish; do not start a parallel turn in the same checkout.
 - **No memory lookups or repeated consent prompt.** Open the core card settings, check the memory-access decision, and remember it for that card/destination.
 - **Service inactive.** Run `journalctl --user -u control-room -n 100` and check port 8765 is free. Re-run `./service.py open` after clearing browser cookies or changing browser profiles.
+- **Windows or Linux without Bubblewrap: agent runtimes refuse to start.** On Linux, install `bwrap` (`sudo apt install bubblewrap`). On Windows, or where Bubblewrap cannot be installed, open **Settings → Agent execution** and explicitly turn off the sandbox to run OpenCode directly on the host. This gives that agent the operator's full user-account access; other runtimes remain unavailable without Bubblewrap. The memory-processing worker stays sandboxed or unavailable and does not inherit this toggle.
+- **Direct execution refused for a runtime.** Only OpenCode is supported in the initial direct-launch mode. Codex, Oh My Pi and custom runtimes still require Linux Bubblewrap.
 
 ## Working on this repository
 

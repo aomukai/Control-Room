@@ -158,7 +158,7 @@ def _native_omp_argv(profile, binary, settings):
     return [str(Path(binary).resolve(strict=True)), str(staged)]
 
 
-def _chat_request(base_url, api_key, payload, extra_headers=None, effort=None, observed=None):
+def _chat_request(base_url, api_key, payload, extra_headers=None, effort=None, observed=None, *, timeout=60):
     """POST one Chat Completions request and return the parsed response body.
 
     ``extra_headers`` carries the signed registry route of the turn, when the
@@ -183,7 +183,7 @@ def _chat_request(base_url, api_key, payload, extra_headers=None, effort=None, o
     try:
         response = build_opener(ProxyHandler({}), _NoRedirect()).open(
             Request(base_url.rstrip("/") + "/chat/completions", headers=headers, data=_json(payload).encode()),
-            timeout=env_seconds("CONTROL_ROOM_ROUTED_CHAT_TIMEOUT", 60) if extra_headers else 60,
+            timeout=env_seconds("CONTROL_ROOM_ROUTED_CHAT_TIMEOUT", 60) if extra_headers else timeout,
         )
         with response:
             if observed is not None and effort is not None:

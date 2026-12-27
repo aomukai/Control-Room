@@ -290,6 +290,9 @@ def delete_runtime_items(data_root, item_ids, *, live=(), resumable=()):
 def sweep_profiles(data_root):
     """Clean all known profile stores (startup/offline sweep)."""
     root = Path(data_root)
+    # Detached agents can still be writing their sessions during startup.
+    protected = {binding.parent.parent.name for binding in (root / "card-work").glob("*/*/*/binding")
+                 if not (binding.parent / "result").exists()}
     for parent, kind in (("acp-profiles", "acp"),
                          ("omp-sdk-profiles", "workbench")):
         store = root / parent
@@ -299,7 +302,7 @@ def sweep_profiles(data_root):
             if not runtime_dir.is_dir() or runtime_dir.is_symlink():
                 continue
             for profile in runtime_dir.iterdir():
-                if profile.is_dir() and not profile.is_symlink():
+                if profile.name not in protected and profile.is_dir() and not profile.is_symlink():
                     clean_profile(profile, kind=kind)
     native = root / "native-profiles"
     if native.is_dir():

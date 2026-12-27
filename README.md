@@ -147,3 +147,137 @@ The [architecture decision](docs/architecture/CONTINUITY.md) describes the curre
 ## License
 
 Control Room is released under the [MIT License](LICENSE). The source is at [github.com/aomukai/Control-Room](https://github.com/aomukai/Control-Room).
+
+### Control Room long commands across IDE harnesses
+
+On Linux with a running systemd user manager, Control Room provides the
+same durable command service to Codex and ACP harnesses (including OpenCode
+and Oh My Pi) in writable IDE turns with the sandbox off. Confined turns
+and workspace-free chat have no host command service. Jobs survive a turn
+or Control Room restart. From the agent's shell, for example, run
+
+```sh
+python3 "$CONTROL_ROOM_HELPERS/work_client.py" start build-42 "Build the project" -- make all
+python3 "$CONTROL_ROOM_HELPERS/work_client.py" list
+```
+
+The helper sends requests to a private socket owned by Control Room for
+the current turn. The host selects the registry and checks that the working
+directory is inside the granted workspace. The registry key excludes the
+harness and model. Switching either within the same conversation preserves
+the job list.
+
+The command runs in the current directory under the user's service manager,
+with its environment and no interactive input. Use absolute executable paths
+for project tools. A stable ID identifies one command in this memory store,
+conversation and workspace. Retry with the same ID, description, directory
+and arguments to recover the record. Choose a new ID for a deliberate rerun.
+A pending submission can be retried with the original invocation. Inspect an
+interrupted job before rerunning it, since it may have made partial changes.
+
+Later native turns receive open jobs and the five latest completions with
+paths to combined output and exit records. The data root retains arguments
+and output under `native-work/`. Keep secrets out of them. Stopping a turn
+or revoking workspace access does not stop an already launched service.
+Use `stop ID` to cancel a job or `read ID` to inspect its record. To stop one manually, use `systemctl --user stop UNIT` with the unit name
+from `list`. Ordinary shell commands and runtime-internal subagents still follow their runtime’s lifetime.
+
+### Restart and resume
+
+On the installed Linux user service, enable rollover in the IDE. During an
+eligible turn, **Restart & resume** requests a checkpoint. Once verified,
+the service restarts and resumes the same conversation and core in a fresh
+runtime turn. The agent receives “Control Room restarted, please continue.”
+An agent can request the same handoff with `restart_control_room` or
+`ripcord.py --restart --continuation resume` and the usual checkpoint fields.
+The host skips the restart if the checkpoint cannot be recovered or another
+turn is active, except for detached card helpers that have reached their
+running state. A checkpoint asking for your input pauses instead.
+
+### Local helper cards
+
+A native IDE turn can use the same client to ask a saved local card for help.
+The parent can run Codex or an ACP harness. The selected card determines the
+child's own harness, model and reasoning settings. For example, in the parent shell
+
+```sh
+client="$CONTROL_ROOM_HELPERS/work_client.py"
+python3 "$client" cards
+python3 "$client" delegate review CARD_ID "Check this invariant ..."
+python3 "$client" helpers
+python3 "$client" result review
+```
+
+Use `-` for the objective to send a task and selected excerpts on stdin.
+A child runs in its own conversation with Mycelium recall, capture and
+rollover. Reusing an ID with the same card and objective returns the existing
+conversation. Use a new ID for different work. Only active cards with a
+loopback provider are listed. Loopback includes tunnels, so check where a
+provider forwards data before sharing it.
+
+On Linux, a local Oh My Pi card launched through `delegate` runs in a
+separate user service. Its sandbox sees a private writable checkout at
+`/workspace`. A Git workspace root supplies its committed HEAD at launch.
+Uncommitted changes stay in the parent. Other workspace roots give the
+child an empty directory. The clone has no push remote. Review the
+`checkout` path returned by `helpers` or `result review` to retrieve edits,
+including untracked files. The host retains checkouts under `card-work/`
+until removed. Changes never merge automatically.
+
+The helper keeps its CLI session through parent rollovers and host restarts.
+The host reattaches for memory lookups, approvals and result capture. A
+memory lookup during an extended outage may need a retry. A child rollover
+starts a fresh CLI session on the same checkout. The user manager must
+remain running. Other harnesses retain conversation-only delegation and
+can be interrupted by host restart. Supply excerpts for those helpers.
+
+Use `steer review "Follow up ..."` on a running child whose runtime supports
+steering. Use `cancel review` to stop it. These commands follow the child
+through its own rollovers.
+
+For a tool-free local model request, use `local`. The independent user service calls the card's loopback Chat
+Completions endpoint directly. It has no agent tools or Mycelium access.
+
+```sh
+python3 "$client" local audit CARD_ID "Check the parser" --file src/parser.py
+python3 "$client" send audit note1 "Also check empty input"
+python3 "$client" list
+python3 "$client" read audit
+```
+
+Each `--file` includes a snapshot of a workspace text file (128 KiB total).
+The private job directory retains the objective, snapshots, messages and
+responses. Reuse a message ID when retrying delivery. The worker processes
+accepted messages in order after the current reply. Once it finishes it
+rejects new messages. Use `read` for the last answer and the log path for
+all replies. Use `stop audit` to stop the worker. Commands and local model
+requests share an ID namespace. The endpoint and user service manager must
+stay available throughout the request.
+
+### Optional local GPU pool
+
+Run `python3 personal/model_pool.py /absolute/path/to/pool.json` under a
+user service to share one GPU between local cards. Use a trusted config
+outside the checkout. For example, a minimal configuration is
+
+```json
+{
+  "backend": 18190,
+  "idle_seconds": 900,
+  "models": [
+    {"id": "scout", "port": 18090,
+     "argv": ["/opt/llama-server", "-m", "/models/scout.gguf", "--alias", "scout",
+              "--host", "127.0.0.1", "--port", "{port}"]}
+  ]
+}
+```
+
+Each model needs its own front port and an argv that runs a foreground
+server on the shared backend port. Use the card's exact model ID as the
+server alias. Point clients at the front port, e.g. `http://127.0.0.1:18090/v1`.
+The front ports are unauthenticated loopback listeners intended for a trusted
+single-user machine. Listing models does not load them. A generation request
+starts the selected server. Requests serialize through the end of streaming.
+Switching models waits for the previous process to exit. An idle server is
+unloaded after the configured interval. Keep independently hosted models
+such as remote servers and SSH tunnels outside the pool.

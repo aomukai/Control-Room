@@ -398,7 +398,10 @@ class Conversations:
                 unfinished = db.execute("""SELECT turns.*, activity, native_details.turn AS native_turn
                     FROM turns LEFT JOIN native_details ON native_details.turn=turns.id WHERE state='running'"""
                 ).fetchall()
+                from card_worker import folder
                 for turn in unfinished:
+                    if (folder(self.root, scope, turn["chat"]) / turn["id"] / "binding").is_file():
+                        continue
                     db.execute("UPDATE turns SET state='interrupted',error=? WHERE id=?",
                                ("Host stopped before a final answer was saved.", turn["id"]))
                     activity = turn["activity"]
@@ -1145,6 +1148,23 @@ class Conversations:
             self.bind_identity(db, conversation_id, selected_identity)
             core = "codex-native" if runtime_name == "Codex" else runtime_name
             provenance = dict(provenance or {})
+            # A child owns an ordinary native conversation. Recover its lineage
+            # from the sealed chain even when the original parent is gone.
+            helper = provenance.get("helper")
+            parent = provenance.get("subagentParent")
+            if predecessor:
+                prior = db.execute("""SELECT p.snapshot FROM turns t JOIN turn_provenance p
+                    ON t.id=p.turn WHERE t.chat=? AND t.id=?""",
+                    (conversation_id, predecessor)).fetchone()
+                if prior:
+                    origin = json.loads(prior["snapshot"])
+                    if origin.get("parentTurnId"):
+                        parent = (origin["parentConversationId"], origin["parentTurnId"])
+            if parent is not None:
+                if not predecessor:
+                    self.native_turn(db, *parent)
+                if parent[0] == conversation_id:
+                    raise InputError("A subagent needs its own conversation.")
             initial_retrieval = list(dict.fromkeys(provenance.get("retrievalIds") or []))
             db.execute("INSERT INTO turns(id,chat,created,question,core,state,capture,evidence,continuation_owner,"
                        "predecessor) VALUES(?,?,?,?,?,'running',1,?,?,?)",
@@ -1164,7 +1184,10 @@ class Conversations:
                 presetId=provenance.get("presetId"), corePreset=provenance.get("corePreset"), startedAt=at,
                 openaiRecall=provenance.get("openaiRecall") if type(provenance.get("openaiRecall")) is bool else None,
                 memoryDestination=provenance.get("memoryDestination"),
-                profile=provenance.get("profile"), predecessor=provenance.get("predecessor"),
+                profile=provenance.get("profile"), predecessor=predecessor,
+                helperId=helper[0] if helper else None, helperWorkspace=helper[1] if helper else None,
+                parentConversationId=parent[0] if parent else None,
+                parentTurnId=parent[1] if parent else None,
                 executionGrant=provenance.get("executionGrant"),
             )
             self._record_memory_events(

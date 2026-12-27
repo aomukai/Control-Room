@@ -411,8 +411,14 @@ class CorePresets:
         # spelling. A caller may name either: an explicit harness is canonical and
         # mirrors onto the CLI so every legacy reader keeps working, while an old
         # caller's CLI fills the harness, and a card that names neither leaves both
-        # unset. The two never disagree once a card is saved.
-        if harness is not None:
+        # unset. The two never disagree once a card is saved. On an update, a
+        # changed ``cli`` in the request must win over the stored harness instead
+        # of the stored harness overriding the legacy spelling.
+        if "harness" in row and harness is not None:
+            cli = harness
+        elif "cli" in row and cli is not None:
+            harness = cli
+        elif harness is not None:
             cli = harness
         else:
             harness = cli

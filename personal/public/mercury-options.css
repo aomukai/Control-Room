@@ -1,0 +1,20 @@
+.mercury-options { display:grid; gap:1rem; max-width:52rem; line-height:1.5 }
+.mercury-options .scope-panel { display:grid; gap:.85rem; padding:1.1rem; min-width:0 }
+.mercury-options :is(h2,h3,p,ol) { margin:0 }
+.mercury-options ol { padding-left:1.35rem }
+.mercury-options li + li { margin-top:.45rem }
+.mercury-options a { color:var(--accent-color); text-decoration:underline }
+.mercury-options label { display:grid; gap:.35rem; font-size:.9rem }
+.mercury-options input:not([type=checkbox]), .mercury-options select {
+  padding:.55rem; background:var(--field); color:inherit; min-width:0; width:100%; box-sizing:border-box;
+  border:1px solid var(--border-color); border-radius:.4rem }
+.mercury-options .actions { display:flex; gap:.55rem; flex-wrap:wrap; align-items:center }
+.mercury-options button { padding:.5rem .85rem; border-radius:.4rem; cursor:pointer }
+.mercury-options .online { color:#69cba3 }
+.mercury-options .danger { color:#ef918c }
+.mercury-options .status { overflow-wrap:anywhere; white-space:normal }
+.mercury-options details summary { cursor:pointer; font-weight:600; margin-bottom:.6rem }
+.mercury-options fieldset { display:grid; gap:.9rem; min-width:0; border:none; margin:0; padding:0 }
+.personal-dashboard #settings-view .mercury-options #core-selects:not([hidden]) { display:flex; margin:0 }
+.personal-dashboard .mercury-options #ide-agentic-controls { padding:0; border:0; background:none }
+#mercury-mcp textarea { width:100%; background:var(--field); color:var(--text); border:1px solid var(--border); padding:.7rem; font: .85rem monospace; resize:vertical }

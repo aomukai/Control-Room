@@ -287,6 +287,7 @@ function cancelRollover(view = nativeView) {
   if (view === nativeView) {
     element("native-rollover-banner").hidden = true;
     element("native-ripcord").hidden = true;
+    element("native-restart").hidden = true;
   }
 }
 
@@ -334,20 +335,26 @@ function renderRipcord(view, state) {
   const job = view?.rolloverJob;
   button.hidden = !ripcordEligible(view, state, job);
   button.disabled = button.hidden || Boolean(job.ripcord);
+  const restart = element("native-restart");
+  restart.hidden = button.hidden || !state?.restartEnabled;
+  restart.disabled = restart.hidden || button.disabled;
   button.textContent = job?.ripcord ? "Checkpoint pending…" : "Pull ripcord";
 }
 
-element("native-ripcord").addEventListener("click", async () => {
+element("native-restart").addEventListener("click", () => requestCheckpoint(true));
+element("native-ripcord").addEventListener("click", () => requestCheckpoint(false));
+
+async function requestCheckpoint(restart) {
   const view = nativeView;
   const state = currentConversation();
   const job = view?.rolloverJob;
-  if (!ripcordEligible(view, state, job) || job.ripcord) return;
+  if (!ripcordEligible(view, state, job) || job.ripcord || (restart && !state.restartEnabled)) return;
   const attempt = Symbol("ripcord");
   job.ripcord = attempt;
   renderRipcord(view, state);
-  rolloverStatus("Requesting checkpoint…");
+  rolloverStatus(restart ? "Checkpoint requested. Control Room will restart after verification…" : "Requesting checkpoint…");
   try {
-    await request(`${view.base}/${encodeURIComponent(state.sessionId)}/ripcord`, {
+    await request(`${view.base}/${encodeURIComponent(state.sessionId)}/${restart ? "restart" : "ripcord"}`, {
       body: {}, signal: job.controller.signal,
     });
     // Only the event stream can confirm the checkpoint.
@@ -357,7 +364,7 @@ element("native-ripcord").addEventListener("click", async () => {
     rolloverStatus(`Checkpoint request failed: ${error.message}`);
     renderRipcord(view, state);
   }
-});
+}
 
 function retryCheckpointId(view, state) {
   if (!view?.workspaceId || !view.available || !view.rollover || !view.supportsRollover || !state?.conversationId
@@ -1571,6 +1578,7 @@ async function pollNative(view) {
     }
     // A restored view has no /start job. Reattach before processing checkpoint
     // events, including when the host is still preparing the next session.
+    state.restartEnabled = Boolean(result.restartEnabled);
     if (result.rolloverEnabled) trackRollover(view, state);
     for (const event of result.events) {
       applyNativeEvent(view, state, event);

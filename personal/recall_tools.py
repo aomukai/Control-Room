@@ -188,6 +188,10 @@ class _MCPHandler(BaseHTTPRequestHandler):
             catalogue = TOOLS if server.tools is not None else ()
             if server.ripcord is not None:
                 catalogue += (RIPCORD_TOOL,)
+            if server.restart is not None:
+                catalogue += ({**RIPCORD_TOOL, "name": "restart_control_room",
+                               "description": "Checkpoint and restart Control Room, then resume here. "
+                                              "Warn the user first. Requires continuation=resume."},)
             if server.context_status is not None:
                 catalogue += ({"name": "context_status", "description":
                                "Read latest context usage, sample age and room before safety. No handoff.",
@@ -203,7 +207,8 @@ class _MCPHandler(BaseHTTPRequestHandler):
                                                "required": ["name"], "additionalProperties": False}},)
             result = {"tools": catalogue}
         elif method == "tools/call":
-            handoff = params.get("name") == "ripcord"
+            restarting = params.get("name") == "restart_control_room"
+            handoff = restarting or params.get("name") == "ripcord"
             skill_call = params.get("name") == "read_skill"
             try:
                 arguments = params.get("arguments", {})
@@ -219,6 +224,10 @@ class _MCPHandler(BaseHTTPRequestHandler):
                     if not isinstance(arguments, dict) or set(arguments) != {"name"}:
                         raise ValueError("A skill name is required.")
                     text = json.dumps(server.skills.read(arguments["name"]), ensure_ascii=False)
+                elif restarting:
+                    if server.restart is None:
+                        raise ValueError("Service restart unavailable.")
+                    text = server.restart(_handoff(arguments))
                 elif handoff and server.ripcord is not None:
                     text = server.ripcord(_handoff(arguments))
                 elif not handoff and server.tools is not None:
@@ -244,9 +253,10 @@ class _MCPHandler(BaseHTTPRequestHandler):
 
 
 class TurnRecallServer:
-    def __init__(self, tools, *, ripcord=None, context_status=None, time_left=None, skills=None):
+    def __init__(self, tools, *, ripcord=None, restart=None, context_status=None, time_left=None, skills=None):
         self._server = _TurnHTTPServer(("127.0.0.1", 0), _MCPHandler)
         self._server.tools = tools
+        self._server.restart = restart
         self._server.ripcord = ripcord
         self._server.context_status = context_status
         self._server.time_left = time_left

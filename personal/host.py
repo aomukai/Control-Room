@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
 import threading
 import traceback
 import uuid
@@ -51,7 +52,7 @@ PROVIDER_TEMPLATE_ROUTE = re.compile(r"/api/provider-templates(?:/([a-f0-9]{32})
 EXPLORE_ROUTE = re.compile(r"/api/mycelia/([a-f0-9]{32})/memories/([^/]{1,2048})")
 WORKSPACE_ROUTE = re.compile(r"/api/workspaces/([a-zA-Z0-9_-]{1,128})/(files|file|search)")
 NATIVE_ROUTE = re.compile(
-    r"/api/mycelia/([a-f0-9]{32})/native/(start|history|([a-zA-Z0-9_-]{1,128})/(events|decide|cancel|steer|rollover|ripcord|answer|grant))"
+    r"/api/mycelia/([a-f0-9]{32})/native/(start|history|([a-zA-Z0-9_-]{1,128})/(events|decide|cancel|steer|rollover|ripcord|restart|answer|grant))"
 )
 # The durable, ordered lifecycle log of one mind (see Conversations.lifecycle):
 # GET a page of checkpoint/continuation/steering facts, oldest first by default.
@@ -67,7 +68,7 @@ SIMPLE_CHAT_ROUTE = re.compile(
 # The bridge to Mercury's settings API: two routes, reached through the same
 # loopback tool proxy Mercury already runs, authenticated by the browser session
 # cookie this host forwards verbatim.
-MERCURY_SETTINGS_ROUTE = re.compile(r"/api/mercury-settings/(cores|select)")
+MERCURY_SETTINGS_ROUTE = re.compile(r"/api/mercury-settings/(cores|select|bridges)")
 # The Agentic (local) core a personal-dashboard IDE turn runs on: the core
 # fields a tab may still send, which the host deliberately ignores for one.
 AGENTIC_CORE_ROUTE = "/api/agentic-core"
@@ -114,6 +115,30 @@ PAIR_PAGE = b"""<!doctype html>
 </main>
 </html>
 """
+
+
+def restart_for_checkpoint(server, session):
+    """Only the installed host can enqueue a restart, after durable publication."""
+    if storage_cutover.unit_name() != "control-room":
+        raise ValueError("Restart requires the Control Room user service.")
+    scope = session.mycelium
+    with server.agents.lock:
+        pending = server.conversations.pending_continuations(scope)
+        if [row["turnId"] for row in pending] != [session.id]:
+            raise ValueError("Expected exactly one recoverable checkpoint.")
+        live = server.agents.active_sessions(scope)
+        if any(not item.get("durableHelper") for item in live) or server.simple_chat._live:
+            raise ValueError("Another turn is active.")
+        surviving = [item["turnId"] for item in live]
+        with server.conversations.db(scope) as db:
+            if db.execute("""SELECT 1 FROM turns WHERE state='running'
+                    AND id NOT IN (SELECT value FROM json_each(?)) LIMIT 1""",
+                    (json.dumps(surviving),)).fetchone():
+                raise ValueError("Another turn is active.")
+        result = subprocess.run(["systemctl", "--user", "--no-block", "restart", "control-room.service"],
+                                capture_output=True, timeout=10)
+        if result.returncode:
+            raise RuntimeError("The service manager declined the restart.")
 
 
 def workspace_names(workspaces):
@@ -498,7 +523,13 @@ class Handler(BaseHTTPRequestHandler):
         cookie = f"{pairing.cookie_name}={pairing.session}"
         url = mercury_settings.base_url()
         try:
-            if action == "cores":
+            if action == "bridges":
+                if not getattr(self.server, "personal_dashboard", False) or self.command not in ("GET", "POST"):
+                    raise KeyError(action)
+                data = self.body(("action",), ("platform", "settings")) if self.command == "POST" else None
+                status, payload = mercury_settings._request(
+                    url, self.command, "/settings/bridges", cookie, pairing.host, data)
+            elif action == "cores":
                 status, payload = mercury_settings.cores(url, cookie, pairing.host)
             else:
                 data = self.body(("scope", "coreId"))
@@ -847,11 +878,12 @@ class Handler(BaseHTTPRequestHandler):
             elif self.command == "POST" and key is None:
                 self.json(201, presets.create(self.body(
                     ("name",),
-                    ("endpoint", "model", "cli", "internet", "parentId", "contextWindow", "maxTokens", "effort"),
+                    ("endpoint", "model", "cli", "harness", "internet", "parentId", "contextWindow",
+                     "maxTokens", "effort"),
                 )))
             elif self.command == "PUT" and key is not None:
                 data = self.body((), ("name", "contextWindow", "maxTokens", "endpoint", "model",
-                                      "cli", "internet", "parentId", "effort"))
+                                      "cli", "harness", "internet", "parentId", "effort"))
                 self.json(200, presets.configure(key, data))
             elif self.command == "DELETE" and key is not None:
                 self.json(200, presets.archive(key))
@@ -917,10 +949,10 @@ class Handler(BaseHTTPRequestHandler):
         provider = route.get("provider", "configured")
         if provider not in ("configured", "chatgpt-plan", "openai-compatible"):
             raise InputError("Choose an available provider.")
-        from acp_runtime import omp_card
+        from acp_runtime import omp_card, opencode_card
         if card_id and provider == "chatgpt-plan":
             return ("openai", "OpenAI")
-        if card_id and omp_card(route):
+        if card_id and (omp_card(route) or opencode_card(route)):
             agent = self.server.agents.card_runtime(route, required=False)
             destination = agent.memory_destination("configured")
         elif provider == "openai-compatible":
@@ -939,9 +971,9 @@ class Handler(BaseHTTPRequestHandler):
         """Display-only endpoint and model for the memory notice, never a key."""
         model = route.get("model") if isinstance(route.get("model"), str) else None
         endpoint = None
-        from acp_runtime import omp_card
+        from acp_runtime import omp_card, opencode_card
         try:
-            if card_id and omp_card(route):
+            if card_id and (omp_card(route) or opencode_card(route)):
                 endpoint = self.server.agents.card_runtime(route, required=False).config.get("endpoint")
             elif route.get("provider", "configured") == "openai-compatible":
                 endpoint = self.server.openai_providers.agent_snapshot(route.get("runtimeId"))[0].get("baseUrl")
@@ -1203,6 +1235,9 @@ class Handler(BaseHTTPRequestHandler):
         elif operation == "cancel" and self.command == "POST":
             self.body()
             self.json(200, runtime.cancel(mycelium_id, session_id))
+        elif operation == "restart" and self.command == "POST":
+            self.body()
+            self.json(200, runtime.request_ripcord(mycelium_id, session_id, restart=True))
         elif operation == "ripcord" and self.command == "POST":
             self.body()
             self.json(200, runtime.request_ripcord(mycelium_id, session_id))
@@ -1644,6 +1679,8 @@ def main():
         # pending. Re-adopt them before the host serves, so a rollover continues
         # with no operator action; best effort, so one turn that cannot be
         # rebuilt stays pending rather than blocking startup.
+        if storage_cutover.unit_name() == "control-room":
+            server.agents.restart_host = lambda session: restart_for_checkpoint(server, session)
         server.agents.adopt_pending()
         server.library = library
         server.workspaces = workspaces

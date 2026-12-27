@@ -320,3 +320,15 @@ test('a restored IDE follows delayed and same-batch handoffs with independent cu
   assert.equal(element('native-ripcord').hidden, false);
   assert.equal(element('native-resume-checkpoint').hidden, true);
 });
+
+test('restart shares the checkpoint guard and sends only one request', async () => {
+  const f = await ripcordFixture();
+  const restart = f.element('native-restart');
+  assert.equal(restart.hidden, true);
+  f.state.restartEnabled = true;
+  f.ctx.renderRipcord(f.view, f.state);
+  assert.equal(restart.hidden, false);
+  await Promise.all([restart.click(), f.button.click()]);
+  assert.equal(restart.disabled, true);
+  assert.deepEqual(f.checks.map(([url]) => url), ['/native/t1/restart']);
+});
