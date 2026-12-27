@@ -93,6 +93,48 @@ test('a feed of nothing says so, and a failed refresh surfaces the host error', 
   assert.equal(ctx.element('active-tasks-error').text, 'Mind unreachable');
 });
 
+test('an unanswered decision offers Dismiss, which cancels it and re-reads the feed', async () => {
+  const ctx = fixture();
+  ctx.feed = {
+    count: 2,
+    tasks: [
+      { id: 'a', conversationId: 'c1', turnId: 't1', title: 'Paused', workspaceId: null,
+        origin: 'ide', states: ['decision'], decisionId: 'd1', live: false },
+      { id: 'b', conversationId: 'c2', turnId: 't2', title: 'Running', workspaceId: null,
+        origin: 'ide', states: ['running'], decisionId: null, live: true },
+    ],
+  };
+  await ctx.loadActiveTasks();
+  const rows = ctx.element('active-tasks-list').children;
+  const dismiss = rows[0].children[1];
+  assert.equal(dismiss.textContent, 'Dismiss');
+  assert.equal(rows[1].children.length, 1);  // a live turn has no dismiss control
+  ctx.request = async (url) => {
+    ctx.calls.push(`request:${url}`);
+    return url.endsWith('/cancel') ? {} : { count: 0, tasks: [] };
+  };
+  await dismiss.click();
+  assert.ok(ctx.calls.includes('request:/api/mycelia/mind/t1/cancel'));
+  assert.ok(ctx.calls.includes('request:/api/mycelia/mind/active-tasks'));
+  assert.equal(ctx.element('active-tasks-list').children.length, 0);
+  assert.equal(ctx.element('active-tasks-count').text, '0');
+});
+
+test('a failed Dismiss surfaces the host error and keeps the row', async () => {
+  const ctx = fixture();
+  ctx.feed = {
+    count: 1,
+    tasks: [{ id: 'a', conversationId: 'c1', turnId: 't1', title: 'Paused', workspaceId: null,
+              origin: 'ide', states: ['decision'], decisionId: 'd1', live: false }],
+  };
+  await ctx.loadActiveTasks();
+  const dismiss = ctx.element('active-tasks-list').children[0].children[1];
+  ctx.request = async () => { throw new Error('Mind unreachable'); };
+  await dismiss.click();
+  assert.equal(ctx.element('active-tasks-error').text, 'Mind unreachable');
+  assert.equal(ctx.element('active-tasks-list').children.length, 1);
+});
+
 test('history rows read as title, age and status, with no provider prefix stripped', () => {
   const ctx = fixture();
   const iso = (minutesAgo) => new Date(Date.now() - minutesAgo * 60000).toISOString();

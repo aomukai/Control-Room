@@ -162,6 +162,7 @@ def active_task_feed(scope, agents, conversations, workspaces):
     entries = {entry["turnId"]: entry for entry in conversations.active_turns(scope)}
     live = [session for session in (agents.active_sessions(scope) if agents is not None else [])
             if session["mycelium"] == scope]
+    live_ids = {session["turnId"] for session in live}
     # A live turn's durable row is usually still running, so the feed's own
     # durable filter skips it: read those turns directly to keep their question.
     unknown = [session["turnId"] for session in live if session["turnId"] not in entries]
@@ -192,6 +193,11 @@ def active_task_feed(scope, agents, conversations, workspaces):
     tasks = []
     for entry in entries.values():
         entry["workspaceName"] = names.get(entry.get("workspaceId"))
+        # Whether a runtime session holds this turn right now, and the pending
+        # decision's own id: the reader needs both to tell an answerable pause
+        # from a durable one left behind by a restart (see orphan_decision).
+        entry["live"] = entry["turnId"] in live_ids
+        entry.setdefault("decisionId", None)
         tasks.append(entry)
     tasks.sort(key=lambda entry: entry["updated"] or "", reverse=True)
     return {"count": len(tasks), "tasks": tasks}

@@ -21,7 +21,7 @@ from unittest.mock import Mock
 
 from conversations import Conversations, delegation_ids, decision_id, readable_title
 from memories import STATE_KINDS
-from host import ACTIVE_TASKS_ROUTE, Handler, active_task_feed
+from host import ACTIVE_TASKS_ROUTE, NATIVE_ROUTE, Handler, active_task_feed
 from native_runtime import Runtime
 from workspaces import Workspaces
 
@@ -30,7 +30,7 @@ OTHER = "b" * 32
 CHAT = "c" * 32
 TASK_KEYS = {"id", "conversationId", "turnId", "title", "question", "workspaceId",
              "workspaceName", "presetId", "runtimeId", "core", "origin", "states",
-             "created", "updated"}
+             "created", "updated", "live", "decisionId"}
 
 
 class Library:
@@ -79,6 +79,11 @@ class StubRuntimes:
 
     def active_sessions(self, scope):
         return list(self.sessions)
+
+    def owns(self, scope, turn):
+        """No live session holds a turn the stub was not given, so the native
+        route takes its durable-decision path (see host.orphan_decision)."""
+        return None
 
 
 def session(turn, *, mycelium=SCOPE, conversation=CHAT, workspace="ws", status="running",
@@ -179,6 +184,19 @@ class FeedTest(Base):
         self.assertEqual(resumed["question"], "Q")
         self.assertEqual(resumed["origin"], "ide")
         self.assertEqual(self.task(payload, "2" * 32)["states"], ["decision"])
+
+    def test_a_pending_decision_reports_its_id_and_is_not_live(self):
+        turn = self.seed("1" * 32)
+        decision = self.store.record_decision(self.scope, self.chat, turn, "Which file?")
+        task = self.task(self.feed(), turn)
+        self.assertEqual(task["decisionId"], decision)
+        self.assertFalse(task["live"])
+
+    def test_a_live_turn_reports_itself_live_and_holds_no_decision(self):
+        turn = self.seed("1" * 32)
+        task = self.task(self.feed([session(turn)]), turn)
+        self.assertIsNone(task["decisionId"])
+        self.assertTrue(task["live"])
 
     def test_a_resolved_decision_leaves_the_feed(self):
         self.seed("1" * 32)
@@ -285,6 +303,22 @@ class RouteTest(Base):
     def test_another_mind_is_not_readable_through_this_route(self):
         with self.assertRaises(KeyError):
             self.route(self.handler(), scope=OTHER)
+
+    def test_cancelling_an_orphan_decision_through_its_own_route_empties_the_feed(self):
+        """The reported symptom's fix: a decision whose runtime session did not
+        survive a restart has no live session to cancel, so the IDE cancels it
+        through the native route, and the next feed read no longer holds it."""
+        turn = self.seed("1" * 32)
+        self.store.record_decision(self.scope, self.chat, turn, "Which file?")
+        self.assertEqual(self.feed()["count"], 1)
+        handler = self.handler(command="POST")
+        handler.body = lambda *args, **kwargs: {}
+        path = f"/api/mycelia/{SCOPE}/native/{turn}/cancel"
+        handler.native(NATIVE_ROUTE.fullmatch(path), SimpleNamespace(path=path))
+        status, payload = handler.json.call_args.args
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["status"], "cancelled")
+        self.assertEqual(self.feed()["tasks"], [])
 
 
 class SavedChatsTest(Base):

@@ -409,7 +409,10 @@ body { line-height: 1.55; }
 #active-tasks-close { padding: .1rem .4rem; font-size: 1rem; line-height: 1.2; }
 .active-tasks-list { max-height: 60vh; margin: .7rem 0 0; padding: 0; list-style: none; display: grid; gap: .45rem; overflow: auto; }
 .active-tasks-list:empty { margin: 0; }
-.active-task { display: grid; gap: .2rem; width: 100%; padding: .55rem .65rem; text-align: left; border: 1px solid var(--border); border-radius: .4rem; background: var(--field); }
+.active-tasks-list li { display: flex; align-items: stretch; gap: .45rem; }
+.active-task { display: grid; gap: .2rem; flex: 1 1 auto; min-width: 0; padding: .55rem .65rem; text-align: left; border: 1px solid var(--border); border-radius: .4rem; background: var(--field); }
+.active-task-dismiss { align-self: center; padding: .35rem .55rem; font-size: .78rem; border: 1px solid var(--border); border-radius: .4rem; background: var(--field); color: var(--muted); }
+.active-task-dismiss:hover, .active-task-dismiss:focus-visible { border-color: var(--accent); color: var(--text); }
 .active-task-title { font-size: .92rem; overflow-wrap: anywhere; }
 .active-task-meta { color: var(--muted); font-size: .78rem; }
 .active-task-badges { display: flex; flex-wrap: wrap; gap: .3rem; }

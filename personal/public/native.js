@@ -725,6 +725,26 @@ function activeTaskRow(task) {
   button.title = [task.question, task.workspaceId || "No workspace"].filter(Boolean).join("\n");
   button.addEventListener("click", () => openActiveTask(task));
   item.append(button);
+  // A pending decision with no live session was left behind by a restart: no
+  // runtime can answer it, so the reader can only dismiss it, which cancels the
+  // decision through the same route the host resolves an orphan with.
+  if (task.decisionId && !task.live) {
+    const dismiss = document.createElement("button");
+    dismiss.type = "button";
+    dismiss.className = "active-task-dismiss";
+    dismiss.textContent = "Dismiss";
+    dismiss.title = "Cancel this unanswered decision";
+    dismiss.addEventListener("click", async () => {
+      try {
+        await request(`${activeView.base}/${encodeURIComponent(task.turnId)}/cancel`, { body: {} });
+      } catch (error) {
+        show("active-tasks-error", error.message);
+        return;
+      }
+      await loadActiveTasks({ announce: true });
+    });
+    item.append(dismiss);
+  }
   return item;
 }
 

@@ -352,6 +352,9 @@ def _task_entry(row, titles, *, require=True):
         "states": states,
         "created": row["created"],
         "updated": updated,
+        # The unresolved decision's own id, so a reader can resolve exactly this
+        # one. None for a turn with no decision, or one already resolved.
+        "decisionId": row["decision_id"] if decision else None,
     }
 
 
@@ -633,6 +636,7 @@ class Conversations:
         SELECT turns.id, turns.chat, turns.question, turns.created, turns.core,
                turns.continuation, turns.continuation_owner,
                turn_provenance.snapshot,
+               pending_decisions.id AS decision_id,
                pending_decisions.state AS decision_state,
                pending_decisions.created AS decision_created,
                pending_decisions.continuation AS decision_continuation
