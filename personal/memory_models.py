@@ -167,6 +167,7 @@ def _chat_request(base_url, api_key, payload, extra_headers=None, effort=None, o
     """
     from assistant_provider import _NoRedirect
     from hooks import env_seconds
+    from model_pool import pool_preload
 
     from reasoning_effort import chat_parameters
     payload.update(chat_parameters(base_url, payload["model"], effort))
@@ -180,6 +181,9 @@ def _chat_request(base_url, api_key, payload, extra_headers=None, effort=None, o
         # starts a fresh conversation for every message, so each request gets a
         # new id and nothing is persisted or reused across messages.
         headers["x-opencode-session"] = uuid4().hex
+    # A cold local model is loaded under the pool's own budget before the turn
+    # starts, so model-load time never counts against the routed chat timeout.
+    pool_preload(base_url, payload["model"])
     try:
         response = build_opener(ProxyHandler({}), _NoRedirect()).open(
             Request(base_url.rstrip("/") + "/chat/completions", headers=headers, data=_json(payload).encode()),

@@ -45,6 +45,11 @@ DELEGATION_ROUTE = re.compile(r"/api/core-presets/([a-f0-9]{32})/delegations")
 # and PUT .../unseal clears the seal so the card is editable again.
 SEAL_ROUTE = re.compile(r"/api/core-presets/([a-f0-9]{32})/seal")
 UNSEAL_ROUTE = re.compile(r"/api/core-presets/([a-f0-9]{32})/unseal")
+# The residency API of the local model pool a card's endpoint points at: POST
+# asks the pool to make the card's model resident (and never waits for the load),
+# GET only reports. A card whose endpoint is not a local pool is reported
+# unsupported, so selecting any other core is unaffected.
+POOL_ROUTE = re.compile(r"/api/core-presets/([a-f0-9]{32})/pool")
 MEMORY_ROUTE = re.compile(r"/api/mycelia/([a-f0-9]{32})/memories")
 PROCESSING_ROUTE = re.compile(r"/api/mycelia/([a-f0-9]{32})/memory-settings(?:/(preview|retry))?")
 OPENAI_ROUTE = re.compile(r"/api/openai-providers(?:/([a-f0-9]{32}))?")
@@ -602,7 +607,35 @@ class Handler(BaseHTTPRequestHandler):
         resolved = self.agentic_preset()
         return resolved, {key: value for key, value in data.items() if key not in IDE_CORE_FIELDS}
 
+    def pool_residency(self, preset_id, *, preload):
+        """The local model pool behind one core card's endpoint, if there is one.
+
+        POST starts the card's model loading and returns at once — the pool's
+        load budget is minutes long, so the caller polls this route instead of
+        holding the request open (GET only reports). A card whose endpoint is not
+        a loopback pool, or no longer resolves, is reported unsupported.
+        """
+        from model_pool import pool_preload, pool_status
+        try:
+            card = self.server.presets.get(preset_id)
+            base_url = self.server.openai_providers.get(card.get("endpoint"))["baseUrl"]
+        except (KeyError, TypeError, InputError):
+            return {"supported": False}
+        status = (pool_preload(base_url, card.get("model"), budget=0)
+                  if preload else pool_status(base_url))
+        if not isinstance(status, dict):
+            return {"supported": False}
+        return {"supported": True, "status": status}
+
     def configuration(self, path):
+        residency = POOL_ROUTE.fullmatch(path)
+        if residency:
+            # Before the dashboard write guard: a personal dashboard still needs
+            # to preload the local model its cards run on.
+            if self.command not in ("GET", "POST"):
+                raise KeyError(path)
+            self.json(200, self.pool_residency(residency[1], preload=self.command == "POST"))
+            return True
         if getattr(self.server, "personal_dashboard", False) and self.dashboard_write(path):
             self.json(403, {"error": DASHBOARD_WRITE_ERROR})
             return True
