@@ -16,6 +16,7 @@ import unittest
 from memories import InputError, STATE_KINDS
 from openai_provider import OpenAICompatible
 from conversations import Conversations
+from memory_models import CompletionError
 from memory_processing import MemoryProcessing
 from simple_chat import SimpleChat, SUMMARY_SYSTEM
 import os
@@ -318,6 +319,121 @@ class SimpleChatTest(unittest.TestCase):
         user = [m for m in body["messages"] if m["role"] == "user"][-1]
         self.assertEqual([p["type"] for p in user["content"]], ["text", "image_url"])
         self.assertTrue(user["content"][1]["image_url"]["url"].endswith(png))
+
+    def test_unknown_vision_model_sends_the_image_and_learns_it_reads(self):
+        import base64
+        png = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 48).decode()
+        # No override and no catalogue value: the store knows nothing about this model.
+        self.store.configure({"id": self.provider_id, "name": "Local", "baseUrl": self.provider.base_url,
+                              "models": [MODEL], "vision": {}})
+        result = self.service.turn(SCOPE, {
+            "presetId": CARD, "question": "what is this?",
+            "files": [{"name": "shot.png", "mime": "image/png", "data": png}],
+        })
+        # The image is sent optimistically instead of withheld pending an override.
+        self.assertNotIn("attachmentNotice", result)
+        user = [m for m in self.provider.requests[-1][2]["messages"] if m["role"] == "user"][-1]
+        self.assertEqual([p["type"] for p in user["content"]], ["text", "image_url"])
+        # The success is recorded, so the next turn sends images with no probe.
+        self.assertEqual(self.store.get(self.provider_id)["detected_vision"], {MODEL: True})
+
+    def test_image_unsupported_error_retries_text_only_and_learns_blindness(self):
+        import base64
+        from unittest.mock import patch
+        png = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 48).decode()
+        self.store.configure({"id": self.provider_id, "name": "Local", "baseUrl": self.provider.base_url,
+                              "models": [MODEL], "vision": {}})
+        seen = []
+
+        def fake(base_url, model, api_key, messages, **options):
+            seen.append(messages)
+            if len(seen) == 1:
+                raise CompletionError(
+                    "The completion provider request failed (HTTP 400). image input is not supported",
+                    http_status=400, image_unsupported=True)
+            return {"role": "assistant", "content": "no picture here"}
+
+        with patch("simple_chat.chat_completion_message", side_effect=fake):
+            result = self.service.turn(SCOPE, {
+                "presetId": CARD, "question": "what is this?",
+                "files": [{"name": "shot.png", "mime": "image/png", "data": png}],
+            })
+        self.assertEqual(result["reply"], "no picture here")
+        self.assertEqual(len(seen), 2, "exactly one text-only retry")
+        first = [m for m in seen[0] if m["role"] == "user"][-1]
+        self.assertEqual([p["type"] for p in first["content"]], ["text", "image_url"])
+        retry = [m for m in seen[1] if m["role"] == "user"][-1]
+        self.assertEqual(retry["content"], "what is this?")
+        self.assertIn("text only", result["attachmentNotice"])
+        self.assertEqual(self.store.get(self.provider_id)["detected_vision"], {MODEL: False})
+
+    def test_a_stated_refusal_corrects_a_learned_vision_value(self):
+        import base64
+        from unittest.mock import patch
+        png = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 48).decode()
+        # The catalogue said images, but the endpoint actually refuses them.
+        self.store.configure({"id": self.provider_id, "name": "Local", "baseUrl": self.provider.base_url,
+                              "models": [], "vision": {}})
+        self.store.record_vision(self.provider_id, MODEL, True)
+        seen = []
+
+        def fake(base_url, model, api_key, messages, **options):
+            seen.append(messages)
+            if len(seen) == 1:
+                raise CompletionError(
+                    "The completion provider request failed (HTTP 400). does not support image input",
+                    http_status=400, image_unsupported=True)
+            return {"role": "assistant", "content": "ok"}
+
+        with patch("simple_chat.chat_completion_message", side_effect=fake):
+            result = self.service.turn(SCOPE, {
+                "presetId": CARD, "question": "what is this?",
+                "files": [{"name": "shot.png", "mime": "image/png", "data": png}],
+            })
+        self.assertEqual(result["reply"], "ok")
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(self.store.get(self.provider_id)["detected_vision"], {MODEL: False})
+
+    def test_unknown_vision_model_retries_a_generic_http_failure_text_only(self):
+        import base64
+        from unittest.mock import patch
+        png = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 48).decode()
+        self.store.configure({"id": self.provider_id, "name": "Local", "baseUrl": self.provider.base_url,
+                              "models": [MODEL], "vision": {}})
+        seen = []
+
+        def fake(base_url, model, api_key, messages, **options):
+            seen.append(messages)
+            if len(seen) == 1:
+                # The Mercury proxy answers a refusal with a generic 502 body.
+                raise CompletionError("The completion provider request failed (HTTP 502).",
+                                      http_status=502)
+            return {"role": "assistant", "content": "text only answer"}
+
+        with patch("simple_chat.chat_completion_message", side_effect=fake):
+            result = self.service.turn(SCOPE, {
+                "presetId": CARD, "question": "what is this?",
+                "files": [{"name": "shot.png", "mime": "image/png", "data": png}],
+            })
+        self.assertEqual(result["reply"], "text only answer")
+        self.assertEqual(len(seen), 2)
+        self.assertIn("text only", result["attachmentNotice"])
+        self.assertEqual(self.store.get(self.provider_id)["detected_vision"], {MODEL: False})
+
+    def test_a_learned_blind_model_withholds_the_image_next_turn(self):
+        import base64
+        png = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 48).decode()
+        self.store.configure({"id": self.provider_id, "name": "Local", "baseUrl": self.provider.base_url,
+                              "models": [MODEL], "vision": {}})
+        self.store.record_vision(self.provider_id, MODEL, False)
+        result = self.service.turn(SCOPE, {
+            "presetId": CARD, "question": "what is this?",
+            "files": [{"name": "shot.png", "mime": "image/png", "data": png}],
+        })
+        body = self.provider.requests[-1][2]
+        self.assertNotIn("image_url", json.dumps(body))
+        self.assertNotIn(png, json.dumps(body))
+        self.assertIn("text only", result["attachmentNotice"])
 
     def test_text_attachment_still_injected_as_text(self):
         self.service.turn(SCOPE, {

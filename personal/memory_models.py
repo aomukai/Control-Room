@@ -158,6 +158,41 @@ def _native_omp_argv(profile, binary, settings):
     return [str(Path(binary).resolve(strict=True)), str(staged)]
 
 
+# Phrases an OpenAI-compatible server uses when it refuses image input. Used only to
+# classify a failure so a caller can retry text-only; never to conclude, on a generic
+# error, that a model is blind.
+IMAGE_UNSUPPORTED_HINTS = (
+    "image input is not supported",
+    "images are not supported",
+    "does not support image",
+    "does not support vision",
+    "vision is not supported",
+    "no image support",
+    "multimodal is not supported",
+    "unknown variant `image_url`",
+    "unknown variant image_url",
+)
+# How much of an upstream error body is read for classification, and how much of it
+# rides the raised message.
+ERROR_BODY_LIMIT = 4096
+ERROR_BODY_MESSAGE = 300
+
+
+class CompletionError(RuntimeError):
+    """A Chat Completions request that failed, with machine-readable detail.
+
+    ``http_status`` is the upstream status when there was one; ``image_unsupported`` is
+    True only when the endpoint said, in so many words, that it cannot take image input.
+    A caller may retry without images on either signal, but a generic failure is never
+    proof that a model is blind.
+    """
+
+    def __init__(self, message, *, http_status=None, image_unsupported=False):
+        super().__init__(message)
+        self.http_status = http_status
+        self.image_unsupported = image_unsupported
+
+
 def _chat_request(base_url, api_key, payload, extra_headers=None, effort=None, observed=None, *, timeout=60):
     """POST one Chat Completions request and return the parsed response body.
 
@@ -194,8 +229,19 @@ def _chat_request(base_url, api_key, payload, extra_headers=None, effort=None, o
                 observed["transmittedEffort"] = effort
             raw = response.read(MAX_OUTPUT + 1)
     except HTTPError as error:
+        try:
+            detail = error.read(ERROR_BODY_LIMIT).decode("utf-8", "replace")
+        except (OSError, ValueError):
+            detail = ""
+        code = error.code
         error.close()
-        raise RuntimeError(f"The completion provider request failed (HTTP {error.code}).") from None
+        detail = " ".join(detail.split())
+        message = f"The completion provider request failed (HTTP {code})."
+        if detail:
+            message += f" {detail[:ERROR_BODY_MESSAGE]}"
+        raise CompletionError(message, http_status=code,
+                              image_unsupported=any(hint in detail.casefold()
+                                                    for hint in IMAGE_UNSUPPORTED_HINTS)) from None
     except TimeoutError:
         raise RuntimeError("The completion provider request timed out.") from None
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):

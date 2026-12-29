@@ -26,7 +26,7 @@ import sqlite3
 
 from identity_bridge import destination_fingerprint
 from memories import InputError
-from openai_provider import vision_for
+from openai_provider import vision_state
 
 PROTOCOL = "core-registry/v1"
 # The per-turn view of a card, in the field order Mercury serializes it.
@@ -257,7 +257,7 @@ class CoreRegistryHub:
             "parentId": card.get("parentId"), "archived": bool(card.get("archived")),
             "sealedAt": card.get("sealedAt"), "sealOrigin": card.get("sealOrigin"),
             "runtimeId": runtime_id, "provider": provider, "effort": card.get("effort"),
-            "vision": (vision_for(self.providers.get(local), card.get("model"))
+            "vision": (vision_state(self.providers.get(local), card.get("model"))
                        if local and card.get("model") else None),
             "registry": registry["id"], "digest": digest, "registryEndpoint": endpoint,
             "registryDestination": destination,

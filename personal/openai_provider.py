@@ -14,11 +14,14 @@ the sandboxed process environment under ``OMP_PROVIDER_KEY`` (never written to a
 file). A provider without ``models`` is used only for memory processing.
 
 Whether a model reads images is recorded per model: ``vision`` holds the operator's
-explicit override from Settings, ``detected_vision`` the last value read from the
-endpoint's own catalogue. Both maps may name a conversation-only model that a core card
+explicit override from Settings, ``detected_vision`` the last value learned about the
+model — read from the endpoint's own catalogue, or observed on a real turn (see
+``record_vision``). Both maps may name a conversation-only model that a core card
 uses but that this provider does not declare, so the operator can set image support for
-it too. ``vision_for`` resolves the two, defaulting to text-only so a dropped attachment
-is never invisible (see ``omp_catalog.py``).
+it too. ``vision_state`` resolves the two to True, False, or None when nothing is known
+yet, so a caller can send an image optimistically and learn from the outcome;
+``vision_for`` collapses that to a boolean for callers that must decide up front (see
+``omp_catalog.py``).
 """
 
 import json
@@ -79,19 +82,31 @@ ENTRY_FIELDS = ("name", "base_url", "api_key", "models", "vision", "detected_vis
 logger = logging.getLogger(__name__)
 
 
-def vision_for(entry, model_id):
-    """Whether a declared model reads images: override, else detected, else text-only.
+def vision_state(entry, model_id):
+    """Whether a model reads images: True, False, or None when nothing is known.
 
-    An unlisted or unknown model is treated as text-only. Assuming vision would send an
-    image block a text-only endpoint cannot accept; assuming text-only merely omits the
-    pixels, and the caller warns the user instead of silently discarding them.
+    The operator's explicit override wins; otherwise the last learned value (catalogue
+    or observed on a turn). An unlisted or unknown model is undecided (None) rather than
+    assumed text-only, so a caller may send an image optimistically and learn from the
+    endpoint's answer instead of withholding it behind a manual Settings override.
     """
     if not isinstance(entry, dict) or not isinstance(model_id, str):
-        return False
+        return None
     override = (entry.get("vision") or {}).get(model_id)
     if isinstance(override, bool):
         return override
-    return (entry.get("detected_vision") or {}).get(model_id) is True
+    detected = (entry.get("detected_vision") or {}).get(model_id)
+    return detected if isinstance(detected, bool) else None
+
+
+def vision_for(entry, model_id):
+    """Whether a declared model reads images, as a boolean for up-front decisions.
+
+    True only when ``vision_state`` is True; a model that is undecided or known to be
+    text-only reports False. Callers that can defer the decision and learn from a real
+    request should use ``vision_state`` instead.
+    """
+    return vision_state(entry, model_id) is True
 
 
 def _valid_vision_map(value):
@@ -341,10 +356,18 @@ class OpenAICompatible:
                       if isinstance(model, str) and MODEL.fullmatch(model) is not None)
         detected = {row["id"]: row["vision"] for row in rows
                     if isinstance(row.get("vision"), bool) and row["id"] in wanted}
-        # Keep entries for models outside this pass (a card model not in the catalogue
-        # now); recompute the wanted ones so a dropped row stops claiming image support.
+        # Recompute the wanted models from this catalogue pass so a dropped row stops
+        # claiming image support; keep entries for models outside this pass (a card
+        # model not in the catalogue now). A wanted model the catalogue is silent about
+        # keeps its last value, so a value learned on a turn (record_vision) survives a
+        # later Detect.
         existing = entry.get("detected_vision") or {}
-        merged = {**{model: flag for model, flag in existing.items() if model not in wanted}, **detected}
+        merged = {model: flag for model, flag in existing.items() if model not in wanted}
+        for model in wanted:
+            if model in detected:
+                merged[model] = detected[model]
+            elif isinstance(existing.get(model), bool):
+                merged[model] = existing[model]
         if merged != existing:
             with self._lock:
                 providers = dict(self._data["providers"])
@@ -353,6 +376,36 @@ class OpenAICompatible:
                 providers[provider_id] = stored
                 self._save({"version": 2, "providers": providers})
         return rows
+
+    def record_vision(self, provider_id, model_id, flag):
+        """Persist what a real turn observed about a model's image support.
+
+        The observation is stored as the model's detected value, so the operator's
+        explicit override still wins and Settings shows the learned result. The file
+        is written only when the value actually changes: a settled model costs no
+        write on every turn. Returns whether it changed.
+        """
+        provider_id = self._key(provider_id)
+        if (not isinstance(model_id, str) or MODEL.fullmatch(model_id) is None
+                or not isinstance(flag, bool)):
+            raise InputError("A vision record must name a valid model ID and be true or false.")
+        with self._lock:
+            entry = self._data["providers"].get(provider_id)
+            if entry is None:
+                raise InputError("Choose a saved OpenAI-compatible provider.")
+            current = dict(entry.get("detected_vision") or {})
+            if current.get(model_id) is flag:
+                return False
+            if model_id not in current and len(current) >= max_models():
+                # Never write a map the loader would reject on the next read.
+                return False
+            current[model_id] = flag
+            providers = dict(self._data["providers"])
+            stored = dict(providers[provider_id])
+            stored["detected_vision"] = current
+            providers[provider_id] = stored
+            self._save({"version": 2, "providers": providers})
+        return True
 
     def preview_models(self, base_url, api_key=None, *, allow_insecure=False):
         """Discover a draft URL using only the explicitly supplied credential."""

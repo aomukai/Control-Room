@@ -21,7 +21,7 @@ from core_presets import CorePresets
 from memory_models import MemoryModels
 from memory_processing import MemoryProcessing
 from memories import InputError
-from openai_provider import OpenAICompatible, vision_for
+from openai_provider import OpenAICompatible, vision_for, vision_state
 
 MODEL = "deepseek/deepseek-v4.1-flash"
 
@@ -301,6 +301,57 @@ class VisionStoreTest(unittest.TestCase):
         # A declared model the operator removed is stale; a card-only entry is preserved.
         self.assertEqual(entry["detected_vision"], {"a/vision": True})
         self.assertEqual(entry["vision"], {"card/chat": True})
+
+    def test_vision_state_is_undecided_until_something_is_known(self):
+        provider_id = self.store.configure(
+            {"name": "Endpoint", "baseUrl": "https://openrouter.ai/api/v1",
+             "models": ["a/vision"]})["id"]
+        entry = self.store.get(provider_id)
+        # Nothing recorded: the model is undecided, not assumed text-only.
+        self.assertIsNone(vision_state(entry, "a/vision"))
+        self.assertFalse(vision_for(entry, "a/vision"))
+        self.assertIsNone(vision_state(entry, "not-declared"))
+
+    def test_record_vision_persists_the_observed_value(self):
+        provider_id = self.store.configure(
+            {"name": "Endpoint", "baseUrl": "https://openrouter.ai/api/v1",
+             "models": []})["id"]
+        # A card model the provider never declares can still be learned.
+        self.assertTrue(self.store.record_vision(provider_id, "card/chat", True))
+        self.assertFalse(self.store.record_vision(provider_id, "card/chat", True))  # no rewrite
+        entry = self.store.get(provider_id)
+        self.assertEqual(entry["detected_vision"], {"card/chat": True})
+        self.assertTrue(vision_state(entry, "card/chat"))
+        # Survives a reload from disk.
+        self.assertTrue(vision_state(OpenAICompatible(self.root).get(provider_id), "card/chat"))
+        for bad_model, bad_flag in (("bad model", True), ("card/chat", "yes")):
+            with self.assertRaises(InputError):
+                self.store.record_vision(provider_id, bad_model, bad_flag)
+        with self.assertRaises(InputError):
+            self.store.record_vision(uuid4().hex, "card/chat", True)
+
+    def test_explicit_override_beats_a_recorded_observation(self):
+        provider_id = self.store.configure(
+            {"name": "Endpoint", "baseUrl": "https://openrouter.ai/api/v1",
+             "models": ["card/chat"]})["id"]
+        self.store.record_vision(provider_id, "card/chat", True)
+        entry = self.store.configure({"id": provider_id, "name": "Endpoint",
+                                      "baseUrl": "https://openrouter.ai/api/v1",
+                                      "models": ["card/chat"], "vision": {"card/chat": False}})
+        self.assertIs(vision_state(entry, "card/chat"), False)
+        self.assertEqual(entry["detected_vision"], {"card/chat": True})
+
+    def test_a_silent_catalogue_keeps_a_learned_value_and_a_speaking_one_wins(self):
+        catalog = CatalogServer(CATALOG)
+        self.addCleanup(catalog.close)
+        provider_id = self.store.configure(
+            {"name": "Endpoint", "baseUrl": catalog.base_url,
+             "models": ["a/vision", "c/silent"]})["id"]
+        self.store.record_vision(provider_id, "a/vision", False)  # catalogue later disagrees
+        self.store.record_vision(provider_id, "c/silent", True)   # catalogue stays silent
+        self.store.discover_models(provider_id)
+        entry = self.store.get(provider_id)
+        self.assertEqual(entry["detected_vision"], {"a/vision": True, "c/silent": True})
 
     def test_store_round_trips_vision_maps_through_the_file(self):
         provider_id = self.store.configure(
