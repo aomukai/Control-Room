@@ -25,7 +25,7 @@ import sqlite3
 from uuid import uuid4
 
 from memories import InputError, checked_database, clean_name, clean_text, name_key
-from openai_provider import vision_for
+from openai_provider import vision_state
 import workshops
 
 DIRECT_PLAN = "chatgpt-plan"
@@ -284,12 +284,13 @@ class CorePresets:
         db.commit()
 
     def _vision(self, endpoint, model):
-        """Whether the card's model reads images, or None when the card names none.
+        """Whether the card's model reads images, or None when it is undecided.
 
         The composer warns on an explicit False: a card with a stored endpoint and
-        model reports the provider store's decision, while a CLI-only or ChatGPT-plan
-        card leaves it undecided so no warning is raised for a route the store does
-        not own.
+        model reports the provider store's decision — True, False, or None when the
+        model's image support is not yet known, so an undecided model is tried rather
+        than warned about. A CLI-only, ChatGPT-plan, or unnamed-endpoint card leaves
+        it undecided too, for a route the store does not own.
         """
         if self.providers is None or not endpoint or not model:
             return None
@@ -297,7 +298,7 @@ class CorePresets:
             entry = self.providers.get(endpoint)
         except InputError:
             return None
-        return vision_for(entry, model)
+        return vision_state(entry, model)
 
     def models_for_endpoint(self, provider_id):
         """Sorted unique models the active cards name for one OpenAI-compatible endpoint.

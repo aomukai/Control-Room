@@ -602,11 +602,16 @@ class CardVisionTest(unittest.TestCase):
     def test_endpoint_card_reports_the_store_decision(self):
         provider = self.store.configure(
             {"name": "Local", "baseUrl": "http://127.0.0.1:18081/v1", "apiKey": "sk-local",
-             "models": ["qwen4-35b", "lfm3-1.7b"], "vision": {"lfm3-1.7b": True}})["id"]
+             "models": ["qwen4-35b", "lfm3-1.7b"],
+             "vision": {"lfm3-1.7b": True, "qwen4-35b": False}})["id"]
         sees = self.presets.create({"name": "Sees", "endpoint": provider, "model": "lfm3-1.7b"})
         blind = self.presets.create({"name": "Blind", "endpoint": provider, "model": "qwen4-35b"})
+        unknown = self.presets.create({"name": "Unknown", "endpoint": provider, "model": "glm-4.6"})
         self.assertIs(self.presets.lookup(sees["id"])["vision"], True)
         self.assertIs(self.presets.lookup(blind["id"])["vision"], False)
+        # A model the store has no value for is undecided: the card composer does not
+        # warn, and the turn tries the image and learns the answer.
+        self.assertIsNone(self.presets.lookup(unknown["id"])["vision"])
 
     def test_undecided_routes_report_no_vision_decision(self):
         cli_only = self.presets.create({"name": "CLI Only", "cli": "oh-my-pi"})

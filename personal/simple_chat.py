@@ -45,7 +45,7 @@ from hashlib import sha256
 
 from hooks import env_count
 from memory_models import chat_completion, chat_completion_message
-from openai_provider import vision_for
+from openai_provider import vision_state
 
 logger = logging.getLogger(__name__)
 from core_presets import identity_anchor
@@ -666,6 +666,34 @@ class SimpleChat:
     # --- turn-building helpers -------------------------------------------------
 
     @staticmethod
+    def _image_retry(error, undecided_images):
+        """Whether a failed first request should be retried once without images.
+
+        True when the endpoint said outright that it cannot take image input, or when
+        the model's image support is still unknown and the request failed at the HTTP
+        layer — a local or intermediary endpoint (the Mercury proxy, say) can report a
+        refusal with a generic body, and a failure is not proof of anything until the
+        text-only retry either succeeds or fails.
+        """
+        if getattr(error, "image_unsupported", False):
+            return True
+        return undecided_images and getattr(error, "http_status", None) is not None
+
+    def _learn_vision(self, preset, model, flag):
+        """Record what a turn observed about a model's image support, best-effort.
+
+        A settled model then sends images (or withholds them) without re-probing, and
+        Settings shows the learned value. A store failure never breaks the reply.
+        """
+        endpoint = preset.get("endpoint")
+        if self.providers is None or not endpoint:
+            return
+        try:
+            self.providers.record_vision(endpoint, model, flag)
+        except Exception:  # noqa: BLE001 - learning must never break the turn
+            logger.debug("Could not record vision for %s on %s", model, endpoint, exc_info=True)
+
+    @staticmethod
     def _split_attachments(files):
         """Split attached files into (text_files, images, notes).
 
@@ -1013,10 +1041,12 @@ class SimpleChat:
             base_url = None
         else:
             base_url, model, api_key = self._card_endpoint(preset)
-        # A ChatGPT-plan card is always multimodal; an endpoint card follows the
-        # provider store's per-model decision, defaulting to text-only so an image
-        # is withheld with a warning rather than sent to a model that cannot read it.
-        reads_images = plan_card or vision_for(self.providers.get(preset["endpoint"]), model)
+        # A ChatGPT-plan card is always multimodal. An endpoint card follows the provider
+        # store: an explicit override or a known value decides, while a model nothing is
+        # known about (None) is tried with the image and learned from the outcome, so no
+        # manual Settings override is needed. Only a model known to be text-only withholds
+        # the image up front, and a withheld image is always announced.
+        vision = True if plan_card else vision_state(self.providers.get(preset["endpoint"]), model)
         if api_key and api_key in question:
             raise InputError("The message contains credential material.")
 
@@ -1038,9 +1068,10 @@ class SimpleChat:
 
         files = data.get("files")
         text_files, images, notices = self._split_attachments(files)
-        # A text-only model gets no vision parts; the withheld image is announced in
-        # the response, so an attachment is never silently discarded.
-        withheld = bool(images) and not reads_images
+        # A model known to be text-only gets no vision parts; the withheld image is
+        # announced in the response, so an attachment is never silently discarded. An
+        # undecided model (vision is None) is tried with the image and learned from.
+        withheld = bool(images) and vision is False
         if withheld:
             images = []
 
@@ -1154,12 +1185,15 @@ class SimpleChat:
                     recent = [t for t in recent if t["seq"] > folded_to]
 
             recent = recent[-CONTEXT_TURNS:]
-            messages = list(injected)
+            base = list(injected)
             if summary:
-                messages.append({"role": "system", "content": "Summary of earlier conversation:\n" + summary})
-            messages += [{"role": t["role"], "content": t["text"]} for t in recent]
-            messages.append({"role": "user", "content": user_content})
-            messages = self._merge_system(messages)
+                base.append({"role": "system", "content": "Summary of earlier conversation:\n" + summary})
+            base += [{"role": t["role"], "content": t["text"]} for t in recent]
+            messages = self._merge_system(base + [{"role": "user", "content": user_content}])
+            # The same turn without the image parts, for the one retry when an endpoint
+            # turns out not to read images after all.
+            text_only_messages = (self._merge_system(base + [{"role": "user", "content": question}])
+                                  if images else messages)
 
             if plan_card:
                 identity = self.library.identity(scope)
@@ -1193,9 +1227,34 @@ class SimpleChat:
                 work = [dict(m) for m in messages]
                 answer = ""
                 receipts: list = []  # (outcome, tool name, receipt) per call this turn
+                # Whether the image ride is settled: a model the store knows nothing about
+                # is tried with the image. A refusal retries once without it, and either
+                # outcome is recorded so the next turn sends images without re-learning.
+                undecided_images = bool(images) and vision is None
+                pending_images = bool(images)
                 for _ in range(5):
-                    message = chat_completion_message(base_url, model, api_key, work, tools=tools,
-                                                      extra_headers=route_headers, max_tokens=max_tokens, **effort_options)
+                    try:
+                        message = chat_completion_message(base_url, model, api_key, work, tools=tools,
+                                                          extra_headers=route_headers, max_tokens=max_tokens,
+                                                          **effort_options)
+                    except RuntimeError as error:
+                        if not (pending_images and self._image_retry(error, undecided_images)):
+                            raise
+                        pending_images = False
+                        withheld = True
+                        work = [dict(m) for m in text_only_messages]
+                        # Record a stated refusal even when the model was thought to
+                        # read images: the stored detected value self-corrects, while an
+                        # explicit operator override still wins in vision_state.
+                        if undecided_images or getattr(error, "image_unsupported", False):
+                            self._learn_vision(preset, model, False)
+                        message = chat_completion_message(base_url, model, api_key, work, tools=tools,
+                                                          extra_headers=route_headers, max_tokens=max_tokens,
+                                                          **effort_options)
+                    if pending_images:
+                        pending_images = False
+                        if undecided_images:
+                            self._learn_vision(preset, model, True)
                     calls = message.get("tool_calls") or []
                     if not calls:
                         answer = message.get("content") or ""
@@ -1300,8 +1359,9 @@ class SimpleChat:
                     "sources": sources, "webActivity": events, "conversationId": thread}
         if withheld:
             notices.append(
-                "The attached image was not sent to this model, which is set to text only. "
-                "Set image support for it under Settings → OpenAI-compatible providers.")
+                "The attached image was not sent to this model, which is text only. "
+                "If that is wrong, set image support for it under Settings → "
+                "OpenAI-compatible providers.")
         if notices:
             response["attachmentNotice"] = " ".join(notices)
         if using_uid:
