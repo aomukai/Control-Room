@@ -1204,7 +1204,8 @@ class Runtime:
         # selects a grant here, in the host, before any agent is launched.
         if profile == CONVERSATION_PROFILE and execution_path and not self.conversation_workspace:
             raise ValueError("This agent runtime cannot open a granted workspace for a conversation.")
-        identity_text = identity_anchor(identity, workshop=_workshop(identity))
+        workshop = _workshop(identity)
+        identity_text = identity_anchor(identity, workshop=workshop)
         # A registry core is re-resolved from its registry on every start, so a
         # replayed turn is verified against the definition it will actually run.
         core_preset = self._registry_core(core_preset)
@@ -1447,6 +1448,8 @@ class Runtime:
                     runtime_name=self._runtime_name, provenance=provenance, identity=identity,
                     continuation_owner=continuation_owner, predecessor=session.predecessor,
                 )
+            if _helper and len(_helper) > 2:
+                session.helper_source = _helper[2]
             worker = threading.Thread(
                 target=self._run_with_work, args=(session, command, question, excerpts), daemon=True,
             )
@@ -1878,7 +1881,12 @@ class Runtime:
             # Record the decision and publish the resolution *before* the pending
             # request is consumed: a failure while resolving then leaves it
             # pending and answerable, never dropped with no decision delivered.
-            session.decisions.append((pending.rpc_id, decision))
+            if session.card_job:
+                from durable_work import publish
+                if not publish(session.card_job / ("decision-" + request_id), decision):
+                    raise ValueError("Approval already resolved.")
+            else:
+                session.decisions.append((pending.rpc_id, decision))
             if decision == "approve":
                 session.capture_approvals["auto-approved" if approval == "auto" else "approved"] += 1
             else:
@@ -1936,6 +1944,9 @@ class Runtime:
             if restart and not self._restart_available(s):
                 raise ValueError("Restart requires a host-owned IDE turn on the Control Room service with rollover depth remaining.")
             s.restart_requested = restart
+            if s.card_job:
+                from card_worker import command
+                command(s.card_job, "ripcord", None)
             s.ripcord_requested = True
             s.emit("rollover", stage="requested")
             return {"status": "requested"}
@@ -2267,6 +2278,9 @@ class Runtime:
                 if decision is not None:
                     self._cancel_decision(session, decision)
             if session.status not in TERMINAL:
+                if session.card_job:
+                    from card_worker import command
+                    command(session.card_job, "cancel", None)
                 session.set_status("cancelling")
                 stopped.append(session.id)
             status = session.status
@@ -2382,7 +2396,7 @@ class Runtime:
             if session.native and (not isinstance(setup.get("sandbox"), dict)
                                    or setup["sandbox"].get("type") != "dangerFullAccess"
                                    or setup.get("approvalPolicy") != common["approvalPolicy"]
-                                   or setup.get("cwd") != session.path):
+                                   or setup.get("cwd") != common["cwd"]):
                 # Verification establishes what happened, it does not grant or
                 # revoke the turn: a runtime that reports a different policy
                 # cannot be independently confirmed, so record the difference

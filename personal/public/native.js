@@ -461,6 +461,7 @@ function finishRollover(view, state) {
   job.waiting = true;
   rolloverStatus("Waiting for Mycelium to verify the checkpoint…");
   const waitingSince = Date.now();
+  let adoptionDelay = 0;
   async function check() {
     if (view.rolloverJob !== job) return;
     if (!liveRollover(view, state, job)) return cancelRollover(view);
@@ -482,10 +483,12 @@ function finishRollover(view, state) {
       if (result.ready === true) {
         // Verified: the host resumes on its own; this banner only reports it.
         rolloverStatus("Checkpoint verified. Control Room is resuming this task…");
-        job.timer = setTimeout(check, 5000);
+        // Check immediately once, then back off while the host starts the turn.
+        job.timer = setTimeout(check, adoptionDelay);
+        adoptionDelay = Math.min(1000, adoptionDelay + 250);
       } else if (result.ready === false) {
         rolloverStatus(`Saving checkpoint to Mycelium… ${elapsed}s elapsed. The host is still preparing the continuation.`);
-        job.timer = setTimeout(check, elapsed < 90 ? 1000 : 5000);
+        job.timer = setTimeout(check, 1000);
       } else throw new Error("Invalid checkpoint response.");
     } catch (error) {
       if (view.rolloverJob !== job) return;

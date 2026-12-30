@@ -38,9 +38,14 @@ def status(agents, parent, row, answer=False):
         state = "waiting"
     item = dict(id=row["helper"], kind="subagent", card=row["card"], started=row["created"],
                 conversation=row["chat"], state=state, description=row["question"][:160])
+    from card_worker import folder
+    base = folder(agents.root, parent.mycelium, row["chat"])
+    if (base / latest["id"] / "binding").exists():
+        item.update(checkout=str(base / "checkout"), result="result " + row["helper"], durable=True,
+                    turn=latest["id"], log=str(base / latest["id"] / "state"))
     if answer:
         item.update(answer=latest["answer"] if latest["terminal"] else None,
-                    decision=latest["pendingDecision"])
+                    decision=latest["pendingDecision"], error=latest.get("error"))
     return item
 
 

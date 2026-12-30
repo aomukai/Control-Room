@@ -401,7 +401,10 @@ class Conversations:
                 unfinished = db.execute("""SELECT turns.*, activity, native_details.turn AS native_turn
                     FROM turns LEFT JOIN native_details ON native_details.turn=turns.id WHERE state='running'"""
                 ).fetchall()
+                from card_worker import folder
                 for turn in unfinished:
+                    if (folder(self.root, scope, turn["chat"]) / turn["id"] / "binding").is_file():
+                        continue
                     db.execute("UPDATE turns SET state='interrupted',error=? WHERE id=?",
                                ("Host stopped before a final answer was saved.", turn["id"]))
                     activity = turn["activity"]

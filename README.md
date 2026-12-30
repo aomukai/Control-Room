@@ -180,7 +180,7 @@ paths to combined output and exit records. The data root retains arguments
 and output under `native-work/`. Keep secrets out of them. Stopping a turn
 or revoking workspace access does not stop an already launched service.
 Use `stop ID` to cancel a job or `read ID` to inspect its record. To stop one manually, use `systemctl --user stop UNIT` with the unit name
-from `list`. Ordinary shell commands and subagents still follow their runtime’s lifetime.
+from `list`. Ordinary shell commands and runtime-internal subagents still follow their runtime’s lifetime.
 
 ### Restart and resume
 
@@ -190,8 +190,9 @@ the service restarts and resumes the same conversation and core in a fresh
 runtime turn. The agent receives “Control Room restarted, please continue.”
 An agent can request the same handoff with `restart_control_room` or
 `ripcord.py --restart --continuation resume` and the usual checkpoint fields.
-If another turn is active or the checkpoint cannot be recovered, the host
-skips the restart. A checkpoint asking for your input pauses instead.
+The host skips the restart if the checkpoint cannot be recovered or another
+turn is active, except for detached card helpers that have reached their
+running state. A checkpoint asking for your input pauses instead.
 
 ### Local helper cards
 
@@ -209,20 +210,32 @@ python3 "$client" result review
 
 Use `-` for the objective to send a task and selected excerpts on stdin.
 A child runs in its own conversation with Mycelium recall, capture and
-rollover. It receives no workspace grant. Supply source excerpts for an
-investigation or request a patch for the parent to review and apply. Reusing
-an ID with the same card and objective returns the existing conversation.
-Use a new ID for different work. Only active cards with a loopback provider
-are listed. Loopback includes tunnels, so check where a provider forwards
-data before sharing it. Finished results survive a restart. An active model
-call can still be interrupted by a host restart.
+rollover. Reusing an ID with the same card and objective returns the existing
+conversation. Use a new ID for different work. Only active cards with a
+loopback provider are listed. Loopback includes tunnels, so check where a
+provider forwards data before sharing it.
+
+On Linux, a local Oh My Pi card launched through `delegate` runs in a
+separate user service. Its sandbox sees a private writable checkout at
+`/workspace`. A Git workspace root supplies its committed HEAD at launch.
+Uncommitted changes stay in the parent. Other workspace roots give the
+child an empty directory. The clone has no push remote. Review the
+`checkout` path returned by `helpers` or `result review` to retrieve edits,
+including untracked files. The host retains checkouts under `card-work/`
+until removed. Changes never merge automatically.
+
+The helper keeps its CLI session through parent rollovers and host restarts.
+The host reattaches for memory lookups, approvals and result capture. A
+memory lookup during an extended outage may need a retry. A child rollover
+starts a fresh CLI session on the same checkout. The user manager must
+remain running. Other harnesses retain conversation-only delegation and
+can be interrupted by host restart. Supply excerpts for those helpers.
 
 Use `steer review "Follow up ..."` on a running child whose runtime supports
 steering. Use `cancel review` to stop it. These commands follow the child
 through its own rollovers.
 
-For a local model request that must survive a Control Room restart, use
-`local`. The independent user service calls the card's loopback Chat
+For a tool-free local model request, use `local`. The independent user service calls the card's loopback Chat
 Completions endpoint directly. It has no agent tools or Mycelium access.
 
 ```sh

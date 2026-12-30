@@ -7,6 +7,7 @@ import sys
 import re
 import shutil
 import sqlite3
+import subprocess
 import stat
 import time
 import threading
@@ -838,9 +839,10 @@ class ACPRuntime(Runtime):
             stderr_path = agent_stderr.capture(self._data_root, self.config["id"], session.conversation)
             return ACPConnection([*argv, *self._approval_args(session)], env, native=native,
                                  stderr_path=stderr_path)
-        args = sandbox_command(profile, session.path, command, "/agent", settings=settings,
+        checkout = getattr(session, "private_checkout", None)
+        args = sandbox_command(profile, checkout or session.path, command, "/agent", settings=settings,
                                workspace_id=session.workspace or None, data_root=self._data_root,
-                               readonly=readonly)
+                               readonly=readonly and not checkout)
         stderr_path = agent_stderr.capture(self._data_root, self.config["id"], session.conversation)
         return ACPConnection([*args, *argv_prefix, *self.config["args"], *self._approval_args(session)], env,
                              stderr_path=stderr_path)
@@ -958,8 +960,12 @@ class ACPRuntime(Runtime):
                 raise InputError("That turn is no longer running.")
             if len(session.steers) >= MAX_STEERS:
                 raise InputError("Too many steering messages are waiting.")
-            session.steers.append(text)
-            status, pending = session.status, len(session.steers)
+            if session.card_job:
+                from card_worker import command
+                command(session.card_job, "steer", text)
+            else:
+                session.steers.append(text)
+            status, pending = session.status, len(session.steers) or 1
             conversation, turn = session.conversation, session.id
             offset = len(session.capture_answer() or "")
         # Record the steer (with the answer position it landed at) against the
@@ -974,6 +980,29 @@ class ACPRuntime(Runtime):
         # separate, agent-confirmed fact recorded when the reply arrives.
         self._record_lifecycle(session, "steer.accepted", state="accepted", detail={"pending": pending})
         return {"status": status, "pending": pending}
+
+    def _save_thread(self, session):
+        with self._conversation_db() as db:
+            db.execute("UPDATE conversations SET thread_id=? WHERE id=?",
+                       (session.thread_id, session.conversation))
+
+    def _run_with_work(self, session, command, question, excerpts):
+        from card_worker import folder, launch
+        base = folder(self._data_root, session.mycelium, session.conversation)
+        if (getattr(session, "profile", None) == CONVERSATION_PROFILE and self.config.get("workspaceCard")
+                and not self.config.get("subscription") and not session.path
+                and (session.helper_source or (session.predecessor and
+                     (base / session.predecessor / "binding").exists()))):
+            try:
+                return launch(self, session, question, excerpts, session.helper_source)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                logger.exception("Could not attach card worker")
+                if not session.card_job:
+                    session.capture_error = "Unable to start card worker."
+                    self._finish_capture(session, "failed")
+                    session.set_status("failed")
+                return
+        return super()._run_with_work(session, command, question, excerpts)
 
     def _run(self, session, command, question, excerpts):
         server = None
@@ -1071,8 +1100,7 @@ class ACPRuntime(Runtime):
                 if not isinstance(sid, str) or not sid or len(sid) > 1024:
                     raise ValueError("The ACP agent returned an invalid session.")
                 session.thread_id = sid
-                with self._conversation_db() as db:
-                    db.execute("UPDATE conversations SET thread_id=? WHERE id=?", (sid, session.conversation))
+                self._save_thread(session)
             models = (result or {}).get("models")
             observed = models.get("currentModelId") if isinstance(models, dict) else None
             if self.config.get("workspaceCard") and observed and observed not in (
@@ -1911,7 +1939,8 @@ class AgentRuntimes:
                                effort=resolved.get("effort"), core_preset=resolved["core_preset"])
             options.update(profile=CONVERSATION_PROFILE, continuation_owner="host",
                            rollover=True, _parent=(parent.conversation, parent.id),
-                           _helper=(helper_id, parent.workspace) if helper_id else None)
+                           _helper=(helper_id, parent.workspace, parent.path if parent.native else None)
+                           if helper_id else None)
         # Empty bindings keep ACP on its conversation transport, including on
         # subsequent rollovers. Never inherit the parent's execution grant.
         return self.start(options.pop("runtime_id"), scope, "", "", None, objective, [], **options)
@@ -1981,6 +2010,7 @@ class AgentRuntimes:
                                 continue
                             found.append({
                                 "turnId": turn.id,
+                                "durableHelper": bool(turn.card_job and (turn.card_job / "state").is_file()),
                                 "mycelium": turn.mycelium,
                                 "conversationId": turn.conversation,
                                 "workspaceId": turn.workspace,
@@ -2056,6 +2086,11 @@ class AgentRuntimes:
         except (OSError, sqlite3.Error, ValueError, KeyError):
             return
         for scope in scopes:
+            try:
+                from card_worker import adopt
+                adopt(self, scope)
+            except (OSError, sqlite3.Error, ValueError, KeyError):
+                pass
             try:
                 pending = self.conversations.pending_continuations(scope, recovering=True)
             except (OSError, sqlite3.Error, ValueError, KeyError):

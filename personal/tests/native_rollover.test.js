@@ -149,7 +149,7 @@ test('a verified checkpoint is resumed by the host and adopted once', async () =
   f.ctx.ready = true; await f.tick(1);
   assert.match(f.element('native-rollover-status').text, /resuming this task/);
   f.ctx.continuation = { state: 'started', sessionId: 't2' };
-  await f.tick(1);
+  assert.deepEqual(await f.tick(1), [0]);
   assert.equal(f.starts.length, 1);
   assert.equal(f.state.sessionId, 't2');
   assert.equal(f.state.status, 'queued');
@@ -157,6 +157,17 @@ test('a verified checkpoint is resumed by the host and adopted once', async () =
   assert.equal(f.state.turns[0].answer, 'done');
   assert.equal(f.state.draft, 'unsent');
   assert.equal(f.view.rolloverJob.turnId, 't2');
+});
+
+test('verified rollover checks immediately and backs off if the host is still starting', async () => {
+  const f = await fixture();
+  f.ctx.ready = true;
+  await f.finish();
+  assert.deepEqual(await f.tick(6), [0, 250, 500, 750, 1000, 1000]);
+  f.ctx.continuation = { state: 'started', sessionId: 't2' };
+  assert.deepEqual(await f.tick(2), [1000]);
+  assert.equal(f.state.sessionId, 't2');
+  assert.equal(f.starts.length, 1);
 });
 
 test('slow sealing after 75 seconds still continues exactly once', async () => {
