@@ -268,3 +268,33 @@ starts the selected server. Requests serialize through the end of streaming.
 Switching models waits for the previous process to exit. An idle server is
 unloaded after the configured interval. Keep independently hosted models
 such as remote servers and SSH tunnels outside the pool.
+
+## Routing shared cores through one proxy
+
+A personal host using `--core-registries FILE` can send all OpenAI-compatible
+cores from a trusted registry through a local routing provider such as
+Mercury's tool proxy. Save the proxy in the receiving host's provider settings,
+then use its provider ID in the registry file. For example,
+
+```json
+[
+  {
+    "id": "main",
+    "data_root": "/absolute/path/to/registry/data",
+    "port": 8765,
+    "default_endpoint": "<local proxy provider ID>"
+  }
+]
+```
+
+Restart the receiving host after changing this file. New providers added to
+the registry then use the proxy automatically. Enable this only if you trust
+all current and future providers in that registry and the proxy supports
+registry routing. The original endpoint and destination fingerprint still
+identify the upstream for each turn.
+
+An explicit mapping in `endpoints` takes priority over `default_endpoint`.
+Without either mapping the host looks up the original provider ID locally.
+A missing provider fails selection. Keep explicit aliases alone to limit
+routing to selected endpoints on hosts without matching provider IDs.
+

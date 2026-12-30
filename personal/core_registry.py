@@ -195,10 +195,13 @@ class CoreRegistryHub:
         if not isinstance(endpoints, dict) or not all(
                 isinstance(key, str) and isinstance(value, str) for key, value in endpoints.items()):
             raise ValueError(f"Core registry {registry_id} has invalid endpoint aliases.")
+        default = entry.get("default_endpoint")
+        if "default_endpoint" in entry and (not isinstance(default, str) or not default.strip()):
+            raise ValueError(f"Core registry {registry_id} has an invalid default endpoint.")
         if registry_id in self.registries:
             raise ValueError(f"Core registry {registry_id} is already trusted.")
         self.registries[registry_id] = {"id": registry_id, "data_root": root, "port": port,
-                                        "endpoints": dict(endpoints)}
+                                        "endpoints": dict(endpoints), "default_endpoint": default}
         self.clients[registry_id] = CoreRegistryClient(root, port)
 
     def status(self):
@@ -222,12 +225,13 @@ class CoreRegistryHub:
     def _endpoint(self, registry, endpoint):
         """This host's provider id for a registry card's endpoint.
 
-        An explicit alias wins; otherwise the endpoint id is used as-is, which is
+        Explicit aliases override the optional registry-wide proxy. Without
+        either, the endpoint id is used as-is, which is
         how a mirrored provider store (or a shared local endpoint) resolves. An
         endpoint this host cannot bind is refused rather than passed on as an id
         its provider store does not know.
         """
-        local = registry["endpoints"].get(endpoint, endpoint)
+        local = registry["endpoints"].get(endpoint, registry["default_endpoint"] or endpoint)
         if self.providers is None:
             raise InputError("This host has no OpenAI-compatible provider store to bind a registry core to.")
         try:

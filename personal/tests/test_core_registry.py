@@ -31,7 +31,7 @@ from unittest.mock import Mock, patch
 from acp_runtime import ACPRuntime, AgentRuntimes
 from conversations import Conversations
 from core_presets import CorePresets
-from core_registry import CoreRegistryHub, RegistryPresets, execution_digest, load_registries
+from core_registry import CoreRegistryHub, RegistryError, RegistryPresets, execution_digest, load_registries
 from host import CORE_REGISTRY_ROUTE, NATIVE_ROUTE, SIMPLE_CHAT_ROUTE, Handler
 from identity_bridge import card_route, destination_fingerprint
 from memory_access import MemoryAccess
@@ -274,6 +274,26 @@ class RegistryHost(TestCase):
         self.assertTrue(handler.configuration(f"/api/core-presets/{legacy['id']}"))
         self.assertEqual(handler.json.call_args.args[1]["id"], legacy["id"])
         self.assertEqual([card["id"] for card in self.cards.list()], [legacy["id"]])
+
+    def test_default_endpoint_routes_new_providers_and_preserves_explicit_aliases(self):
+        proxy = self.providers.configure({"name": "Proxy", "baseUrl": "https://proxy.invalid/v1"})
+        hub = self.hub_for(default_endpoint=proxy["id"])
+        self.assertEqual(hub.resolve(self.shared["id"])["endpoint"], self.local_endpoint["id"])
+        added = self.registry_providers.configure({"name": "New", "baseUrl": "https://new.invalid/v1"})
+        self.serve(endpoint=added["id"])
+        self.assertEqual(hub.cards()[0]["endpoint"], proxy["id"])
+        resolved = hub.resolve(self.shared["id"])
+        self.assertEqual(resolved["runtimeId"], proxy["id"])
+        self.assertEqual(resolved["registryEndpoint"], added["id"])
+        self.assertTrue(resolved["registryDestination"])
+        self.serve(endpoint="f" * 32)
+        with self.assertRaises(RegistryError):
+            hub.resolve(self.shared["id"])
+
+    def test_invalid_default_endpoint_is_rejected(self):
+        for invalid in (None, 42, " "):
+            with self.assertRaises(ValueError):
+                self.hub_for(default_endpoint=invalid)
 
     def test_an_unbound_endpoint_is_refused_until_an_alias_binds_it(self):
         unbound = CoreRegistryHub(self.providers, [
