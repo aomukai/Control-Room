@@ -13,6 +13,7 @@
   let selectionRequest = 0;
   let assignmentBusy = false;
   let workbenchSurfaceChosen = false;
+  let poolLoad = null;      // {id, status} while that card's local model loads
 
   function node(tag, className, text = "") {
     const item = document.createElement(tag);
@@ -876,7 +877,8 @@
     const rows = list.map((preset) => {
       const active = current?.id === preset.id;
       const ready = available(preset);
-      const row = node("div", `agent-card${active ? " active" : ""}${ready ? "" : " is-disabled"}`);
+      const loading = poolLoad?.id === preset.id;
+      const row = node("div", `agent-card${active ? " active" : ""}${ready ? "" : " is-disabled"}${loading ? " is-loading" : ""}`);
       row.dataset.agentId = preset.id;
       const main = button("", "agent-card-main", () => choosePreset(preset.id));
       main.disabled = !ready;
@@ -888,10 +890,12 @@
       const name = node("div", "agent-card-name", preset.name);
       // Row 2: the CLI (harness) display name on the left, the status LED on the right.
       const cliRow = node("div", "agent-card-cli-row");
-      const cliName = node("div", "agent-card-cli", `${preset.effort ? "Effort " + preset.effort : "Runtime default"} · ${cliDisplayName(preset)}`);
-      const led = node("div", `agent-card-led ${ready ? "ready" : "offline"}`);
+      const cliName = node("div", "agent-card-cli", loading
+        ? "Loading model…"
+        : `${preset.effort ? "Effort " + preset.effort : "Runtime default"} · ${cliDisplayName(preset)}`);
+      const led = node("div", `agent-card-led ${loading ? "checking" : ready ? "ready" : "offline"}`);
       led.setAttribute("role", "img");
-      led.setAttribute("aria-label", ready ? "Available" : "Unavailable");
+      led.setAttribute("aria-label", loading ? "Loading model" : ready ? "Available" : "Unavailable");
       cliRow.append(cliName, led);
       info.append(name, cliRow);
       main.append(avatar, info);
@@ -1457,6 +1461,45 @@
     }
   }
 
+  // A card whose endpoint is a local model pool (see model_pool.py) may hold a
+  // cold model. Selecting it asks the host to start the load and paints that on
+  // the card; one poller per selection re-renders only when the pool's state
+  // changes, so a load never fights the card list's own layout.
+  function paintPoolLoad(id, status) {
+    poolLoad = id && status ? { id, status } : null;
+    if (cardList) renderCards(preference(surface()));
+  }
+
+  async function poolWatch(preset) {
+    if (!preset?.endpoint) return;
+    const deadline = Date.now() + 20 * 60 * 1000;
+    const waiting = (status) => Boolean(status) && status.state !== "ready" && !status.error;
+    let applied;                                   // the last state painted
+    // Only the fields the card paints; loading_seconds ticks every poll and must
+    // not repaint an unchanged load.
+    const digest = (status) => JSON.stringify(waiting(status)
+      ? { state: status.state, resident: status.resident, loading: status.loading, error: status.error }
+      : null);
+    const paint = (status) => {
+      if (digest(status) !== applied) {
+        applied = digest(status);
+        paintPoolLoad(waiting(status) ? preset.id : null, waiting(status) ? status : null);
+      }
+      return waiting(status);
+    };
+    try {
+      let body = await request(`/api/core-presets/${preset.id}/pool`, { body: {} });
+      while (body?.supported && paint(body.status) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        body = await request(`/api/core-presets/${preset.id}/pool`);
+      }
+    } catch {
+      // Best effort: a card still runs without a pool, and without this route.
+    } finally {
+      if (applied !== undefined) paintPoolLoad(null, null);
+    }
+  }
+
   function applyPreset(preset) {
     workbenchSurfaceChosen = true;
     const target = mode === "files-view" ? "files-view" : "chat-workbench";
@@ -1469,6 +1512,8 @@
     // A left-click on a card opens the floating workbench chat bound to it.
     if (target === "chat-workbench") window.openCardChat?.(preset);
     renderSelector();
+    // Preload the card's local model, if its endpoint is a model pool.
+    poolWatch(preset);
   }
 
   async function choosePreset(id) {

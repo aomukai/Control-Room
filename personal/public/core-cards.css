@@ -429,6 +429,8 @@
 #simple-chat-options { display: grid; gap: .35rem; max-height: 55vh; overflow: auto; margin: .8rem 0; }
 #simple-chat-options button { text-align: left; white-space: normal; overflow-wrap: anywhere; }
 #simple-chat-options [aria-current="true"] { border-color: var(--accent-color); }
+/* A card whose local model pool is loading that card's model (see model_pool.py). */
+#agent-list .agent-card.is-loading { border-color: var(--warning-color); }
 .personal-dashboard #ide-native-slot { flex-direction: column; }
 .personal-dashboard #ide-agentic-controls {
   padding: .5rem .6rem;
