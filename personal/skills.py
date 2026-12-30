@@ -50,6 +50,9 @@ class SkillCatalog:
     @classmethod
     def builtin(cls, *, rollover=False):
         paths = {"mind-memory": Path(__file__).with_name("omp_memory_skill.md")}
+        paths["gramps"] = Path(__file__).with_name("gramps_skill.md")
+        paths["mind-reading"] = Path(__file__).with_name("mind_reading_skill.md")
+        paths["lantern-line"] = Path(__file__).with_name("lantern_line_skill.md")
         if rollover:
             paths["ripcord"] = Path(__file__).with_name("ripcord_skill.md")
         return cls(_load_skill(path) for path in paths.values())

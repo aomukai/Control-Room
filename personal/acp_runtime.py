@@ -24,6 +24,7 @@ from assistant_provider import _split_inline_images, MAX_INLINE_IMAGE_BASE64, lo
 from memories import InputError, checked_path, clean_text, MAX_MESSAGE_BYTES
 from omp_catalog import OmpCatalog
 from omp_tunnel import prepare_tunnel
+from mercury_mcp import server_for as mercury_server
 from zvec_grep import mcp_server as _zvec_grep_mcp
 from native_runtime import (Runtime, _AppServer, DISPLAY_MESSAGE_CHARS, MAX_EVENTS, TURN_TIMEOUT,
                             TIMEOUT_EXTENSION, MAX_TIMEOUT_RECOVERIES, TIME_WARNING_SECONDS,
@@ -790,6 +791,12 @@ class ACPRuntime(Runtime):
                 settings += [
                     (Path(__file__).with_name("omp_memory_skill.md"),
                      "/profile/.omp/agent/skills/mind-memory/SKILL.md"),
+                    (Path(__file__).with_name("gramps_skill.md"),
+                     "/profile/.omp/agent/skills/gramps/SKILL.md"),
+                    (Path(__file__).with_name("mind_reading_skill.md"),
+                     "/profile/.omp/agent/skills/mind-reading/SKILL.md"),
+                    (Path(__file__).with_name("lantern_line_skill.md"),
+                     "/profile/.omp/agent/skills/lantern-line/SKILL.md"),
                     (Path(__file__).with_name("omp_memory.py"), "/runtime/omp_memory.py"),
                     # Read-only recall as a first-class tool, so OMP subagents
                     # (scouts have no shell, only read/find/grep/glob/web_search)
@@ -1045,6 +1052,10 @@ class ACPRuntime(Runtime):
                         "args": [server.native.path(helper) if session.native else helper],
                         "env": [{"name": "CONTROL_ROOM_RECALL_URL", "value": endpoint}],
                     })
+            if session.native and session.recall_server is not None:
+                mercury = mercury_server(session.mycelium)
+                if mercury:
+                    mcp.append(mercury)
             zvec = _zvec_grep_mcp()
             if zvec is not None:
                 mcp.append(zvec)

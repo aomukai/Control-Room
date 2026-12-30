@@ -29,6 +29,7 @@ from core_presets import identity_anchor
 import agent_stderr
 import notifications
 import workshops
+from mercury_mcp import native_worker, server_for as mercury_server
 from zvec_grep import mcp_server
 
 # Desktop notification titles, one per fact the operator has to act on. The
@@ -713,8 +714,20 @@ class Runtime:
             settings += [
                 (Path(__file__).with_name("omp_memory_skill.md"),
                  "/profile/.codex/skills/mind-memory/SKILL.md"),
+                (Path(__file__).with_name("gramps_skill.md"),
+                 "/profile/.codex/skills/gramps/SKILL.md"),
                 (Path(__file__).with_name("omp_memory.py"), "/runtime/omp_memory.py"),
             ]
+            worker = native_worker(session)
+            if worker:
+                starters = worker / "src/mercury/starters"
+                skills = [(starters / (name + ".md"), name)
+                          for name in ("mind-reading", "lantern-line-dispatch")]
+            else:
+                skills = [(Path(__file__).with_name("mind_reading_skill.md"), "mind-reading"),
+                          (Path(__file__).with_name("lantern_line_skill.md"), "lantern-line")]
+            settings.extend((source, f"/profile/.codex/skills/{name}/SKILL.md")
+                            for source, name in skills)
             if session.rollover_enabled:
                 settings += [(Path(__file__).with_name("ripcord_skill.md"), "/profile/.codex/skills/ripcord/SKILL.md"),
                              (Path(__file__).with_name("ripcord.py"), "/runtime/ripcord.py")]
@@ -775,6 +788,24 @@ class Runtime:
                 "-c", "mcp_servers.mind_memory.required=true",
                 "-c", 'mcp_servers.mind_memory.default_tools_approval_mode="approve"',
             ]
+        if session.native and session.recall_server is not None:
+            if worker:
+                prefix = "mcp_servers.mercury_worker."
+                command = str(worker / ".venv/bin/python")
+                params = ["-I", "-m", "mercury.native_worker", session.mycelium,
+                          session.conversation, session.id]
+                args += ["-c", prefix + "command=" + json.dumps(command),
+                         "-c", prefix + "args=" + json.dumps(params),
+                         "-c", prefix + "env.HOME=" + json.dumps(str(Path.home())),
+                         "-c", prefix + 'env_vars=["MERCURY_WORKER_WORKSPACE"]',
+                         # Trusted native chat has the same worker access as Mercury proxy chat.
+                         "-c", prefix + 'default_tools_approval_mode="approve"',
+                         "-c", prefix + "tool_timeout_sec=660"]
+            mercury = None if worker else mercury_server(session.mycelium)
+            if mercury:
+                args += ["-c", "mcp_servers.mercury.command=" + json.dumps(mercury["command"]),
+                         "-c", "mcp_servers.mercury.args=" + json.dumps(mercury["args"]),
+                         "-c", "mcp_servers.mercury.tool_timeout_sec=660"]
         zvec = mcp_server()
         if zvec is not None and session.path:
             args += [

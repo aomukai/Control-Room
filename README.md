@@ -298,3 +298,37 @@ Without either mapping the host looks up the original provider ID locally.
 A missing provider fails selection. Keep explicit aliases alone to limit
 routing to selected endpoints on hosts without matching provider IDs.
 
+## Gramps code review
+
+In a new IDE session with built-in skills,
+ask “Gramps, review this diff for regressions before merge.” The `gramps`
+skill gives a second opinion with concrete fixes and regression checks.
+Read-only behavior is an instruction to the current model. The skill does
+not change tool permissions or start a separate reviewer.
+
+## Asking the Mercury assistant
+
+Connect the Mercury MCP server shown in Mercury Options to the worker CLI.
+Use a fresh session after updating the host and reconnect after changing
+permissions. Each project mind can consult the same personal assistant.
+Keep separate consultation threads for separate minds and projects.
+
+- Ask “Use mind-reading to check whether the assistant needs a decision.”
+  The skill uses Mercury's Recall, Activity and History permissions separately.
+- Ask “Use Lantern Line to ask the assistant which rendering style I prefer.”
+  This uses `consult_mercury` and requires Direct chat. The updated Mercury
+  proxy blocks recursive dispatch during consultations. Direct chat also
+  grants ordinary chat with delegation and may record memories.
+
+Mercury permissions are shared across connected clients. These skills do
+not enable permissions or copy memory stores.
+
+For per-mind setup on Linux, copy the raw JSON containing `command` and
+`args` from Mercury's MCP panel to
+`~/.config/control-room/mercury-mcp/<mind-id>.json` on the Control Room
+host. Use the 32-character Control Room mind ID. Native Codex and ACP
+sessions with the recall server enabled read this file at launch. Omit the
+file for minds that should not receive this connection. Confined sessions
+do not receive it. Use one configuration method per client to avoid duplicate
+servers. This controls discovery, not OS-level isolation between agents
+running under the same account.

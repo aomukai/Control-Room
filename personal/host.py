@@ -73,7 +73,7 @@ SIMPLE_CHAT_ROUTE = re.compile(
 # The bridge to Mercury's settings API: two routes, reached through the same
 # loopback tool proxy Mercury already runs, authenticated by the browser session
 # cookie this host forwards verbatim.
-MERCURY_SETTINGS_ROUTE = re.compile(r"/api/mercury-settings/(cores|select)")
+MERCURY_SETTINGS_ROUTE = re.compile(r"/api/mercury-settings/(cores|select|bridges)")
 # The Agentic (local) core a personal-dashboard IDE turn runs on: the core
 # fields a tab may still send, which the host deliberately ignores for one.
 AGENTIC_CORE_ROUTE = "/api/agentic-core"
@@ -530,7 +530,13 @@ class Handler(BaseHTTPRequestHandler):
         cookie = f"{pairing.cookie_name}={pairing.session}"
         url = mercury_settings.base_url()
         try:
-            if action == "cores":
+            if action == "bridges":
+                if not getattr(self.server, "personal_dashboard", False) or self.command not in ("GET", "POST"):
+                    raise KeyError(action)
+                data = self.body(("action",), ("platform", "settings")) if self.command == "POST" else None
+                status, payload = mercury_settings._request(
+                    url, self.command, "/settings/bridges", cookie, pairing.host, data)
+            elif action == "cores":
                 status, payload = mercury_settings.cores(url, cookie, pairing.host)
             else:
                 data = self.body(("scope", "coreId"))

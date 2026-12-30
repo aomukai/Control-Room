@@ -51,6 +51,8 @@ def _request(url, method, path, cookie, host, payload=None):
         headers["Content-Type"] = "application/json"
         headers["Content-Length"] = str(len(body))
     connection = _connection(url)
+    if path == "/settings/bridges":
+        connection.timeout = 60
     try:
         connection.request(method, path, body, headers)
         with connection.getresponse() as response:
