@@ -448,3 +448,48 @@
   .personal-dashboard .mind-titlebar-row { flex-wrap: wrap; }
   .personal-dashboard .chat-panel-simple .chat-header-left { flex-basis: 100%; }
 }
+
+#agent-list .agent-card.dragging { transform: none; }
+#agent-list .agent-card.position-locked { cursor: default; }
+#agent-list .agent-card .card-position-lock {
+    position: absolute;
+    bottom: 1px;
+    right: 3px;
+    width: 23px;
+    height: 23px;
+    padding: 0;
+    background: transparent;
+    color: var(--text-secondary);
+    border: none;
+    cursor: pointer;
+}
+#agent-list .card-position-lock::before,
+#agent-list .card-position-lock::after {
+    content: "";
+    position: absolute;
+    border: 1.5px solid currentColor;
+    border-radius: 2px;
+    inset: 10px 6px 5px;
+}
+#agent-list .card-position-lock::after {
+    inset: 5px 5px 13px 11px;
+    border-radius: 5px 5px 0 0;
+    border-bottom: none;
+}
+#agent-list .position-locked .card-position-lock::after { left: 8px; right: 8px; }
+#agent-list .position-locked .card-position-lock,
+#agent-list .card-position-lock:hover { color: var(--accent-color); }
+#agent-list .agent-card .agent-card-hint { padding-right: 28px; }
+#agent-list .agent-card:hover:not(.dragging) { z-index: 7; }
+#agent-list .agent-card .agent-card-tooltip {
+    width: max-content;
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+#agent-list .card-drag-help { margin-top: 5px; color: var(--accent-color); }
+#agent-list .agent-card.dragging .agent-card-tooltip { visibility: hidden; }
+#agent-list .agent-card {
+    transition-property: background-color, border-color, box-shadow, opacity;
+}
+#agent-list .agent-card:hover { transform: none; }
+#agent-list .agent-card.tip-left .agent-card-tooltip { right: calc(100% + 8px); left: auto; }

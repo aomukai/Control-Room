@@ -623,8 +623,6 @@
   const CORE_GROUPS_KEY = "control-room.core-groups";
   const DRAG_THRESHOLD = 5;   // px before a press counts as a drag, not a click
   const DOCK_THRESHOLD = 14;  // px gap at which two cards snap flush and dock
-  const GROUP_STRETCH = 72;   // px a docked member may be pulled before it tears off
-  const MIN_OVERLAP = 12;     // px the perpendicular projections must share to dock
   const STACK_GAP = 20;       // px between freshly stacked cards (kept > DOCK_THRESHOLD)
 
   function readCorePositions() {
@@ -660,18 +658,12 @@
     };
   }
 
-  // Two cards dock when one axis has a small edge gap and the other axis overlaps.
+  // Proximity is only a drop suggestion. Only aligned, touching cards travel together.
   function docked(a, b) {
-    const gapX = Math.max(b.left - a.right, a.left - b.right);
-    const gapY = Math.max(b.top - a.bottom, a.top - b.bottom);
-    const overlapX = Math.min(a.right, b.right) - Math.max(a.left, b.left);
-    const overlapY = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
-    return (overlapY >= MIN_OVERLAP && Math.abs(gapX) <= DOCK_THRESHOLD)
-      || (overlapX >= MIN_OVERLAP && Math.abs(gapY) <= DOCK_THRESHOLD);
+    return (a.left === b.left && (a.bottom === b.top || b.bottom === a.top))
+      || (a.top === b.top && (a.right === b.left || b.right === a.left));
   }
 
-  // Derive groups from the current positions (union of flush neighbours), persist
-  // them, and reflect the docked state on each card. Robust to deleted members.
   function recomputeGroups() {
     const boxes = Array.from(cardList.querySelectorAll(".agent-card"))
       .filter((row) => row.dataset.agentId).map(cardBox);
@@ -695,41 +687,51 @@
     return groups;
   }
 
-  // Find the nearest card the leader can snap flush against, and the offset to do it.
-  function snapOffset(leader, ignore) {
-    const lb = cardBox(leader);
-    let best = null;
-    for (const row of cardList.querySelectorAll(".agent-card")) {
-      if (ignore.has(row.dataset.agentId)) continue;
-      const b = cardBox(row);
-      const overlapX = Math.min(lb.right, b.right) - Math.max(lb.left, b.left);
-      const overlapY = Math.min(lb.bottom, b.bottom) - Math.max(lb.top, b.top);
-      const gapX = Math.max(b.left - lb.right, lb.left - b.right);
-      const gapY = Math.max(b.top - lb.bottom, lb.top - b.bottom);
-      if (overlapY >= MIN_OVERLAP && Math.abs(gapX) <= DOCK_THRESHOLD) {
-        const dx = lb.left >= b.left ? b.right - lb.left : b.left - lb.right;
-        if (!best || Math.abs(dx) < best.d) best = { dx, dy: 0, d: Math.abs(dx) };
-      }
-      if (overlapX >= MIN_OVERLAP && Math.abs(gapY) <= DOCK_THRESHOLD) {
-        const dy = lb.top >= b.top ? b.bottom - lb.top : b.top - lb.bottom;
-        if (!best || Math.abs(dy) < best.d) best = { dx: 0, dy, d: Math.abs(dy) };
-      }
+  function translate(origins, dx, dy) {
+    for (const { row, left, top } of origins) {
+      row.style.left = `${left + dx}px`;
+      row.style.top = `${top + dy}px`;
     }
-    return best;
   }
 
-  function moveTo(row, dx, dy) {
-    const canvas = cardList.getBoundingClientRect();
-    const maxLeft = Math.max(0, canvas.width - row.offsetWidth);
-    const maxTop = Math.max(0, canvas.height - row.offsetHeight);
-    row.style.left = `${Math.min(Math.max(0, row.offsetLeft + dx), maxLeft)}px`;
-    row.style.top = `${Math.min(Math.max(0, row.offsetTop + dy), maxTop)}px`;
+  function settle(origins, separate) {
+    const moved = new Set(origins.map(({ row }) => row));
+    const boxes = origins.map(({ row }) => cardBox(row));
+    const fixed = Array.from(cardList.querySelectorAll(".agent-card"))
+      .filter(row => !moved.has(row)).map(cardBox);
+    const fits = (x, y) => boxes.every(a =>
+      a.left + x >= 0 && a.top + y >= 0 &&
+      a.right + x <= cardList.clientWidth && a.bottom + y <= cardList.clientHeight &&
+      fixed.every(b => a.right + x <= b.left || a.left + x >= b.right ||
+        a.bottom + y <= b.top || a.top + y >= b.bottom));
+    let best = null;
+    function consider(x, y) {
+      const distance = Math.hypot(x, y);
+      if (Math.max(Math.abs(x), Math.abs(y)) <= DOCK_THRESHOLD &&
+          (!best || distance < best.distance) && fits(x, y)) best = { x, y, distance };
+    }
+    if (!separate) {
+      for (const a of boxes) for (const b of fixed) {
+        consider(b.right - a.left, b.top - a.top);
+        consider(b.left - a.right, b.top - a.top);
+        consider(b.left - a.left, b.bottom - a.top);
+        consider(b.left - a.left, b.top - a.bottom);
+      }
+    }
+    if (best) {
+      translate(origins.map(({ row }) => ({ row, ...cardBox(row) })), best.x, best.y);
+    } else if (!fits(0, 0)) {
+      translate(origins, 0, 0);
+    }
   }
 
   // Place each card at its saved spot, or stack new cards down the left edge.
   function layoutCards(rows) {
     const positions = readCorePositions();
+    const occupied = rows.map(row => positions[row.dataset.agentId])
+      .filter(pos => Number.isFinite(pos?.x) && Number.isFinite(pos?.y));
     let cursorY = 12;
+    let cursorX = 12;
     for (const row of rows) {
       if (!(row instanceof HTMLElement) || !row.dataset.agentId) continue;
       const saved = positions[row.dataset.agentId];
@@ -737,39 +739,80 @@
         row.style.left = `${saved.x}px`;
         row.style.top = `${saved.y}px`;
       } else {
-        row.style.left = "12px";
+        const width = row.offsetWidth || 240;
+        const height = row.offsetHeight || 104;
+        while (true) {
+          if (cursorY + height > cardList.clientHeight &&
+              cursorX + 2 * width + STACK_GAP <= cardList.clientWidth) {
+            cursorX += width + STACK_GAP;
+            cursorY = 12;
+          }
+          if (!occupied.some(pos => Math.abs(pos.x - cursorX) < width + STACK_GAP &&
+              Math.abs(pos.y - cursorY) < height + STACK_GAP)) break;
+          cursorY += height + STACK_GAP;
+        }
+        row.style.left = `${cursorX}px`;
         row.style.top = `${cursorY}px`;
-        cursorY += (row.offsetHeight || 90) + STACK_GAP;
+        cursorY += height + STACK_GAP;
       }
-      attachCardDrag(row);
+      attachCardDrag(row, saved?.locked);
     }
     recomputeGroups();
   }
 
-  // Pointer drag with a click threshold: a plain click still opens the chat, a
-  // move past DRAG_THRESHOLD drags the card and suppresses the click. Dragging a
-  // docked card carries its whole group; pulling one member past GROUP_STRETCH
-  // tears it out (undocks). Drops snap flush to a nearby card.
   let suppressCardClick = false;
 
-  function attachCardDrag(row) {
+  // Save the whole layout on interaction so untouched cards keep their slots on refresh.
+  function currentPositions() {
+    const positions = readCorePositions();
+    for (const row of cardList.querySelectorAll(".agent-card")) {
+      positions[row.dataset.agentId] = {
+        x: row.offsetLeft, y: row.offsetTop, locked: row.classList.contains("position-locked"),
+      };
+    }
+    return positions;
+  }
+
+  function attachCardDrag(row, locked) {
+    const id = row.dataset.agentId;
+    const lock = button("", "card-position-lock", () => {
+      showLock(!row.classList.contains("position-locked"));
+      writeCorePositions(currentPositions());
+    });
+    function showLock(locked) {
+      row.classList.toggle("position-locked", locked);
+      lock.setAttribute("aria-pressed", String(locked));
+      lock.title = locked ? "Unlock card position" : "Lock card position";
+      lock.setAttribute("aria-label", lock.title);
+    }
+    showLock(Boolean(locked));
+    row.append(lock);
+    row.addEventListener("pointerenter", () => {
+      const bounds = row.getBoundingClientRect();
+      row.classList.toggle("tip-left", bounds.right + 330 > window.innerWidth && bounds.left >= 330);
+    });
     let state = null;
     row.addEventListener("pointerdown", (event) => {
-      if (event.button !== 0) return;
-      const group = readCoreGroups().find((ids) => ids.includes(row.dataset.agentId));
-      const rows = (group || [row.dataset.agentId])
-        .map((id) => cardList.querySelector(`.agent-card[data-agent-id="${CSS.escape(id)}"]`))
-        .filter(Boolean);
+      if (event.button !== 0 || !event.isPrimary || lock.contains(event.target)) return;
+      const group = !event.shiftKey && readCoreGroups().find(ids => ids.includes(id));
+      const rows = group ? Array.from(cardList.querySelectorAll(".agent-card"))
+        .filter(member => group.includes(member.dataset.agentId)) : [row];
+      const boxes = rows.map(cardBox);
       state = {
+        separate: event.shiftKey,
+        locked: rows.some(member => member.classList.contains("position-locked")),
+        minX: -Math.min(...boxes.map(b => b.left)),
+        minY: -Math.min(...boxes.map(b => b.top)),
+        maxX: cardList.clientWidth - Math.max(...boxes.map(b => b.right)),
+        maxY: cardList.clientHeight - Math.max(...boxes.map(b => b.bottom)),
         pointerId: event.pointerId,
         startX: event.clientX,
         startY: event.clientY,
-        leader: row,
         origins: rows.map((member) => ({ row: member, left: member.offsetLeft, top: member.offsetTop })),
         moved: false,
-        captured: false,
-        torn: false,
       };
+      // Capture on the original hit target so quick moves stay tracked and clicks still bubble.
+      event.target.setPointerCapture(event.pointerId);
     });
     row.addEventListener("pointermove", (event) => {
       if (!state || event.pointerId !== state.pointerId) return;
@@ -778,53 +821,33 @@
       if (!state.moved) {
         if (Math.hypot(dx, dy) < DRAG_THRESHOLD) return;
         state.moved = true;
-        row.classList.add("dragging");
-        try { row.setPointerCapture(event.pointerId); state.captured = true; } catch { /* ignore */ }
+        if (!state.locked) for (const { row } of state.origins) row.classList.add("dragging");
       }
       event.preventDefault();
-      const distance = Math.hypot(dx, dy);
-      const grouped = state.origins.length > 1;
-      state.torn = grouped && distance > GROUP_STRETCH;
-      const scale = state.torn ? GROUP_STRETCH / distance : 1;
-      const canvas = cardList.getBoundingClientRect();
-      for (const origin of state.origins) {
-        const isLeader = origin.row === state.leader;
-        const ox = isLeader ? dx : dx * scale;
-        const oy = isLeader ? dy : dy * scale;
-        const maxLeft = Math.max(0, canvas.width - origin.row.offsetWidth);
-        const maxTop = Math.max(0, canvas.height - origin.row.offsetHeight);
-        origin.row.style.left = `${Math.min(Math.max(0, origin.left + ox), maxLeft)}px`;
-        origin.row.style.top = `${Math.min(Math.max(0, origin.top + oy), maxTop)}px`;
-      }
+      if (!state.locked) translate(state.origins,
+        Math.max(state.minX, Math.min(state.maxX, Math.round(dx))),
+        Math.max(state.minY, Math.min(state.maxY, Math.round(dy))));
     });
     const finish = (event) => {
       if (!state || (event && event.pointerId !== state.pointerId)) return;
-      if (state.captured) { try { row.releasePointerCapture(state.pointerId); } catch { /* ignore */ } }
       if (state.moved) {
-        row.classList.remove("dragging");
+        for (const { row } of state.origins) row.classList.remove("dragging");
         suppressCardClick = true;
         setTimeout(() => { suppressCardClick = false; }, 0);
-        if (state.torn) {
-          // The leader left the group: snap only it to whatever it now touches.
-          const snap = snapOffset(state.leader, new Set([state.leader.dataset.agentId]));
-          if (snap) moveTo(state.leader, snap.dx, snap.dy);
-        } else {
-          // The group stays rigid: snap the leader and carry every member with it.
-          const moved = new Set(state.origins.map((origin) => origin.row.dataset.agentId));
-          const snap = snapOffset(state.leader, moved);
-          if (snap) for (const origin of state.origins) moveTo(origin.row, snap.dx, snap.dy);
+        if (state.locked || event.type !== "pointerup") {
+          translate(state.origins, 0, 0);
+          state = null;
+          return;
         }
-        const positions = readCorePositions();
-        for (const origin of state.origins) {
-          positions[origin.row.dataset.agentId] = { x: origin.row.offsetLeft, y: origin.row.offsetTop };
-        }
-        writeCorePositions(positions);
+        settle(state.origins, state.separate);
+        writeCorePositions(currentPositions());
         recomputeGroups();
       }
       state = null;
     };
     row.addEventListener("pointerup", finish);
     row.addEventListener("pointercancel", finish);
+    row.addEventListener("lostpointercapture", finish);
     // Right-click opens this card's editor (exactly what the old Settings button
     // did) and never starts a drag (pointerdown ignores non-primary buttons) or
     // opens chat (contextmenu does not fire a click). Suppress the native menu.
@@ -906,6 +929,7 @@
       // only. No native title attribute (that was the duplicate).
       const tip = node("div", "agent-card-tooltip", cardTooltip(preset) + " · Effort: "
         + (preset.effort || "Runtime default") + (ready ? "" : " · " + unavailableReason(preset)));
+      tip.append(node("div", "card-drag-help", "Drag to move the stack. Shift-drag to separate one card. A lock anchors the stack."));
       tip.setAttribute("aria-hidden", "true");
       row.append(main, hint, tip);
       return row;
