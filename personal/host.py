@@ -671,7 +671,8 @@ class Handler(BaseHTTPRequestHandler):
             # that pins a reasoning effort (see reasoning_effort).
             if self.command != "GET":
                 raise KeyError(path)
-            self.json(200, {"capabilities": {"capabilityVersion": 1, "effort": {"policy": 1}}})
+            self.json(200, {"capabilities": {"capabilityVersion": 1, "effort": {"policy": 1},
+                                              "chat": {"codex": 1}}})
             return True
         if path == CORE_REGISTRY_ROUTE:
             # The execution contract a trusted registry probes before it selects
@@ -1701,7 +1702,8 @@ def main():
             server.conversations.presets = server.presets
             from simple_chat import SimpleChat
             server.simple_chat = SimpleChat(library.root, library, server.presets,
-                                            server.openai_providers, conversations=server.conversations, plan=server.plan)
+                                            server.openai_providers, conversations=server.conversations, plan=server.plan,
+                                            codex=server.runtime)
             server.conversations.memory_processing = MemoryProcessing(
                 server.conversations, server.presets,
                 MemoryModels(server.agents, server.plan, providers=server.openai_providers)

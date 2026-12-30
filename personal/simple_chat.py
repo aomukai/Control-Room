@@ -1,5 +1,6 @@
-"""Plain OpenAI-compatible chat bound to a core card (endpoint + model).
+"""Card chat for endpoint, plan and configured Codex cores.
 
+Configured Codex uses the workspace-free conversation profile.
 The IDE/agent "native" chat cannot serve a card that only names an
 OpenAI-compatible endpoint and model: it routes through a CLI runtime. This
 module gives such cards a simple multi-turn Chat Completions surface instead,
@@ -291,6 +292,13 @@ CREATE TABLE IF NOT EXISTS simple_chat_threads(
     updated TEXT NOT NULL,
     PRIMARY KEY (scope, preset, id)
 );
+CREATE TABLE IF NOT EXISTS simple_chat_codex_threads(
+    scope TEXT NOT NULL,
+    storage TEXT NOT NULL,
+    preset TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    PRIMARY KEY (scope, storage, preset)
+);
 CREATE TABLE IF NOT EXISTS simple_chat_plan_bindings(
     scope TEXT NOT NULL,
     storage TEXT NOT NULL,
@@ -411,12 +419,13 @@ def _extract_file(file):
 class SimpleChat:
     """Per-(mycelium, card) plain Chat Completions conversation."""
 
-    def __init__(self, data_root, library, presets, providers, conversations=None, plan=None):
+    def __init__(self, data_root, library, presets, providers, conversations=None, plan=None, codex=None):
         self._path = Path(data_root) / "simple-chat.sqlite3"
         self.library = library
         self.presets = presets
         self.providers = providers
         self.plan = plan
+        self.codex = codex
         self._live = {}
         self._active_threads = set()
         self._live_lock = Lock()
@@ -1013,6 +1022,38 @@ class SimpleChat:
         with self.library.open(scope) as store:
             return [self.library.entry(store, store.recall(key)) for key in ids]
 
+    def _codex_reply(self, db, scope, storage, preset, prompt, ids):
+        key = (scope, storage, preset["id"])
+        row = db.execute("SELECT conversation FROM simple_chat_codex_threads "
+                         "WHERE scope=? AND storage=? AND preset=?", key).fetchone()
+        start = self.codex.start(
+            scope, "", "", row[0] if row else None, prompt, [],
+            profile="conversation", identity=self.library.identity(scope),
+            core_preset=preset, model=preset.get("model"), effort=preset.get("effort"),
+            recall_ids=ids, _card_chat=True)
+        session = start["sessionId"]
+        deadline = time.monotonic() + 600
+        cursor = 0
+        while True:
+            result = self.codex.events(scope, session, cursor)
+            cursor = result["cursor"]
+            status = result["status"]
+            if status == "completed":
+                break
+            if status in ("cancelled", "failed"):
+                raise InputError("Codex Native chat " + status + ". Check the native turn log.")
+            if status == "approval" or time.monotonic() >= deadline:
+                self.codex.cancel(scope, session)
+                raise InputError("Codex requested approval. Use the IDE for this task."
+                                 if status == "approval" else "Codex Native chat timed out.")
+            time.sleep(0.2)
+        with self.conversations.db(scope) as history:
+            turn = history.execute("SELECT answer FROM turns WHERE chat=? AND id=? AND state='complete'",
+                                   (start["conversationId"], start["turnId"])).fetchone()
+        if not turn or not (turn[0] or "").strip():
+            raise InputError("Codex Native returned no saved answer.")
+        return turn[0], start["conversationId"]
+
     def _turn(self, scope, data, activity):
         preset_id = data.get("presetId")
         preset = self._card(preset_id)
@@ -1032,8 +1073,15 @@ class SimpleChat:
         effort_options = ({"effort": preset["effort"], "observed": evidence}
                           if preset.get("effort") is not None else {})
         plan_card = preset.get("provider") == "chatgpt-plan"
+        codex_card = (preset.get("provider") == "configured" and preset.get("cli") == "codex"
+                      and preset.get("runtimeId") == "codex")
         account = None
-        if plan_card:
+        if codex_card:
+            if self.codex is None or self.conversations is None:
+                raise InputError("Codex Native chat is unavailable on this host.")
+            base_url = api_key = None
+            model = preset.get("model")
+        elif plan_card:
             if self.plan is None:
                 raise RuntimeError("The ChatGPT connection is unavailable.")
             model = preset["model"]
@@ -1046,7 +1094,7 @@ class SimpleChat:
         # known about (None) is tried with the image and learned from the outcome, so no
         # manual Settings override is needed. Only a model known to be text-only withholds
         # the image up front, and a withheld image is always announced.
-        vision = True if plan_card else vision_state(self.providers.get(preset["endpoint"]), model)
+        vision = True if plan_card or codex_card else vision_state(self.providers.get(preset["endpoint"]), model)
         if api_key and api_key in question:
             raise InputError("The message contains credential material.")
 
@@ -1140,12 +1188,13 @@ class SimpleChat:
             upto_seq = stored["upto_seq"] if stored else 0
             turn_id = data.get("requestId")
             turn_id = turn_id if isinstance(turn_id, str) and turn_id else uuid4().hex
-            route_headers = self._route_headers(preset, base_url, api_key, scope, thread, turn_id)
+            route_headers = None if codex_card else self._route_headers(preset, base_url, api_key, scope, thread, turn_id)
             event_dir = os.environ.get("CONTROL_ROOM_CHAT_ACTIVITY_DIR")
             if route_headers and event_dir and hasattr(socket, "AF_UNIX"):
                 # The request ID is a UUID validated in _guarded_turn.
                 activity.event_socket = str(Path(event_dir) / turn_id)
             native = remember and self.conversations is not None and bool(self.library.personal_ai())
+            ids = []
             session_note, recent_memory = None, None
             if native:
                 summary, recent = "", []
@@ -1178,7 +1227,7 @@ class SimpleChat:
             preview += [{"role": t["role"], "content": t["text"]} for t in recent]
             preview.append({"role": "user", "content": user_content})
             folded_to = None
-            if not plan_card and self._estimate_tokens(preview) > compact_tokens and len(recent) > self.keep_recent:
+            if not (plan_card or codex_card) and self._estimate_tokens(preview) > compact_tokens and len(recent) > self.keep_recent:
                 summary, folded_to = self._compact(base_url, model, api_key, summary, recent,
                                                    extra_headers=route_headers, max_tokens=max_tokens, **effort_options)
                 if folded_to is not None:
@@ -1195,7 +1244,12 @@ class SimpleChat:
             text_only_messages = (self._merge_system(base + [{"role": "user", "content": question}])
                                   if images else messages)
 
-            if plan_card:
+            if codex_card:
+                prompt = question + ("\n\n" + file_block if file_block else "")
+                for mime, encoded in images:
+                    prompt += f"\n![attachment](data:{mime};base64,{encoded})"
+                answer, conversation = self._codex_reply(db, scope, storage, preset, prompt, ids)
+            elif plan_card:
                 identity = self.library.identity(scope)
                 from recall_tools import RecallTools
 
@@ -1302,6 +1356,9 @@ class SimpleChat:
                              (scope, storage)).fetchone()[0]
             if ask != (all_turns[-1]["seq"] if all_turns else 0):
                 raise InputError("This conversation changed while replying. Reopen it and try again.")
+            if codex_card:
+                db.execute("INSERT OR REPLACE INTO simple_chat_codex_threads VALUES(?,?,?,?)",
+                           (scope, storage, preset_id, conversation))
             if plan_card and binding is None:
                 db.execute("INSERT INTO simple_chat_plan_bindings VALUES(?,?,?,?)", (scope, storage, account, model))
             if folded_to is not None:

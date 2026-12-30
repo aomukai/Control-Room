@@ -130,6 +130,21 @@ class RuntimeConversations(RuntimeBase):
 class ProfileResolutionTest(RuntimeConversations):
     """The host resolves the profile; the agent never widens it."""
 
+    def test_native_card_requires_host_opt_in_and_sandbox_off(self):
+        for enabled, sandbox, card in [("1", False, True), ("0", False, True),
+                                       ("1", True, True), ("1", False, False)]:
+            write_settings(self.tmp.name, sandbox=sandbox)
+            with patch.dict("os.environ", CONTROL_ROOM_NATIVE_CODEX_CHAT=enabled), \
+                    patch("native_runtime._workshop", return_value=Path(self.other_path)):
+                report = self.runtime.start(self.scope, "", "", None, "hello", [],
+                                            profile=CONVERSATION_PROFILE, _card_chat=card)
+            session = self.runtime._sessions[report["sessionId"]]
+            expected = enabled == "1" and not sandbox and card
+            self.assertEqual(session.native, expected)
+            self.assertEqual(session.card_cwd, self.other_path if expected else "")
+            self.assertFalse(session.path)
+            session.status = "completed"
+
     def test_a_workspace_less_start_stays_the_ide_agent(self):
         report = self.runtime.start(self.scope, None, None, None, "hello", [])
         chat = report["conversationId"]

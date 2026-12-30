@@ -280,12 +280,14 @@ class HostModeTest(unittest.TestCase):
             self.handler(True, command="POST").configuration("/api/host-mode")
 
     def test_version_advertises_the_effort_capability(self):
-        # The one capability a trusted registry's client needs before it will run
-        # an effort-configured card here: capabilityVersion 1 + effort.policy 1.
+        # What a trusted registry's client needs before it will run a card here:
+        # capabilityVersion 1 + effort.policy 1, plus the Codex chat surface this
+        # host serves through SimpleChat (chat.codex 1).
         handler = self.handler(False)
         self.assertTrue(handler.configuration("/api/version"))
         self.assertEqual(handler.json.call_args.args,
-                         (200, {"capabilities": {"capabilityVersion": 1, "effort": {"policy": 1}}}))
+                         (200, {"capabilities": {"capabilityVersion": 1, "effort": {"policy": 1},
+                                                "chat": {"codex": 1}}}))
 
     def test_version_is_get_only(self):
         with self.assertRaises(KeyError):

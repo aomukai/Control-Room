@@ -495,11 +495,16 @@ class _Session:
     # from this turn to a workspace, and the caller's explicit per-turn recall
     # selection for a conversation (never the IDE agent).
     native: bool = False
+    card_cwd: str = ""
+    card_job: Path | None = None
+    private_checkout: str | None = None
+    helper_source: str | None = None
     work_service: object | None = field(default=None, repr=False)
     auto_approve: bool | None = None
     profile: str = "ide"
     grant: dict | None = None
     recall_ids: tuple = ()
+    card_chat: bool = False
 
     context_sample: tuple[int, int, float] | None = None
 
@@ -739,7 +744,7 @@ class Runtime:
         # turn keeps the hardened, minimal environment.
         session_env = session_environment() if session.native else {}
         if session.native:
-            native = NativeLaunch(profile, session.path, settings, workspace_id=session.workspace,
+            native = NativeLaunch(profile, session.card_cwd or session.path, settings, workspace_id=session.workspace,
                                   data_root=self._data_root)
             cwd = native.cwd
             args = [str(installed)]
@@ -1111,7 +1116,7 @@ class Runtime:
               *, provider="configured", model=None, editor_context=None, identity=None, core_preset=None,
               effort=None, rollover=False, resume_from=None, continuation_owner=None,
               own_continuation=False, decision_id=None, profile=None, recall_ids=None,
-              _previous=None, _parent=None, _helper=None):
+              _previous=None, _parent=None, _helper=None, _card_chat=False):
         if type(rollover) is not bool or (resume_from is not None and (
                 not rollover or not conversation_id or not isinstance(resume_from, str)
                 or question != CONTINUATION_QUESTION or editor_context)):
@@ -1377,9 +1382,17 @@ class Runtime:
                                plan_token=token, editor_context=editor_context,
                                continuation_owner=continuation_owner,
                                profile=profile, grant=grant if execution_path else None,
-                               recall_ids=tuple(dict.fromkeys(recall_ids or ())))
+                               card_chat=_card_chat, recall_ids=tuple(dict.fromkeys(recall_ids or ())))
             settings = read_settings(self._data_root)
             session.native = native_allowed(settings, profile, execution_path)
+            # A dedicated host may trust its own SimpleChat Codex card.
+            # Keep the launch cwd separate from durable workspace grants.
+            if (_card_chat and self._runtime_id == "codex" and profile == CONVERSATION_PROFILE
+                    and not execution_path and not grant and workshop
+                    and os.environ.get("CONTROL_ROOM_NATIVE_CODEX_CHAT") == "1"
+                    and native_allowed(settings, "ide", workshop)):
+                session.card_cwd = str(workshop)
+                session.native = True
             session.auto_approve = settings["yolo"]
             # What a host-owned continuation of this turn's checkpoint needs to
             # start through the registry again (permissions are re-checked there).
@@ -2344,7 +2357,7 @@ class Runtime:
             conversation = session.profile == CONVERSATION_PROFILE
             writable = not conversation or (session.grant or {}).get("mode") == "write"
             common = {
-                "cwd": session.path if session.native else SANDBOX_CWD,
+                "cwd": (session.card_cwd or session.path) if session.native else SANDBOX_CWD,
                 "approvalPolicy": "on-request",
                 "approvalsReviewer": "user",
             }
@@ -2617,7 +2630,8 @@ class Runtime:
             self._conversations.finish_native(
                 session.mycelium, session.conversation, session.id,
                 state, answer, activity=activity, error=error, observed=session.observed,
-                capture=work, delegations=delegations or None,
+                # SimpleChat owns the remember toggle and captures the exchange once.
+                capture=work and not session.card_chat, delegations=delegations or None,
                 continuation="pending" if pending else None,
                 continuation_snapshot=snapshot if pending else None,
             )
