@@ -1044,6 +1044,9 @@ class Conversations:
                 options["recall"] = RecallTools(
                     self.library, scope,
                     on_recall=lambda ids, tool: self.record_recall(scope, chat, key, ids, via=tool),
+                    attribution={"turn_id": key, "task_or_session_id": chat,
+                                 "core_card_revision": self.library.card_revision(
+                                     preset_id, (preset or {}).get("sealedAt")) if preset_id else None},
                 )
             token, account = self.plan.credentials_for_model(plan_model)
             with self.db(scope) as db:

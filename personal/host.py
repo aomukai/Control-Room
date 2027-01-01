@@ -1186,7 +1186,13 @@ class Handler(BaseHTTPRequestHandler):
                 parts(attachment["path"])
                 clean_text(attachment["text"], label="Editor context", max_bytes=12 * 1024, strip=False)
                 editor_context = "User-attached editor context (quoted source):\n" + json.dumps(attachment, ensure_ascii=False)
-            memories = [] if config["identity"] else self.server.library.memories(mycelium_id, _split_inline_images(question)[0], limit=4)
+            _preset = config.get("core_preset") or {}
+            memories = [] if config["identity"] else self.server.library.memories(
+                mycelium_id, _split_inline_images(question)[0], limit=4,
+                attribution={"workspace": workspace_id,
+                             "task_or_session_id": conversation_id,
+                             "core_card_revision": self.server.library.card_revision(
+                                 _preset["id"], _preset.get("sealedAt")) if _preset.get("id") else None})
             # The host resolves the profile and validates the caller's per-turn
             # recall selection, so the runtime never infers either from the
             # request. Only an explicit conversation is named: a card chat

@@ -385,6 +385,33 @@ class Library:
             self.attachments[snapshot_id] = (name, path, fingerprint)
             used_names.add(name_key(name))
 
+    def access_journal(self):
+        """The private rolling journal of cell access events for this library."""
+        if not hasattr(self, "_access_journal"):
+            from access_journal import AccessJournal
+            self._access_journal = AccessJournal(self.root)
+        return self._access_journal
+
+    @staticmethod
+    def card_revision(preset_id, sealed_at=None):
+        """Opaque attribution token naming a card and its seal state."""
+        return f"{preset_id}@{sealed_at or 'unsealed'}"
+
+    def _record_access(self, instance_id, cell_id, access_origin, attribution=None):
+        if attribution is None:
+            attribution = {}
+        if not isinstance(attribution, dict):
+            raise TypeError("attribution must be a dict or None")
+        allowed = {"turn_id", "workspace", "task_or_session_id", "core_card_revision"}
+        unknown = set(attribution) - allowed
+        if unknown:
+            raise TypeError(f"Unknown attribution fields: {sorted(unknown)}")
+        for key, value in attribution.items():
+            if value is not None and not isinstance(value, str):
+                raise TypeError(f"attribution {key} must be a string or None")
+        return self.access_journal().record(
+            instance_id, cell_id, access_origin, **attribution)
+
     @staticmethod
     def fingerprint(path):
         checked_database(path)
@@ -2104,7 +2131,7 @@ class Library:
             parts.append(store.recall(row["id"])["text"])
         return {"id": first["id"], "text": "".join(parts), "createdAt": first["added_time"]}
 
-    def memories(self, instance_id, query="", *, limit=RECENT_LIMIT):
+    def memories(self, instance_id, query="", *, limit=RECENT_LIMIT, attribution=None):
         attached = instance_id in self.attachments
         with self.open(instance_id) as store:
             with store.db:
@@ -2129,13 +2156,18 @@ class Library:
                     )
                     first_cells = [store.recall(row["id"]) for row in ids]
                 if attached:
-                    return [self.snapshot_entry(cell) for cell in first_cells]
+                    entries = [self.snapshot_entry(cell) for cell in first_cells]
+                    for entry in entries:
+                        self._record_access(instance_id, entry["id"], "recall", attribution)
+                    return entries
                 entries = [self.entry(store, cell) for cell in first_cells]
                 provenance = self.provenance(store, [entry["id"] for entry in entries])
                 for entry in entries:
                     snapshot = provenance.get(entry["id"])
                     if snapshot is not None:
                         entry["provenance"] = {key: value for key, value in snapshot.items() if key in EXCERPT_PROVENANCE}
+                for entry in entries:
+                    self._record_access(instance_id, entry["id"], "recall", attribution)
                 return entries
 
     @staticmethod
@@ -2152,7 +2184,7 @@ class Library:
     def snapshot_entry(cell):
         return {"id": cell["id"], "text": cell["text"], "createdAt": cell["added_time"]}
 
-    def inspect(self, instance_id, entry_id):
+    def inspect(self, instance_id, entry_id, *, attribution=None):
         if instance_id not in self.attachments and ID.fullmatch(entry_id) is None:
             raise KeyError(entry_id)
         with self.open(instance_id) as store:
@@ -2173,6 +2205,8 @@ class Library:
                         ).fetchone()
                         if row is not None:
                             cells.append({"id": cell_id, "bytes": row["length"]})
+                    for cell in cells:
+                        self._record_access(instance_id, cell["id"], "inspect", attribution)
                     return {
                         **self.snapshot_entry(first),
                         "source": first["source"],
@@ -2195,6 +2229,8 @@ class Library:
                 snapshot = self.provenance(store, [entry_id]).get(entry_id)
                 from dream_recall import verified_message
                 message = verified_message(self, store, instance_id, entry_id, first['source'])
+                for row in cells:
+                    self._record_access(instance_id, row["id"], "inspect", attribution)
                 return {
                     **self.entry(store, first),
                     **({'message': message} if message else {}),

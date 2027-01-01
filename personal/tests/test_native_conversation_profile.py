@@ -52,11 +52,11 @@ class RecallLibrary(Library):
         self.entries = dict(entries or {})
         self.looked_up = []
 
-    def memories(self, scope, query, limit=4):
+    def memories(self, scope, query, limit=4, attribution=None):
         self.require_personal(scope)
         return []
 
-    def inspect(self, scope, entry_id):
+    def inspect(self, scope, entry_id, attribution=None):
         self.require_personal(scope)
         self.looked_up.append(entry_id)
         return self.entries[entry_id]

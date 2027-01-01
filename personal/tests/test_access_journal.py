@@ -1,0 +1,458 @@
+"""Run with PYTHONPATH=personal python3 -m unittest discover -s personal/tests.
+
+Contract tests for the private rolling Mycelium cell access journal stored as
+JSON Lines in ``access.jsonl``: recording, querying, the rolling 72-hour window,
+periodic pruning, and privacy in the data root. Integration tests wire real
+recall/lookup attribution through a real Library and the recall tools.
+
+Each observed cell is recorded as its own JSON line with a scalar ``cell_id``,
+a distinct opaque ``access_id``, UTC ``timestamp``, ``store_id``,
+``core_card_revision``, ``workspace``, ``task_or_session_id``, ``turn_id`` and
+``access_origin``. No grouped cells, null/placeholder attribution, names,
+bodies, prompts, paths or secrets appear in the journal.
+"""
+
+from contextlib import closing
+from datetime import datetime, timezone, timedelta
+import json
+import os
+import sqlite3
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from access_journal import AccessJournal, ACCESS_WINDOW_HOURS
+from recall_tools import RecallTools
+
+SOURCE = Path(os.environ.get("CONTROL_ROOM_MYCELIUM_SOURCE", Path.home() / "Mycelium"))
+
+EXPECTED_KEYS = {
+    "access_id", "timestamp", "store_id", "cell_id", "access_origin",
+    "turn_id", "workspace", "task_or_session_id", "core_card_revision",
+}
+
+FULL_ATTRIBUTION = {
+    "turn_id": "turn-1",
+    "workspace": "ws-1",
+    "task_or_session_id": "task-1",
+    "core_card_revision": "rev-1",
+}
+
+
+def read_raw_journal(root):
+    path = Path(root) / "access.jsonl"
+    if not path.is_file():
+        return []
+    with path.open(encoding="utf-8") as stream:
+        return [json.loads(line) for line in stream if line.strip()]
+
+
+def assert_utc(test, timestamp):
+    parsed = datetime.fromisoformat(timestamp)
+    test.assertIsNotNone(parsed.tzinfo)
+    test.assertEqual(parsed.utcoffset(), timedelta(0))
+
+
+def assert_attribution(test, event, attribution):
+    for key, value in attribution.items():
+        test.assertEqual(event[key], value)
+    test.assertEqual(set(event), EXPECTED_KEYS)
+    assert_utc(test, event["timestamp"])
+
+
+class AccessJournalContractTest(unittest.TestCase):
+    """Contract tests for the JSONL access journal format."""
+
+    def test_record_and_query_access_events(self):
+        with TemporaryDirectory() as directory:
+            journal = AccessJournal(directory)
+            access_id = journal.record(
+                "mind-a", "cell-1", "recall", **FULL_ATTRIBUTION)
+            self.assertTrue(access_id)
+            events = journal.events(store="mind-a")
+            self.assertEqual(len(events), 1)
+            event = events[0]
+            self.assertEqual(event["access_id"], access_id)
+            self.assertEqual(event["store_id"], "mind-a")
+            self.assertEqual(event["cell_id"], "cell-1")
+            self.assertEqual(event["access_origin"], "recall")
+            assert_attribution(self, event, FULL_ATTRIBUTION)
+            lines = read_raw_journal(directory)
+            self.assertEqual(len(lines), 1)
+            self.assertEqual(lines[0]["access_id"], access_id)
+            self.assertEqual(lines[0]["cell_id"], "cell-1")
+            self.assertEqual(set(lines[0]), EXPECTED_KEYS)
+
+    def test_each_cell_gets_its_own_line_with_distinct_access_id(self):
+        with TemporaryDirectory() as directory:
+            journal = AccessJournal(directory)
+            journal.record("mind-a", "cell-1", "recall", turn_id="turn-1")
+            journal.record("mind-a", "cell-2", "inspect", turn_id="turn-2")
+            events = journal.events(store="mind-a")
+            self.assertEqual(len(events), 2)
+            access_ids = [event["access_id"] for event in events]
+            self.assertEqual(len(set(access_ids)), 2, "Each line must have a distinct access_id")
+            cell_ids = [event["cell_id"] for event in events]
+            self.assertEqual(cell_ids, ["cell-1", "cell-2"])
+            lines = read_raw_journal(directory)
+            self.assertEqual(len(lines), 2, "Two cells must yield two lines")
+            self.assertEqual(lines[0]["cell_id"], "cell-1")
+            self.assertEqual(lines[1]["cell_id"], "cell-2")
+            self.assertEqual(lines[0]["turn_id"], "turn-1")
+            self.assertEqual(lines[1]["turn_id"], "turn-2")
+
+    def test_query_filters_by_store_origin_turn_workspace_task(self):
+        with TemporaryDirectory() as directory:
+            journal = AccessJournal(directory)
+            journal.record("mind-a", "cell-1", "recall", **FULL_ATTRIBUTION)
+            journal.record("mind-b", "cell-2", "inspect", turn_id="turn-2",
+                           workspace="ws-2", task_or_session_id="task-2",
+                           core_card_revision="rev-2")
+            self.assertEqual(len(journal.events(store="mind-a")), 1)
+            self.assertEqual(len(journal.events(store="mind-b")), 1)
+            self.assertEqual(len(journal.events(access_origin="recall")), 1)
+            self.assertEqual(len(journal.events(access_origin="inspect")), 1)
+            self.assertEqual(len(journal.events(turn_id="turn-1")), 1)
+            self.assertEqual(len(journal.events(turn_id="turn-2")), 1)
+            self.assertEqual(len(journal.events(workspace="ws-1")), 1)
+            self.assertEqual(len(journal.events(workspace="ws-2")), 1)
+            self.assertEqual(len(journal.events(workspace="ws-other")), 0)
+            self.assertEqual(len(journal.events(task_or_session_id="task-1")), 1)
+            self.assertEqual(len(journal.events(task_or_session_id="task-2")), 1)
+            self.assertEqual(len(journal.events(task_or_session_id="task-other")), 0)
+            self.assertEqual(len(journal.events(cell_id="cell-2")), 1)
+            self.assertEqual(len(journal.events(core_card_revision="rev-2")), 1)
+            self.assertEqual(len(journal.events(core_card_revision="rev-other")), 0)
+
+    def test_rolling_window_prunes_expired_entries_on_startup(self):
+        with TemporaryDirectory() as directory:
+            old = datetime.now(timezone.utc) - timedelta(hours=ACCESS_WINDOW_HOURS + 1)
+            recent = datetime.now(timezone.utc)
+            path = Path(directory) / "access.jsonl"
+            with path.open("w", encoding="utf-8") as stream:
+                stream.write(json.dumps({
+                    "access_id": "old-id", "timestamp": old.isoformat(), "store_id": "mind-a",
+                    "cell_id": "old-cell", "access_origin": "recall", "turn_id": None,
+                    "workspace": None, "task_or_session_id": None, "core_card_revision": None,
+                }) + "\n")
+                stream.write(json.dumps({
+                    "access_id": "new-id", "timestamp": recent.isoformat(), "store_id": "mind-a",
+                    "cell_id": "new-cell", "access_origin": "recall", "turn_id": None,
+                    "workspace": None, "task_or_session_id": None, "core_card_revision": None,
+                }) + "\n")
+            journal = AccessJournal(directory)
+            events = journal.events()
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["access_id"], "new-id")
+            self.assertEqual(events[0]["cell_id"], "new-cell")
+
+    def test_periodic_pruning_removes_expired_entries(self):
+        with TemporaryDirectory() as directory:
+            clock = lambda: datetime.now(timezone.utc)
+            journal = AccessJournal(directory, clock=clock)
+            old = datetime.now(timezone.utc) - timedelta(hours=ACCESS_WINDOW_HOURS + 1)
+            with (Path(directory) / "access.jsonl").open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps({
+                    "access_id": "old-id", "timestamp": old.isoformat(), "store_id": "mind-a",
+                    "cell_id": "old-cell", "access_origin": "recall", "turn_id": None,
+                    "workspace": None, "task_or_session_id": None, "core_card_revision": None,
+                }) + "\n")
+            journal.prune()
+            self.assertEqual(len(journal.events()), 0)
+
+    def test_access_journal_is_private_in_data_root(self):
+        with TemporaryDirectory() as directory:
+            journal = AccessJournal(directory)
+            path = Path(directory) / "access.jsonl"
+            journal.record("mind-a", "cell-1", "recall")
+            self.assertTrue(path.is_file())
+            # Private file permissions in the data root, outside version control.
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            lines = read_raw_journal(directory)
+            self.assertEqual(len(lines), 1)
+            self.assertEqual(lines[0]["store_id"], "mind-a")
+            self.assertEqual(lines[0]["cell_id"], "cell-1")
+            self.assertEqual(set(lines[0]), EXPECTED_KEYS)
+
+    def test_no_null_or_placeholder_attribution(self):
+        with TemporaryDirectory() as directory:
+            journal = AccessJournal(directory)
+            journal.record("mind-a", "cell-1", "recall", **FULL_ATTRIBUTION)
+            events = journal.events()
+            self.assertEqual(len(events), 1)
+            event = events[0]
+            # With attribution supplied, every attribution field carries the
+            # exact supplied value: never null, empty or a placeholder.
+            for key, value in FULL_ATTRIBUTION.items():
+                self.assertEqual(event[key], value)
+            self.assertEqual(event["store_id"], "mind-a")
+            self.assertEqual(event["cell_id"], "cell-1")
+            self.assertEqual(event["access_origin"], "recall")
+            for key in ("store_id", "cell_id", "access_origin", *FULL_ATTRIBUTION):
+                self.assertNotIn(event[key], ("", "null", "None", "placeholder", "unknown", None),
+                                 f"Field {key} should not be null or placeholder: {event[key]!r}")
+
+    def test_record_rejects_grouped_cell_id(self):
+        with TemporaryDirectory() as directory:
+            journal = AccessJournal(directory)
+            with self.assertRaises(TypeError):
+                journal.record("mind-a", ["cell-1", "cell-2"], "recall")
+            with self.assertRaises(TypeError):
+                journal.record("mind-a", "cell-1", "recall", turn_id=["turn-1"])
+
+
+class AccessJournalIntegrationTest(unittest.TestCase):
+    """Integration tests wiring real recall/lookup attribution through a Library."""
+
+    def setUp(self):
+        if not (SOURCE / "mycelium" / "store.py").is_file():
+            self.skipTest("Set CONTROL_ROOM_MYCELIUM_SOURCE to a Mycelium checkout.")
+        from memories import Library
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.data_root = Path(self._tmp.name) / "data"
+        self.lib = Library(self.data_root, SOURCE)
+        self.scope = self.lib.start_personal_ai("Alpha")["id"]
+        self.entry = self.lib.capture(self.scope, "A remembered experience for recall attribution",
+                                      operation_id="op-recall")
+
+    def raw_events(self):
+        return read_raw_journal(self.data_root)
+
+    def test_recall_records_access_with_store_attribution(self):
+        attribution = {
+            "turn_id": "turn-recall-1",
+            "workspace": "ws-recall",
+            "task_or_session_id": "session-recall-1",
+            "core_card_revision": "card-recall@unsealed",
+        }
+        before = len(self.raw_events())
+        entries = self.lib.memories(self.scope, "", attribution=attribution)
+        self.assertTrue(entries)
+        delta = self.raw_events()[before:]
+        self.assertEqual(len(delta), len(entries))
+        self.assertEqual({event["cell_id"] for event in delta},
+                         {entry["id"] for entry in entries})
+        self.assertEqual(len({event["access_id"] for event in delta}), len(delta))
+        for event in delta:
+            self.assertEqual(event["store_id"], self.scope)
+            self.assertEqual(event["access_origin"], "recall")
+            assert_attribution(self, event, attribution)
+        journal_text = (self.data_root / "access.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn("A remembered experience for recall attribution", journal_text)
+
+    def test_inspect_records_access_with_store_attribution(self):
+        attribution = {
+            "turn_id": "turn-inspect-1",
+            "workspace": "ws-inspect",
+            "task_or_session_id": "session-inspect-1",
+            "core_card_revision": "card-inspect@unsealed",
+        }
+        before = len(self.raw_events())
+        item = self.lib.inspect(self.scope, self.entry["id"], attribution=attribution)
+        self.assertEqual(item["id"], self.entry["id"])
+        delta = self.raw_events()[before:]
+        # One line per cell row inspect returned, no duplicate for the entry id.
+        self.assertEqual([event["cell_id"] for event in delta],
+                         [cell["id"] for cell in item.get("cells", [])])
+        self.assertTrue(delta)
+        for event in delta:
+            self.assertEqual(event["store_id"], self.scope)
+            self.assertEqual(event["access_origin"], "inspect")
+            assert_attribution(self, event, attribution)
+
+    def test_recall_tool_lookup_attribution(self):
+        attribution = {
+            "turn_id": "turn-tool-1",
+            "workspace": "ws-tool",
+            "task_or_session_id": "session-tool-1",
+            "core_card_revision": "card-tool@unsealed",
+        }
+        calls = []
+        tools = RecallTools(self.lib, self.scope, lambda ids, name: calls.append((ids, name)),
+                            attribution=attribution)
+        before = len(self.raw_events())
+        result = tools.call("recall", {"query": ""})
+        self.assertIn("memories", result)
+        delta = self.raw_events()[before:]
+        self.assertGreaterEqual(len(delta), 1)
+        for event in delta:
+            self.assertEqual(event["store_id"], self.scope)
+            self.assertEqual(event["access_origin"], "recall")
+            assert_attribution(self, event, attribution)
+        self.assertEqual(calls[0][1], "recall")
+        before = len(self.raw_events())
+        result = tools.call("inspect_memory", {"id": self.entry["id"]})
+        self.assertIn("memory", result)
+        delta = self.raw_events()[before:]
+        self.assertGreaterEqual(len(delta), 1)
+        for event in delta:
+            self.assertEqual(event["store_id"], self.scope)
+            self.assertEqual(event["access_origin"], "inspect")
+            assert_attribution(self, event, attribution)
+        self.assertEqual(calls[-1][1], "inspect_memory")
+
+    def test_two_cards_sharing_one_provider_yield_distinguishable_revisions(self):
+        from core_presets import CorePresets
+        from memories import Library
+        from openai_provider import OpenAICompatible
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            lib = Library(root / "data", SOURCE)
+            scope = lib.start_personal_ai("Cards")["id"]
+            lib.capture(scope, "Alpha memory for revision attribution", operation_id="op-a")
+            lib.capture(scope, "Beta memory for revision attribution", operation_id="op-b")
+            store = OpenAICompatible(root)
+            provider = store.configure(
+                {"name": "Local", "baseUrl": "http://127.0.0.1:18090/v1",
+                 "apiKey": "sk-local", "models": ["qwen4-35b", "lfm3-1.7b"]})["id"]
+            presets = CorePresets(root, None, None, store)
+            alpha = presets.create(
+                {"name": "Alpha Card", "endpoint": provider, "model": "qwen4-35b"})
+            beta = presets.create(
+                {"name": "Beta Card", "endpoint": provider, "model": "lfm3-1.7b"})
+            self.assertEqual(alpha["endpoint"], beta["endpoint"])
+            self.assertNotEqual(alpha["id"], beta["id"])
+            alpha = presets.seal(alpha["id"])
+            self.assertTrue(alpha["sealedAt"])
+            self.assertIsNone(beta["sealedAt"])
+            entry_ids = {entry["id"] for entry in lib.memories(scope, "")}
+            self.assertEqual(len(entry_ids), 2)
+            revision_a = f"{alpha['id']}@{alpha['sealedAt']}"
+            revision_b = f"{beta['id']}@unsealed"
+            # Attribution calls: each card logs the same cells under its own
+            # revision and turn, so sharing a provider cannot blur them.
+            entries_a = lib.memories(scope, "", attribution={
+                "turn_id": "turn-card-a", "task_or_session_id": "session-card-a",
+                "core_card_revision": revision_a})
+            entries_b = lib.memories(scope, "", attribution={
+                "turn_id": "turn-card-b", "task_or_session_id": "session-card-b",
+                "core_card_revision": revision_b})
+            self.assertEqual({entry["id"] for entry in entries_a}, entry_ids)
+            self.assertEqual({entry["id"] for entry in entries_b}, entry_ids)
+            journal = lib.access_journal()
+            events_a = journal.events(store=scope, core_card_revision=revision_a)
+            events_b = journal.events(store=scope, core_card_revision=revision_b)
+            self.assertEqual(len(events_a), len(entries_a))
+            self.assertEqual(len(events_b), len(entries_b))
+            for event in events_a:
+                self.assertEqual(event["store_id"], scope)
+                self.assertEqual(event["turn_id"], "turn-card-a")
+                self.assertEqual(event["task_or_session_id"], "session-card-a")
+            for event in events_b:
+                self.assertEqual(event["store_id"], scope)
+                self.assertEqual(event["turn_id"], "turn-card-b")
+                self.assertEqual(event["task_or_session_id"], "session-card-b")
+
+    def test_only_adopted_legacy_store_accessible_and_logged(self):
+        from memories import CATALOG_ID, Library
+        with TemporaryDirectory() as directory:
+            data = Path(directory) / "legacy"
+            data.mkdir(mode=0o700)
+            scopes = ["1" * 32, "2" * 32]
+            helper = Library(Path(directory) / "helper", SOURCE)
+            with closing(sqlite3.connect(data / "control-room.sqlite3")) as catalog, catalog:
+                catalog.execute(f"PRAGMA application_id={CATALOG_ID}")
+                catalog.execute(
+                    "CREATE TABLE mycelia(id TEXT PRIMARY KEY,name TEXT,normalized_name TEXT UNIQUE)")
+                for scope, name in zip(scopes, ("East", "West")):
+                    catalog.execute("INSERT INTO mycelia VALUES (?,?,?)", (scope, name, name.lower()))
+                    with closing(helper.store_type(data / f"{scope}.sqlite3")) as store:
+                        helper.retrieval.setup(store)
+                        store.teach(scope, name, scope, None, "fixture")
+            reopened = Library(data, SOURCE)
+            reopened.start_personal_ai("West", source_id=scopes[1])
+            attribution = {
+                "turn_id": "turn-adopted",
+                "workspace": "ws-adopted",
+                "task_or_session_id": "session-adopted",
+                "core_card_revision": "card-adopted@unsealed",
+            }
+            entries = reopened.memories(scopes[1], "", attribution=attribution)
+            self.assertEqual([entry["text"] for entry in entries], ["West"])
+            with self.assertRaises(KeyError):
+                reopened.memories(scopes[0])
+            with self.assertRaises(KeyError):
+                reopened.capture(scopes[0], "wrong")
+            journal = reopened.access_journal()
+            self.assertEqual(journal.events(store=scopes[0]), [])
+            events = journal.events(store=scopes[1])
+            self.assertEqual(len(events), len(entries))
+            for event in events:
+                self.assertEqual(event["store_id"], scopes[1])
+                self.assertEqual(event["cell_id"], scopes[1])
+                self.assertEqual(event["access_origin"], "recall")
+                assert_attribution(self, event, attribution)
+            raw = read_raw_journal(data)
+            self.assertEqual({line["store_id"] for line in raw}, {scopes[1]})
+
+    def test_session_recall_records_access_with_attribution(self):
+        from simple_chat import SimpleChat
+        attribution = {
+            "turn_id": "turn-session-recall",
+            "task_or_session_id": "session-session-recall",
+            "core_card_revision": "card-session@unsealed",
+        }
+        service = SimpleChat(self.data_root, self.lib, None, None)
+        rows = service._session_recall(self.scope, [self.entry["id"]], attribution)
+        self.assertEqual([row["id"] for row in rows], [self.entry["id"]])
+        raw = self.raw_events()
+        self.assertEqual(len(raw), 1)
+        self.assertEqual(raw[0]["cell_id"], self.entry["id"])
+        self.assertEqual(raw[0]["store_id"], self.scope)
+        self.assertEqual(raw[0]["access_origin"], "recall")
+        assert_attribution(self, raw[0], attribution)
+
+    def test_endpoint_recall_tool_records_query_attribution(self):
+        from simple_chat import SimpleChat
+        attribution = {
+            "turn_id": "turn-endpoint-recall",
+            "task_or_session_id": "session-endpoint-recall",
+            "core_card_revision": "card-endpoint@unsealed",
+        }
+        service = SimpleChat(self.data_root, self.lib, None, None)
+        output = service._run_tool_call(
+            self.scope, "recall_memories", {"query": ""}, attribution=attribution)
+        self.assertIn(self.entry["id"], output)
+        raw = self.raw_events()
+        self.assertTrue(raw)
+        for event in raw:
+            self.assertEqual(event["store_id"], self.scope)
+            self.assertEqual(event["access_origin"], "recall")
+            assert_attribution(self, event, attribution)
+
+    def test_native_recall_carries_core_card_revision(self):
+        from conversations import Conversations
+        from native_runtime import Runtime, _Session
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            conversations_root = root / "conversations"
+            conversations_root.mkdir()
+            conversations = Conversations(self.lib, conversations_root)
+            self.addCleanup(conversations.close)
+            conversations.record_recall = lambda *args, **kwargs: None
+            session = _Session("session-native-1", self.scope, "ws-native",
+                               str(root), "chat-native-1", None)
+            session.recall_enabled = True
+            session.turn_id = "turn-native-1"
+            session.resume = {"core_preset": {
+                "id": "card-native", "sealedAt": "2027-01-01T00:00:00+00:00"}}
+            runtime = Runtime(root, conversations=conversations)
+            runtime._start_recall(session)
+            self.addCleanup(session.recall_server.close)
+            tools = session.recall_server._server.tools
+            result = tools.call("recall", {"query": ""})
+            self.assertIn("memories", result)
+            raw = self.raw_events()
+            self.assertTrue(raw)
+            for event in raw:
+                self.assertEqual(event["store_id"], self.scope)
+                self.assertEqual(event["access_origin"], "recall")
+                assert_attribution(self, event, {
+                    "turn_id": "turn-native-1", "workspace": "ws-native",
+                    "task_or_session_id": "session-native-1",
+                    "core_card_revision": "card-native@2027-01-01T00:00:00+00:00"})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -23,7 +23,7 @@ from pathlib import Path
 from agent_sandbox import NativeLaunch, native_allowed, sandbox_command, session_environment
 from yolo import approval_granted, read_settings
 from assistant_provider import _split_inline_images, loopback_base_url, memory_excerpts
-from memories import MAX_MESSAGE_BYTES, InputError, checked_path, clean_text
+from memories import Library, MAX_MESSAGE_BYTES, InputError, checked_path, clean_text
 from chatgpt_auth import APP_NAME
 from core_presets import identity_anchor
 import agent_stderr
@@ -2310,6 +2310,15 @@ class Runtime:
             if session.worker is not None and session.worker.is_alive():
                 session.worker.join(timeout=12)
 
+    @staticmethod
+    def _recall_attribution(session):
+        preset = (session.resume or {}).get("core_preset") or {}
+        return {"turn_id": session.turn_id,
+                "workspace": session.workspace or None,
+                "task_or_session_id": session.id,
+                "core_card_revision": Library.card_revision(preset["id"], preset.get("sealedAt"))
+                if preset.get("id") else None}
+
     def _turn_recall(self, session):
         """The caller's explicit recall selection for this one turn, or None.
 
@@ -2322,7 +2331,9 @@ class Runtime:
         entries = []
         for entry_id in session.recall_ids:
             try:
-                entry = self._conversations.library.inspect(session.mycelium, entry_id)
+                entry = self._conversations.library.inspect(
+                    session.mycelium, entry_id,
+                    attribution=self._recall_attribution(session))
             except (KeyError, ValueError, OSError, sqlite3.Error):
                 continue
             if isinstance(entry, dict) and isinstance(entry.get("text"), str):
@@ -2523,6 +2534,7 @@ class Runtime:
                 on_recall=lambda ids, tool: conversations.record_recall(
                     session.mycelium, session.conversation, session.id, ids, via=tool,
                 ),
+                attribution=self._recall_attribution(session),
             )
             skills = SkillCatalog.builtin(rollover=session.rollover_enabled)
             if session.rollover_enabled:

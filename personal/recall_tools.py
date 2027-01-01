@@ -42,12 +42,13 @@ class RecallTools:
         for tool in TOOLS
     ]
 
-    def __init__(self, library, scope, on_recall, *, recent=None, lookup=nullcontext):
+    def __init__(self, library, scope, on_recall, *, recent=None, lookup=nullcontext, attribution=None):
         self.lookup = lookup
         self.recent = recent
         self.library = library
         self.scope = scope
         self.on_recall = on_recall
+        self.attribution = attribution
 
     def call(self, name, arguments):
         if not isinstance(arguments, dict):
@@ -58,13 +59,14 @@ class RecallTools:
                 query = clean_text(query, label="Search query", max_bytes=1024)
             with self.lookup():
                 matches = (self.recent() if self.recent and not query
-                           else self.library.memories(self.scope, query, limit=RECALL_PLAN_LIMIT))
+                           else self.library.memories(self.scope, query, limit=RECALL_PLAN_LIMIT,
+                                                      attribution=self.attribution))
             self.on_recall([row["id"] for row in matches], name)
             return {"memories": memory_excerpts(matches)}
         if name == "inspect_memory" and set(arguments) == {"id"}:
             key = clean_text(arguments["id"], label="Memory ID", max_bytes=128)
             with self.lookup():
-                item = self.library.inspect(self.scope, key)
+                item = self.library.inspect(self.scope, key, attribution=self.attribution)
             message = item.get('message')
             if message:
                 # The complete message already contains the requested fragment.

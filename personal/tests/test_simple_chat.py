@@ -718,7 +718,7 @@ class MemoryLibrary(FakeLibrary):
     def identity(self, scope):
         return {"id": "a" * 32, "name": "Ninereeds"}
 
-    def memories(self, scope, query="", *, limit=4):
+    def memories(self, scope, query="", *, limit=4, attribution=None):
         self.queried.append(query)
         return [{"id": "m1", "text": "Andi lives in Noda, Japan."}]
 
