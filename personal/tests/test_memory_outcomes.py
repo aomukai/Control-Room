@@ -173,9 +173,9 @@ class MemoryOutcomeTests(unittest.TestCase):
         )
     def test_recall_tools_reports_the_tool_that_delivered(self):
         class Stub:
-            def memories(self, scope, query, limit):
+            def memories(self, scope, query, limit, attribution=None):
                 return [{"id": FIRST, "text": "first", "createdAt": "now"}]
-            def inspect(self, scope, key):
+            def inspect(self, scope, key, attribution=None):
                 return {"id": key, "text": "memory"}
         calls = []
         tools = RecallTools(Stub(), SCOPE, lambda ids, tool: calls.append((tool, ids)))

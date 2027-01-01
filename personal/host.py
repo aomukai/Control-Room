@@ -74,6 +74,19 @@ SIMPLE_CHAT_ROUTE = re.compile(
 # loopback tool proxy Mercury already runs, authenticated by the browser session
 # cookie this host forwards verbatim.
 MERCURY_SETTINGS_ROUTE = re.compile(r"/api/mercury-settings/(cores|select|bridges)")
+# Optional applications register themselves here with a credential of their own;
+# the registration persists while availability reports expire (app_registry.py).
+APPS_ROUTE = re.compile(r"/api/apps(?:/([a-z0-9][a-z0-9._-]{0,63}))?(?:/(availability|capabilities))?$")
+# The operator's enrolment plane: which exact application ids may register at
+# all, and with which fixed roles (app_registry.py); session-only by design.
+ENROLLMENTS_ROUTE = re.compile(r"/api/enrollments(?:/([a-z0-9][a-z0-9._-]{0,63}))?$")
+# Hygieia's health-check alerts arrive here and leave through Mercury; the durable
+# queue, fixed templates and bounded retry live in notification_routing.py.
+NOTIFICATIONS_ROUTE = re.compile(r"/api/notifications(?:(/events)|/([a-z0-9][a-z0-9._-]{0,63})/ack)?$")
+
+# Centralised backup administration binds registered applications to store
+# scopes; the operator session only (backup_targets.py, BACKUP_TARGETS.md).
+TARGETS_ROUTE = re.compile(r"/api/targets(?:/([a-z0-9][a-z0-9._-]{0,63}))?(?:/(operations))?$")
 # The Agentic (local) core a personal-dashboard IDE turn runs on: the core
 # fields a tab may still send, which the host deliberately ignores for one.
 AGENTIC_CORE_ROUTE = "/api/agentic-core"
@@ -95,7 +108,8 @@ DASHBOARD_WRITES = (
     ("POST", re.compile(r"/api/provider-templates")),
     ("DELETE", re.compile(r"/api/provider-templates/[a-f0-9]{32}")),
     ("POST", re.compile(r"/api/storage/(?:root|discover)")),
-    ("POST", re.compile(r"/api/storage/(?:backups|restore|migrate)")),
+    ("POST", re.compile(r"/api/storage/(?:backups|restore|migrate|prune|preview|checkpoint)")),
+    ("POST", re.compile(r"/api/storage/(?:quicksave|quickload|autosave)")),
     ("POST", re.compile(r"/api/storage/(?:adopt|cutover)")),
     ("DELETE", re.compile(r"/api/storage/runtime")),
 )
@@ -822,6 +836,92 @@ class Handler(BaseHTTPRequestHandler):
             self.json(200, library.restore_backup(
                 data["mind"], data["archive"], confirm=True, digest=data.get("digest")))
             return True
+        if path == "/api/storage/quicksave":
+            if self.command == "GET":
+                params = self.queries(urlsplit(self.path), ("mind",))
+                self.json(200, library.quicksave_status(params.get("mind") or None))
+                return True
+            if self.command != "POST":
+                raise KeyError(path)
+            data = self.body(optional=("mind",))
+            self.json(200, library.quicksave_mind(data.get("mind") or None))
+            return True
+        if path == "/api/storage/quickload":
+            if self.command != "POST":
+                raise KeyError(path)
+            data = self.body(("confirm",), ("mind",))
+            if data["confirm"] is not True:
+                raise InputError("Confirm the quickload before it replaces the mind's memory store.")
+            scope = data.get("mind") or None
+            if scope is None:
+                active = library.personal_ai()
+                scope = active["id"] if active else None
+            agents = self.server.agents
+            live = [session for session in (agents.active_sessions(scope) if agents is not None and scope else [])
+                    if session.get("mycelium") == scope]
+            if live:
+                raise InputError("A turn is still active in this workspace.")
+            self.json(200, library.quickload_mind(data.get("mind") or None, confirm=True))
+            return True
+        if path == "/api/storage/prune":
+            if self.command != "POST":
+                raise KeyError(path)
+            data = self.body(optional=("mind", "confirm"))
+            if data.get("confirm") is not True:
+                raise InputError("Confirm pruning before archives are removed.")
+            scope = data.get("mind")
+            if scope is None:
+                active = library.personal_ai()
+                scope = active["id"] if active else None
+            if scope is None:
+                raise InputError("Name the mind to prune, or bind an active mind.")
+            self.json(200, library.prune_backups(scope, confirm=True))
+            return True
+        if path == "/api/storage/preview":
+            if self.command != "POST":
+                raise KeyError(path)
+            data = self.body(("mind", "archive"), ("digest",))
+            self.json(200, library.preview_restore(data["mind"], data["archive"],
+                                                  digest=data.get("digest")))
+            return True
+        if path == "/api/storage/checkpoint":
+            if self.command != "POST":
+                raise KeyError(path)
+            data = self.body(optional=("mind", "name"))
+            scope = data.get("mind")
+            if scope is None:
+                active = library.personal_ai()
+                scope = active["id"] if active else None
+            self.json(200, library.checkpoint_mind(scope, name=data.get("name")))
+            return True
+        if path == "/api/storage/autosave":
+            scheduler = getattr(self.server, "autosave_scheduler", None)
+            if self.command == "GET":
+                self.json(200, {"policy": library.autosave_policy(),
+                                "schedule": scheduler.status() if scheduler else None})
+                return True
+            if self.command != "POST":
+                raise KeyError(path)
+            data = self.body(optional=("enabled", "intervalHours", "retentionCount",
+                                       "retentionAgeHours", "retentionBytes", "action"))
+            changes = {}
+            for key, name in (("enabled", "enabled"), ("intervalHours", "interval_hours"),
+                              ("retentionCount", "retention_count"),
+                              ("retentionAgeHours", "retention_age_hours"),
+                              ("retentionBytes", "retention_bytes")):
+                if key in data:
+                    changes[name] = data[key]
+            policy = library.set_autosave_policy(**changes) if changes else library.autosave_policy()
+            action = data.get("action")
+            if action is None:
+                self.json(200, policy)
+                return True
+            if action != "run":
+                raise InputError("Unknown autosave action.")
+            if scheduler is None or not scheduler.request_run():
+                raise InputError("No autosave scheduler on this host.")
+            self.json(200, policy)
+            return True
         if path == "/api/storage/migrate":
             if self.command != "POST":
                 raise KeyError(path)
@@ -1422,6 +1522,33 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "GET" and target.path in {"/", "/index.html"} and not self.authenticated():
             self.respond(200, PAIR_PAGE, "text/html; charset=utf-8")
             return
+        apps = APPS_ROUTE.fullmatch(target.path)
+        if apps:
+            # Optional applications hold no browser session: app_registry
+            # authenticates each request with the registered app's own credential.
+            from app_registry import route as app_route
+            app_route(self, apps, target)
+            return
+        enrollment_match = ENROLLMENTS_ROUTE.fullmatch(target.path)
+        if enrollment_match:
+            # Enrolments are the operator plane; enroll_route refuses app credentials.
+            from app_registry import enroll_route as app_enroll_route
+            app_enroll_route(self, enrollment_match)
+            return
+        notifications_match = NOTIFICATIONS_ROUTE.fullmatch(target.path)
+        if notifications_match:
+            # Health events carry the producing app's own credential and its notify
+            # role; notification_routing refuses anything else (see NOTIFICATION_ROUTING.md).
+            from notification_routing import route as notification_route
+            notification_route(self, notifications_match)
+            return
+        targets_match = TARGETS_ROUTE.fullmatch(target.path)
+        if targets_match:
+            # Backup administration is the operator plane; route() re-checks the
+            # session itself and refuses app credentials (see BACKUP_TARGETS.md).
+            from backup_targets import route as target_route
+            target_route(self, targets_match)
+            return
         if target.path.startswith("/api/") and not self.authenticated():
             self.json(401, {"error": OPERATOR_ERROR})
             return
@@ -1674,6 +1801,7 @@ def main():
     from openai_provider import OpenAICompatible
     from provider_templates import ProviderTemplates
     from workspaces import Workspaces
+    from app_registry import AppRegistry
 
     try:
         library = Library(args.data_root, args.mycelium_source, args.attach, args.mycelium_root)
@@ -1720,6 +1848,24 @@ def main():
                 MemoryModels(server.agents, server.plan, providers=server.openai_providers)
             )
             server.pairing = Pairing.start(library.root, server.server_port)
+            # Optional applications register here; metadata only — the registry
+            # never touches the active memory stores (see app_registry.py).
+            server.app_registry = AppRegistry(library.root)
+            # Centralised backup administration binds registered applications to
+            # store scopes; revocation since binding closes every gate (backup_targets.py).
+            from backup_targets import BackupTargets
+            server.backup_targets = BackupTargets(library, server.app_registry)
+            server.backup_targets.start()
+            from notification_routing import MercuryBridge, NotificationRouter
+            # Hygieia's health alerts leave through the connected Mercury assistant
+            # over a shared-secret header — no browser session travels on that path.
+            # A delivery that fails also raises one desktop alert per event, at most.
+            server.notification_router = NotificationRouter(
+                library.root,
+                bridge=MercuryBridge(os.environ.get("CONTROL_ROOM_MERCURY_NOTIFY_SECRET", "")),
+                notifier=notifications.default(),
+            )
+            server.notification_router.start()
         except (OSError, sqlite3.Error, ValueError, RuntimeError) as error:
             parser.exit(1, f"Startup failed. {error}\n")
         # A restart leaves any checkpoint it sealed with its continuation still
@@ -1741,6 +1887,12 @@ def main():
         setattr(server, "dream_scheduler", scheduler)
         # Automatic sweeps stay offline until phase 3 verifies retention and ownership.
         server.backup_scheduler = None
+        from backup_scheduler import BackupScheduler
+        # Opt-in automatic snapshots take the installation's single scheduler
+        # lease; the backup scheduler stays offline until phase 3.
+        server.autosave_scheduler = BackupScheduler(library, library.root, autostart=True,
+                                                   run=library.autosave_all, policy=library.autosave_schedule,
+                                                   cursor_name="autosave_scheduler.json")
         mind = library.personal_ai()
         label = mind["name"] if mind else "Your personal AI"
         if args.service:
@@ -1754,6 +1906,8 @@ def main():
         finally:
             try:
                 scheduler.close()
+                server.autosave_scheduler.close()
+                server.backup_targets.close()
                 server.agents.close()
             finally:
                 server.conversations.close()

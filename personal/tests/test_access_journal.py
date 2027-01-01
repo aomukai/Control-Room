@@ -301,6 +301,11 @@ class AccessJournalIntegrationTest(unittest.TestCase):
     def raw_events(self):
         return read_raw_journal(self.data_root)
 
+    @staticmethod
+    def access_only(events):
+        """Only access events; lookup/outbound share access.jsonl now."""
+        return [event for event in events if event.get("kind", "access") == "access"]
+
     def test_recall_records_access_with_store_attribution(self):
         attribution = {
             "turn_id": "turn-recall-1",
@@ -311,7 +316,7 @@ class AccessJournalIntegrationTest(unittest.TestCase):
         before = len(self.raw_events())
         entries = self.lib.memories(self.scope, "", attribution=attribution)
         self.assertTrue(entries)
-        delta = self.raw_events()[before:]
+        delta = self.access_only(self.raw_events()[before:])
         self.assertEqual(len(delta), len(entries))
         self.assertEqual({event["cell_id"] for event in delta},
                          {entry["id"] for entry in entries})
@@ -333,7 +338,7 @@ class AccessJournalIntegrationTest(unittest.TestCase):
         before = len(self.raw_events())
         item = self.lib.inspect(self.scope, self.entry["id"], attribution=attribution)
         self.assertEqual(item["id"], self.entry["id"])
-        delta = self.raw_events()[before:]
+        delta = self.access_only(self.raw_events()[before:])
         # One line per cell row inspect returned, no duplicate for the entry id.
         self.assertEqual([event["cell_id"] for event in delta],
                          [cell["id"] for cell in item.get("cells", [])])
@@ -356,7 +361,7 @@ class AccessJournalIntegrationTest(unittest.TestCase):
         before = len(self.raw_events())
         result = tools.call("recall", {"query": ""})
         self.assertIn("memories", result)
-        delta = self.raw_events()[before:]
+        delta = self.access_only(self.raw_events()[before:])
         self.assertGreaterEqual(len(delta), 1)
         for event in delta:
             self.assertEqual(event["store_id"], self.scope)
@@ -366,7 +371,7 @@ class AccessJournalIntegrationTest(unittest.TestCase):
         before = len(self.raw_events())
         result = tools.call("inspect_memory", {"id": self.entry["id"]})
         self.assertIn("memory", result)
-        delta = self.raw_events()[before:]
+        delta = self.access_only(self.raw_events()[before:])
         self.assertGreaterEqual(len(delta), 1)
         for event in delta:
             self.assertEqual(event["store_id"], self.scope)
@@ -413,8 +418,8 @@ class AccessJournalIntegrationTest(unittest.TestCase):
             self.assertEqual({entry["id"] for entry in entries_a}, entry_ids)
             self.assertEqual({entry["id"] for entry in entries_b}, entry_ids)
             journal = lib.access_journal()
-            events_a = journal.events(store=scope, core_card_revision=revision_a)
-            events_b = journal.events(store=scope, core_card_revision=revision_b)
+            events_a = journal.events(store=scope, core_card_revision=revision_a, kind="access")
+            events_b = journal.events(store=scope, core_card_revision=revision_b, kind="access")
             self.assertEqual(len(events_a), len(entries_a))
             self.assertEqual(len(events_b), len(entries_b))
             for event in events_a:
@@ -458,7 +463,7 @@ class AccessJournalIntegrationTest(unittest.TestCase):
                 reopened.capture(scopes[0], "wrong")
             journal = reopened.access_journal()
             self.assertEqual(journal.events(store=scopes[0]), [])
-            events = journal.events(store=scopes[1])
+            events = journal.events(store=scopes[1], kind="access")
             self.assertEqual(len(events), len(entries))
             for event in events:
                 self.assertEqual(event["store_id"], scopes[1])
@@ -496,7 +501,7 @@ class AccessJournalIntegrationTest(unittest.TestCase):
         output = service._run_tool_call(
             self.scope, "recall_memories", {"query": ""}, attribution=attribution)
         self.assertIn(self.entry["id"], output)
-        raw = self.raw_events()
+        raw = self.access_only(self.raw_events())
         self.assertTrue(raw)
         for event in raw:
             self.assertEqual(event["store_id"], self.scope)
@@ -525,7 +530,7 @@ class AccessJournalIntegrationTest(unittest.TestCase):
             tools = session.recall_server._server.tools
             result = tools.call("recall", {"query": ""})
             self.assertIn("memories", result)
-            raw = self.raw_events()
+            raw = self.access_only(self.raw_events())
             self.assertTrue(raw)
             for event in raw:
                 self.assertEqual(event["store_id"], self.scope)
@@ -545,7 +550,7 @@ class AccessJournalIntegrationTest(unittest.TestCase):
         fields are still present in each journal record.
         """
         self.assertTrue(self.lib.memories(self.scope, ""))
-        events = self.raw_events()
+        events = self.access_only(self.raw_events())
         self.assertTrue(events)
         for event in events:
             self.assertEqual(event["access_origin"], "recall")
@@ -553,7 +558,7 @@ class AccessJournalIntegrationTest(unittest.TestCase):
                 self.assertIsNone(event[field], field)
         before = len(self.raw_events())
         self.lib.inspect(self.scope, self.entry["id"])
-        events = self.raw_events()[before:]
+        events = self.access_only(self.raw_events()[before:])
         self.assertTrue(events)
         for event in events:
             self.assertEqual(event["access_origin"], "inspect")
@@ -600,6 +605,61 @@ class AccessJournalIntegrationTest(unittest.TestCase):
                 "task_or_session_id": "conv-host",
                 "core_card_revision": "card-host@unsealed"})
             self.assertEqual(handler.json.call_args.args[0], 201)
+
+
+class LookupAndOutboundEventTest(unittest.TestCase):
+    """Lookup telemetry and outbound stages share access.jsonl and its window."""
+
+    def test_lookup_event_links_access_ids_and_filters_by_kind(self):
+        with TemporaryDirectory() as directory:
+            journal = AccessJournal(directory)
+            first = journal.record("mind-a", "cell-1", "recall", turn_id="turn-1")
+            second = journal.record("mind-a", "cell-2", "recall", turn_id="turn-1")
+            journal.record_lookup(
+                "mind-a", "req-1", access_ids=[first, second],
+                returned=[{"cell_id": "cell-1", "rank": 0, "method": "lexical", "path": []},
+                          {"cell_id": "cell-2", "rank": 1, "method": "association-expansion",
+                           "path": [{"source": "cell-1", "type": "association"}]}],
+                candidate_count=4, retrieval_version=1,
+                attribution={"turn_id": "turn-1"})
+            lookups = journal.events(kind="lookup")
+            self.assertEqual(len(lookups), 1)
+            self.assertEqual(lookups[0]["request_id"], "req-1")
+            self.assertEqual(lookups[0]["returned_count"], 2)
+            self.assertEqual(lookups[0]["candidate_count"], 4)
+            self.assertEqual(lookups[0]["included_count"], None)
+            self.assertEqual(len(journal.events(kind="access")), 2)
+            linked = journal.events(access_id=first)
+            self.assertEqual({event.get("kind", "access") for event in linked},
+                             {"access", "lookup"})
+            self.assertEqual(journal.events(request_id="req-1"), lookups)
+            self.assertEqual(journal.events(kind="outbound"), [])
+
+    def test_outbound_stage_records_blocked_separately_from_sent(self):
+        with TemporaryDirectory() as directory:
+            journal = AccessJournal(directory)
+            access_id = journal.record("mind-a", "cell-1", "recall", turn_id="turn-1")
+            journal.record_outbound("mind-a", access_id, "out-1", "reader-returned",
+                                   "returned", attribution={"turn_id": "turn-1"})
+            journal.record_outbound("mind-a", access_id, "out-1", "transport", "blocked",
+                                   destination_id="dest-1", grant_revision="grant-1",
+                                   policy_decision="deny", attribution={"turn_id": "turn-1"})
+            events = journal.events(outbound_request_id="out-1")
+            self.assertEqual([event["stage"] for event in events],
+                             ["reader-returned", "transport"])
+            self.assertEqual(events[1]["outcome"], "blocked")
+            self.assertEqual(events[1]["destination_id"], "dest-1")
+            self.assertEqual(len(journal.events(access_id=access_id)), 3)
+            with self.assertRaises(ValueError):
+                journal.record_outbound("mind-a", access_id, "out-1", "sideways", "sent")
+
+    def test_lookup_rejects_query_text_shaped_extra_fields(self):
+        with TemporaryDirectory() as directory:
+            journal = AccessJournal(directory)
+            with self.assertRaises(TypeError):
+                journal.record_lookup("mind-a", "req-1", access_ids=[],
+                                      returned=[], candidate_count=0,
+                                      retrieval_version=1, attribution={"query": "secret"})
 
 
 if __name__ == "__main__":

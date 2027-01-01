@@ -403,6 +403,9 @@ class CorePresets:
         if not isinstance(row, dict) or row.keys() - FIELDS:
             raise InputError("A preset needs a name; endpoint, model and CLI are optional.")
         settings = {**(old or {}), **row}
+        # The browser submits cli alone. A saved harness must not override a new selection.
+        if "cli" in row and "harness" not in row:
+            settings["harness"] = row["cli"]
         name = _preset_name(settings.get("name"))
         endpoint = self._optional(settings.get("endpoint"), "endpoint")
         model = self._optional(settings.get("model"), "model")

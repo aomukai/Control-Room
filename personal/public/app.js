@@ -635,20 +635,22 @@ function memorySurfaceActive() {
 }
 window.memorySurfaceActive = memorySurfaceActive;
 
+let settingsReturn = null;
+
 function setMode(nextMode) {
+  if (nextMode === "settings-view" && mode !== "settings-view") {
+    settingsReturn = { mode, opener: document.activeElement };
+  }
   mode = nextMode;
   renderMode();
   document.dispatchEvent(new CustomEvent("mode-change"));
 }
 
 function syncMemoryButton() {
-  const button = element("btn-explorer-compendium");
-  const on = memorySurfaceActive();
-  button.setAttribute("aria-pressed", String(on));
-  button.classList.toggle("is-active", on);
   const settings = element("btn-open-settings");
-  settings.setAttribute("aria-pressed", String(mode === "settings-view" && !on));
-  settings.classList.toggle("is-active", mode === "settings-view" && !on);
+  const on = mode === "settings-view";
+  settings.setAttribute("aria-pressed", String(on));
+  settings.classList.toggle("is-active", on);
 }
 
 document.addEventListener("storage-panel-change", ({ detail }) => {
@@ -834,11 +836,17 @@ for (const button of modeButtons) {
   });
 }
 
-// The sidebar Memory button opens Settings on its Memories panel.
-element("btn-explorer-compendium").addEventListener("click", () => {
-  setMode("settings-view");
-  window.selectSettingsCategory?.("storage");
-  window.selectStoragePanel?.("memories");
+// Settings behaves like a modal surface: its close button returns to the mode
+// the user came from, restores focus where possible and leaves any composer
+// draft untouched — setMode only toggles section visibility.
+element("settings-close").addEventListener("click", () => {
+  const prior = settingsReturn;
+  settingsReturn = null;
+  setMode(prior && prior.mode !== "settings-view" ? prior.mode : "chat-workbench");
+  const opener = prior?.opener;
+  const fallback = element("native-question") || element("btn-toggle-mode");
+  const target = opener instanceof HTMLElement && opener.isConnected ? opener : fallback;
+  if (target) target.focus();
 });
 
 // The top sidebar button toggles between the IDE and the chat/workbench surface.
@@ -855,7 +863,9 @@ document.addEventListener("keydown", (event) => {
       return;
     }
     if (event.key === "3") {
-      element("btn-explorer-compendium").click();
+      setMode("settings-view");
+      window.selectSettingsCategory?.("storage");
+      window.selectStoragePanel?.("memories");
       return;
     }
     const button = modeButtons.find((item) => item.dataset.mode === "files-view");

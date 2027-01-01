@@ -46,6 +46,17 @@ class StorageBackupTest(unittest.TestCase):
         library = library or self.library
         return Path(library.backup_policy()["root"]) / self.scope
 
+    def test_legacy_engram_newline_and_unexpected_column(self):
+        with closing(sqlite3.connect(self.library.store_path(self.scope))) as db:
+            sql = db.execute("SELECT sql FROM sqlite_schema WHERE name='engrams'").fetchone()[0]
+            db.execute("DROP TABLE engrams")
+            db.execute(sql[:-1].rstrip() + "\n)")
+        self.assertTrue(Path(self.library.backup_mind(self.scope)["path"]).is_file())
+        with closing(sqlite3.connect(self.library.store_path(self.scope))) as db:
+            db.execute("ALTER TABLE engrams ADD COLUMN unexpected TEXT")
+        with self.assertRaisesRegex(InputError, "Unsupported Mycelium schema"):
+            self.library.backup_mind(self.scope)
+
     def test_archive_contains_exactly_the_manifest_members(self):
         # Acceptance 7: credentials that share the data root never enter an archive.
         (self.root / "browser-pairing.sqlite3").write_bytes(b"pairing key")

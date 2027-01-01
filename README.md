@@ -184,7 +184,16 @@ from `list`. Ordinary shell commands and runtime-internal subagents still follow
 
 ### Restart and resume
 
-On the installed Linux user service, enable rollover in the IDE. During an
+For memory-backed native IDE turns, Control Room requests optional checkpoints
+at 25% and 50% when steering is supported. At the first context report at or
+above 75%, the host interrupts the turn and records a checkpoint without
+waiting for a model response. A host-owned continuation starts a fresh thread
+after verification. Inspect interrupted work for partial effects before retrying.
+User cancellation, shutdown, failed verification and the continuation depth
+limit still stop automatic execution. A runtime that sends no usage reports
+cannot trigger this threshold.
+
+On the installed Linux user service, during an
 eligible turn, **Restart & resume** requests a checkpoint. Once verified,
 the service restarts and resumes the same conversation and core in a fresh
 runtime turn. The agent receives “Control Room restarted, please continue.”
@@ -345,3 +354,22 @@ file for minds that should not receive this connection. Confined sessions
 do not receive it. Use one configuration method per client to avoid duplicate
 servers. This controls discovery, not OS-level isolation between agents
 running under the same account.
+
+### Optional local CodeGraph
+
+Install `@colbymchenry/codegraph` (tested with 1.6.7). In each trusted checkout run
+`CODEGRAPH_TELEMETRY=0 codegraph init --local-only -y`. Keep the index local.
+Create `~/.config/codegraph-local/projects.json` under the host account, with an
+absolute executable path and explicit repository roots. Use the standalone binary
+if Node isn't on the service PATH.
+
+```json
+{"command":"/absolute/path/to/codegraph","projects":{"example":"/absolute/path/to/checkout"}}
+```
+
+Control Room offers CodeGraph in new native ACP IDE sessions matching a listed
+root. Pi receives it through its isolated MCP settings. Mercury's trusted native
+worker offers `codegraph` with project, action (query, callers, callees) and symbol.
+Only list projects this worker may inspect. Remove a project and start fresh
+sessions to withdraw access. Run `CODEGRAPH_TELEMETRY=0 codegraph sync` after
+changes made outside a watched session. Verify results against source.
