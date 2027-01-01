@@ -26,6 +26,7 @@ from memories import InputError, checked_path, clean_text, MAX_MESSAGE_BYTES
 from omp_catalog import OmpCatalog
 from omp_tunnel import prepare_tunnel
 from mercury_mcp import server_for as mercury_server
+from codegraph_local import server as codegraph_server
 from zvec_grep import mcp_server as _zvec_grep_mcp
 from native_runtime import (Runtime, _AppServer, DISPLAY_MESSAGE_CHARS, MAX_EVENTS, TURN_TIMEOUT,
                             TIMEOUT_EXTENSION, MAX_TIMEOUT_RECOVERIES, TIME_WARNING_SECONDS,
@@ -546,7 +547,7 @@ class ACPRuntime(Runtime):
             if not plan_omp(core_preset) or core_preset["id"] != self.config["subscription"] or model != self.config["model"]:
                 raise ValueError("The subscription card changed.")
             return super()._selected_effort(provider, model, effort, {**core_preset, "runtimeId": self._runtime_id})
-        if omp_card(core_preset):
+        if omp_card(core_preset) or extra_acp_card(core_preset):
             selector = f"{core_preset['endpoint']}/{core_preset['model']}"
             if (self.config["binding"][2] != [selector, self.config.get("endpoint")]
                     or provider != "configured" or model is not None):
@@ -811,6 +812,19 @@ class ACPRuntime(Runtime):
                 env["CONTROL_ROOM_RECALL_URL"] = session.recall_server.url
             else:
                 settings.append((Path(__file__).with_name("recall_stdio.py"), "/runtime/recall_stdio.py"))
+        if self.config.get("family") == "vanilla-pi":
+            # pi-acp does not forward session/new MCP servers. Supply Pi's own file.
+            graph = codegraph_server(session)
+            servers = {"codegraph": {k: graph[k] for k in ("command", "args")}} if graph else {}
+            if session.recall_server is not None:
+                servers["mind_memory"] = {"url": session.recall_server.url}
+                mercury = mercury_server(session.mycelium) if session.native else None
+                if mercury:
+                    servers["mercury"] = {k: mercury[k] for k in ("command", "args")}
+            session.pi_settings = TemporaryDirectory(prefix="pi-recall-")
+            path = Path(session.pi_settings.name) / "mcp.json"
+            path.write_text(json.dumps({"mcpServers": servers}))
+            settings.append((path, "/profile/.pi/agent/mcp.json"))
         bun_launch = _bun_script_launch(command)
         if bun_launch:
             command, mounts, argv_prefix = bun_launch
@@ -1034,6 +1048,10 @@ class ACPRuntime(Runtime):
                     if method == "session/update" and session.started_turn and params.get("sessionId") == session.thread_id:
                         update = params.get("update") or {}
                         self._update(session, update)
+                        if (update.get("sessionUpdate") == "usage_update"
+                                and rollover.tier(update.get("used"), update.get("size")) == rollover.SAFETY_TIER):
+                            self._force_rollover(session, update["used"], update["size"])
+                            return
                         # Any runtime that advertises steering and reports usage can
                         # be offered a checkpoint tier. OMP needs its JSONL meter
                         # (built below) because ACP emits usage only at agent_end;
@@ -1085,6 +1103,9 @@ class ACPRuntime(Runtime):
                 mercury = mercury_server(session.mycelium)
                 if mercury:
                     mcp.append(mercury)
+            graph = codegraph_server(session)
+            if graph and self.config.get("family") != "vanilla-pi":
+                mcp.append(graph)
             zvec = _zvec_grep_mcp()
             if zvec is not None:
                 mcp.append(zvec)
@@ -1103,9 +1124,14 @@ class ACPRuntime(Runtime):
                 self._save_thread(session)
             models = (result or {}).get("models")
             observed = models.get("currentModelId") if isinstance(models, dict) else None
+            if self.config.get("family") in ("vanilla-pi", "opencode") and not observed:
+                observed = next((o.get("currentValue") for o in result.get("configOptions", [])
+                                 if o.get("id") == "model"), None)
+                if not observed:
+                    raise RuntimeError("The ACP harness did not confirm its model.")
             if self.config.get("workspaceCard") and observed and observed not in (
                     self.config["model"], self.config["binding"][2][0]):
-                raise RuntimeError("Oh My Pi selected a different model than the saved card.")
+                raise RuntimeError("The ACP harness selected a different model than the saved card.")
             if isinstance(observed, str) and re.fullmatch(r"[a-zA-Z0-9._:/-]{1,128}", observed):
                 session.observed["model"] = observed
             with self._lock:
@@ -1125,7 +1151,7 @@ class ACPRuntime(Runtime):
             if self.config.get("subscription"):
                 size = size or session.plan_metadata.get("contextWindow", 131072)
             meter = None
-            if (session.rollover_enabled and session.steering_supported and self._uses_omp_memory_skill()
+            if (session.rollover_enabled and self._uses_omp_memory_skill()
                     and type(size) is int and size > 0):
                 meter = _OmpUsage(self._data_root, self.config["id"], session.conversation, session.thread_id)
             sample_at = 0
@@ -1185,7 +1211,7 @@ class ACPRuntime(Runtime):
                         session.interrupt_deadline = time.monotonic() + CANCEL_TIMEOUT
                         deadline = min(deadline, session.interrupt_deadline)
                     self._flush_decisions(session, server, permissions)
-                    while session.steers:
+                    while session.steers and not session.forced_rollover:
                         text = session.steers.popleft()
                         steer_id = server.request(SESSION_STEERING_METHOD, {
                             "sessionId": session.thread_id,
@@ -1242,7 +1268,7 @@ class ACPRuntime(Runtime):
                     if "error" in message:
                         raise RuntimeError("Agent prompt failed")
                     stop = (message.get("result") or {}).get("stopReason")
-                    if session.ripcord_payload and stop in ("cancelled", "end_turn"):
+                    if session.forced_rollover or (session.ripcord_payload and stop in ("cancelled", "end_turn")):
                         status = "cancelled" if session.status == "cancelling" or session.closing else "completed"
                     elif stop == "cancelled" or session.interrupt_deadline:
                         status = "cancelled"
@@ -1281,6 +1307,7 @@ class ACPRuntime(Runtime):
                         session.identity_bridge = None
                     self._close_recall(session)
                 finally:
+                    status = self._rollover_status(session, status)
                     self._finish_capture(session, status)
                     self._clean_profile(session)
                     session.plan_proxy = None
@@ -1570,6 +1597,11 @@ def card_harness(card):
     return card.get("harness") or card.get("cli")
 
 
+def extra_acp_card(card):
+    return bool(card and card.get("endpoint") and card.get("model")
+                and card_harness(card) in ("vanilla-pi", "opencode"))
+
+
 def omp_card(card):
     if plan_omp(card):
         return True
@@ -1779,6 +1811,8 @@ class AgentRuntimes:
         with self.lock:
             if codex_card(card):
                 return self.codex_card_runtime(card, required=required)
+            if extra_acp_card(card):
+                return self._endpoint_acp(card, required)
             if not omp_card(card) or card["cli"] in self.custom.rows or (
                     card["cli"] in self.configured and card["cli"] not in self.omp_ids):
                 raise InputError("Choose a supported harness and a saved endpoint and model "
@@ -1827,6 +1861,41 @@ class AgentRuntimes:
                 agent._plan = self.items["codex"]._plan
             return agent
 
+    def _endpoint_acp(self, card, required):
+        from endpoint_acp import profile
+        from identity_bridge import card_route
+        if card_route(card) is not None:
+            raise InputError("This harness requires a direct endpoint.")
+        harness = card_harness(card)
+        binding = [card["id"], harness, card["endpoint"], card["model"]]
+        key = harness + "-" + sha256(json.dumps(binding).encode()).hexdigest()[:24]
+        from tempfile import mkdtemp
+        directory = Path(mkdtemp(dir=self.temporary.name))
+        try:
+            row, metadata = profile(self, card, directory)
+            row["id"] = key
+            config = self._prepare(row, required=required, env=metadata.pop("env"))
+        except ValueError as exc:
+            raise InputError(str(exc)) from exc
+        config.update(metadata, workspaceCard=True)
+        # Reuse identical immutable settings across simultaneous launches.
+        agent = self.card_items.get(key)
+        if agent:
+            old = agent.config["settings"]
+            new = config["settings"]
+            if (len(old) == len(new) and all(a == b and p.read_bytes() == q.read_bytes()
+                    for (p, a), (q, b) in zip(old, new))):
+                config["settings"] = old
+                shutil.rmtree(directory)
+        agent = self.card_items.get(key)
+        if agent is None:
+            agent = self.card_items[key] = self._agent_runtime(config)
+        elif config != agent.config:
+            if self._running(agent):
+                raise InputError("Finish the active turn before changing endpoint settings.")
+            agent.config = config
+        return agent
+
     def codex_card_runtime(self, card, *, required=True):
         """A native Codex runtime bound to one card's own endpoint, model and effort.
 
@@ -1859,7 +1928,7 @@ class AgentRuntimes:
         return agent
 
     def _workspace_agent(self, runtime_id, workspace, path, card, *, scopeless=False):
-        if not (omp_card(card) or codex_card(card)):
+        if not (omp_card(card) or extra_acp_card(card) or codex_card(card)):
             return None
         # A scopeless conversation names its card but no workspace; the card
         # runtime is resolved all the same (its selection is still validated),

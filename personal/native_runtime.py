@@ -466,6 +466,8 @@ class _Session:
     # recorded when the terminal capture makes the pause real.
     ripcord_question: str | None = None
     rollover_tier: int = 0
+    forced_rollover: bool = False
+    rollover_objective: str = field(default="", repr=False)
     rollover_depth: int = 0
     rollover_pending: dict = field(default_factory=dict)
     # Host-owned continuation of a saved checkpoint: the options this turn was
@@ -505,6 +507,7 @@ class _Session:
     grant: dict | None = None
     recall_ids: tuple = ()
     card_chat: bool = False
+    card_remember: bool = False
 
     context_sample: tuple[int, int, float] | None = None
 
@@ -572,6 +575,9 @@ class _Session:
             "".join(message.chunks) for message in self.capture_messages.values()
             if partial or message.checkpointable
         )
+        return self.public_message(text)
+
+    def public_message(self, text):
         capability = self.plan_proxy.capability if self.plan_proxy is not None else self.plan_token
         if self.recall_url:
             secret_path = self.recall_url.rsplit("/", 1)[-1]
@@ -1116,7 +1122,7 @@ class Runtime:
               *, provider="configured", model=None, editor_context=None, identity=None, core_preset=None,
               effort=None, rollover=False, resume_from=None, continuation_owner=None,
               own_continuation=False, decision_id=None, profile=None, recall_ids=None,
-              _previous=None, _parent=None, _helper=None, _card_chat=False):
+              _previous=None, _parent=None, _helper=None, _card_chat=False, _card_remember=False):
         if type(rollover) is not bool or (resume_from is not None and (
                 not rollover or not conversation_id or not isinstance(resume_from, str)
                 or question != CONTINUATION_QUESTION or editor_context)):
@@ -1374,7 +1380,9 @@ class Runtime:
                                # successor (``_continuation_block``): a turn at the
                                # bound still seals its own checkpoint, so a long
                                # automatic chain can never make a turn mortal.
-                               rollover_enabled=bool(rollover and (execution_path or profile == CONVERSATION_PROFILE)
+                               rollover_objective=(previous.rollover_objective if previous and previous.rollover_objective
+                                                   else _capture_text(transcript, token=token)[:6000]),
+                               rollover_enabled=bool((execution_path or profile == CONVERSATION_PROFILE)
                                                     and recall_enabled),
                                rollover_depth=depth,
                                provider=provider, model=model, effort=effort, identity_text=identity_text,
@@ -1383,7 +1391,7 @@ class Runtime:
                                plan_token=token, editor_context=editor_context,
                                continuation_owner=continuation_owner,
                                profile=profile, grant=grant if execution_path else None,
-                               card_chat=_card_chat, recall_ids=tuple(dict.fromkeys(recall_ids or ())))
+                               card_chat=_card_chat, card_remember=_card_remember, recall_ids=tuple(dict.fromkeys(recall_ids or ())))
             settings = read_settings(self._data_root)
             session.native = native_allowed(settings, profile, execution_path)
             # A dedicated host may trust its own SimpleChat Codex card.
@@ -1402,6 +1410,8 @@ class Runtime:
                 "identity": identity, "core_preset": core_preset,
                 "continuation_owner": continuation_owner, "profile": profile,
             }
+            if _card_chat:
+                session.resume.update(_card_chat=True, _card_remember=_card_remember)
             session.predecessor = previous.id if previous is not None else None
             if account and self._plan is not None and self._runtime_id.startswith("omp-card-"):
                 session.plan_metadata = self._plan.cached_model(model, account)
@@ -2004,6 +2014,38 @@ class Runtime:
             parts.append("a steering message still being delivered")
         return "; ".join(parts)
 
+    def _force_rollover(self, s, used, size):
+        """Called under the runtime lock. No model call or steering acknowledgement."""
+        import rollover
+        if (not s.rollover_enabled or s.ripcord_payload or s.status != "running"
+                or s.closing or self._closing or s.final_status
+                or not ((s.workspace and s.path) or s.profile == CONVERSATION_PROFILE)):
+            return
+        objective = s.rollover_objective or "Recover the original assignment from this conversation."
+        objective = objective.replace(rollover.MARKER, "[marker]").replace(chr(0), "")
+        active = sum(state in {"started", "running", "pending", "in_progress"}
+                     for _, state in s.capture_tools.values())
+        body = (f"Objective: {objective.strip() or 'Continue the original assignment.'}\n"
+                f"Verified: Host context limit reached on turn {s.id} ({used}/{size}). "
+                "Task completion unverified.\n"
+                f"Outstanding: Tools in flight: {active}. Check prior turn and workspace for partial effects.\n"
+                "Next: Recover the original request and latest instructions from Mycelium. "
+                "Verify progress before retrying any operation. Never assume pending approvals were granted.")
+        s.rollover_tier = rollover.SAFETY_TIER
+        s.forced_rollover = True
+        s.ripcord_payload = body
+        s.ripcord_digest = sha256(body.encode()).hexdigest()
+        s.emit("rollover", stage="accepted", used=used, size=size, forced=True)
+
+    def _rollover_status(self, session, status):
+        # Called after the child has been closed, including interrupt timeout.
+        with self._lock:
+            if session.forced_rollover:
+                if self._closing or session.closing or session.status == "cancelling":
+                    return "cancelled"
+                return "completed"
+            return status
+
     def _accept_ripcord(self, s, data, *, restart=False):
         from rollover import MARKER, SAFETY_TIER, checkpoint
         reason = None
@@ -2489,7 +2531,7 @@ class Runtime:
             self._follow(session, server, dispatch)
         except (OSError, RuntimeError, sqlite3.Error, ValueError, TypeError, KeyError):
             with self._lock:
-                if session.final_status is None:
+                if session.final_status is None and not session.forced_rollover:
                     if session.closing:
                         session.final_status = "cancelled"
                     else:
@@ -2513,7 +2555,7 @@ class Runtime:
                         self._close_recall(session)
                 finally:
                     session.plan_token = None
-                    status = session.final_status or "cancelled"
+                    status = self._rollover_status(session, session.final_status or "cancelled")
                     self._finish_capture(session, status)
                     self._clean_profile(session)
                     with self._lock:
@@ -2656,8 +2698,10 @@ class Runtime:
             self._conversations.finish_native(
                 session.mycelium, session.conversation, session.id,
                 state, answer, activity=activity, error=error, observed=session.observed,
-                # SimpleChat owns the remember toggle and captures the exchange once.
-                capture=work and not session.card_chat, delegations=delegations or None,
+                # SimpleChat captures the final exchange. Only the intermediate
+                # handoff needs native receipts for checkpoint verification.
+                capture=work and (not session.card_chat or (saved and session.card_remember)),
+                delegations=delegations or None,
                 continuation="pending" if pending else None,
                 continuation_snapshot=snapshot if pending else None,
             )
@@ -2732,7 +2776,7 @@ class Runtime:
                     session.ripcord_sent = server.request("turn/steer", {
                         "threadId": session.thread_id, "expectedTurnId": session.turn_id,
                         "input": [{"type": "text", "text": REQUEST}]})
-                while session.steers:
+                while session.steers and not session.forced_rollover:
                     text = session.steers.popleft()
                     rpc = server.request("turn/steer", {
                         "threadId": session.thread_id, "expectedTurnId": session.turn_id,
@@ -2851,6 +2895,9 @@ class Runtime:
                 level = rollover.tier(used, size)
                 if (session.rollover_enabled and not session.ripcord_payload and level > session.rollover_tier and session.status == "running"
                         and not session.closing and session.turn_id):
+                    if level == rollover.SAFETY_TIER:
+                        self._force_rollover(session, used, size)
+                        return
                     session.rollover_tier = level
                     rpc = server.request("turn/steer", {
                         "threadId": session.thread_id, "expectedTurnId": session.turn_id,
@@ -2946,6 +2993,8 @@ class Runtime:
                 item_id = _text(item.get("id"), MAX_RPC_LINE)
                 text = _text(item.get("text"), MAX_RPC_LINE)
                 session.remember_message(item_id, text, complete=True)
+                if item.get("phase") == "commentary" and session.card_chat and text:
+                    session.emit("publicCommentary", text=session.public_message(text))
                 if item_id not in session.message_ids:
                     for start in range(0, len(text), DISPLAY_MESSAGE_CHARS):
                         session.emit("message", text=text[start:start + DISPLAY_MESSAGE_CHARS])

@@ -263,19 +263,12 @@ function layoutNativeFields(inIDE) {
 }
 
 // Track only live starts and host-confirmed sessions, never checkpoint text.
-const rolloverPrefs = new Map();
 function renderRolloverPreference(view) {
   const box = element("native-rollover");
   element("native-rollover-label").hidden = !view.workspaceId;
-  box.disabled = !view.supportsRollover;
-  show("native-rollover-support", box.disabled ? "(requires Oh My Pi or Codex)" : "");
-  view.rolloverKey = `control-room.rollover.${view.key}`;
-  let enabled = rolloverPrefs.get(view.rolloverKey) ?? true;
-  try {
-    const saved = localStorage.getItem(view.rolloverKey);
-    if (saved !== null) enabled = saved === "1";
-  } catch { /* session preference */ }
-  box.checked = view.rollover = view.supportsRollover && enabled;
+  box.disabled = true;
+  box.checked = view.rollover = view.supportsRollover;
+  show("native-rollover-support", "(automatic at 75% of reported context)");
 }
 
 function cancelRollover(view = nativeView) {
@@ -291,26 +284,11 @@ function cancelRollover(view = nativeView) {
   }
 }
 
-element("native-rollover").addEventListener("change", ({ target }) => {
-  const view = nativeView;
-  if (!view?.supportsRollover) return;
-  view.rollover = target.checked;
-  if (!view.rollover) stopPendingRollover(view, currentConversation());
-  rolloverPrefs.set(view.rolloverKey, view.rollover);
-  try { localStorage.setItem(view.rolloverKey, view.rollover ? "1" : "0"); } catch { /* session only */ }
-});
 element("native-rollover-cancel").addEventListener("click", () => {
   stopPendingRollover(nativeView, currentConversation());
 });
 // The host owns continuation, so leaving the page only stops browser reporting.
 window.addEventListener("pagehide", () => cancelRollover());
-window.addEventListener("storage", (event) => {
-  if (nativeView && event.key === nativeView.rolloverKey) {
-    cancelRollover();
-    renderRolloverPreference(nativeView);
-  }
-});
-
 function rolloverStatus(text) {
   show("native-rollover-status", text);
   element("native-rollover-banner").hidden = false;
@@ -363,6 +341,140 @@ async function requestCheckpoint(restart) {
     job.ripcord = null;
     rolloverStatus(`Checkpoint request failed: ${error.message}`);
     renderRipcord(view, state);
+  }
+}
+
+// --- Memory versions: one quicksave slot per mind, IDE-only surface ---------
+
+// undefined = not loaded yet, null = loaded with nothing usable, object = slot info.
+let quicksaveInfo;
+let quicksaveBusy = false;
+let versionLoadError = "";
+
+function humanBytes(value) {
+  if (!Number.isFinite(value) || value <= 0) return "0 B";
+  const units = ["B", "KiB", "MiB", "GiB"];
+  let size = value;
+  let index = 0;
+  while (size >= 1024 && index < units.length - 1) { size /= 1024; index += 1; }
+  return `${index && size < 10 ? size.toFixed(1) : Math.round(size)} ${units[index]}`;
+}
+
+function versionUsable() {
+  return Boolean(nativeView && !activeView?.readOnly);
+}
+
+function versionRunning() {
+  const state = currentConversation();
+  return Boolean(state && turnRunning(state));
+}
+
+async function loadQuicksaveStatus() {
+  const view = nativeView;
+  if (!versionUsable()) {
+    quicksaveInfo = null;
+    renderVersionControls(versionRunning());
+    return;
+  }
+  try {
+    const info = await request("/api/storage/quicksave");
+    if (view !== nativeView) return; // the scope moved on while asking
+    quicksaveInfo = info && typeof info === "object" ? info : null;
+    versionLoadError = "";
+  } catch (error) {
+    if (view !== nativeView) return;
+    quicksaveInfo = null;
+    versionLoadError = error.message;
+    show("native-version-status", error.message);
+  }
+  renderVersionControls(versionRunning());
+}
+
+function syncVersionControls(running) {
+  renderVersionControls(running);
+  if (quicksaveInfo === undefined && versionUsable()) void loadQuicksaveStatus();
+}
+
+function renderVersionControls(running) {
+  const save = element("native-quicksave");
+  const load = element("native-quickload");
+  if (!versionUsable()) {
+    save.disabled = true;
+    load.disabled = true;
+    save.title = "Choose a mind with a writable memory store to keep versions.";
+    load.title = save.title;
+    return;
+  }
+  const info = quicksaveInfo;
+  save.disabled = quicksaveBusy;
+  save.title = info?.available
+    ? `Replace the verified quicksave from ${formatHistoryStamp(info.created) || "—"} with a new snapshot`
+    : "Save a verified snapshot of this mind's memory store";
+  if (info === undefined) {
+    load.disabled = true;
+    load.title = "Checking the quicksave slot…";
+    return;
+  }
+  if (!info?.available) {
+    load.disabled = true;
+    load.title = versionLoadError
+      || (info?.exists ? `The quicksave is ${info.state} — save a new one first.` : "No quicksave yet — save one first.");
+    return;
+  }
+  load.disabled = running;
+  load.title = running
+    ? "A turn is still active in this workspace."
+    : `Restore the quicksave from ${formatHistoryStamp(info.created) || "—"} (${humanBytes(info.bytes)})`;
+}
+
+element("native-quicksave").addEventListener("click", () => void runQuicksave());
+element("native-quickload").addEventListener("click", () => openQuickloadDialog());
+element("quickload-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  void confirmQuickload();
+});
+element("quickload-cancel").addEventListener("click", () => element("quickload-dialog").close());
+
+async function runQuicksave() {
+  if (!versionUsable() || quicksaveBusy) return;
+  quicksaveBusy = true;
+  renderVersionControls(versionRunning());
+  show("native-version-status", "Saving a verified snapshot…");
+  try {
+    const result = await request("/api/storage/quicksave", { body: {} });
+    show("native-version-status", `Quicksave saved${result?.bytes ? ` · ${humanBytes(result.bytes)}` : ""}.`);
+    await loadQuicksaveStatus();
+  } catch (error) {
+    show("native-version-status", error.message);
+  } finally {
+    quicksaveBusy = false;
+    renderVersionControls(versionRunning());
+  }
+}
+
+function openQuickloadDialog() {
+  const info = quicksaveInfo;
+  if (!versionUsable() || !info?.available) return;
+  show("quickload-dialog-detail", `${mindDisplayName()} · quicksave from ${formatHistoryStamp(info.created) || "—"} · ${humanBytes(info.bytes)}`);
+  element("quickload-dialog-error").textContent = "";
+  element("quickload-dialog").showModal();
+}
+
+async function confirmQuickload() {
+  const button = element("quickload-confirm");
+  if (button.disabled) return;
+  button.disabled = true;
+  element("quickload-dialog-error").textContent = "";
+  try {
+    await request("/api/storage/quickload", { body: { confirm: true } });
+    element("quickload-dialog").close();
+    show("native-version-status", `Restored ${mindDisplayName()} from its quicksave.`);
+    await loadQuicksaveStatus();
+    if (nativeView) nativeView.historyTask = loadNativeHistory(nativeView);
+  } catch (error) {
+    element("quickload-dialog-error").textContent = error.message;
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -534,6 +646,9 @@ function changeNativeScope() {
     show("native-error");
     show("native-capture");
     renderAttachmentWarning();
+    quicksaveInfo = null;
+    versionLoadError = "";
+    renderVersionControls(false);
     refreshRunningCore();
     return;
   }
@@ -565,7 +680,7 @@ function changeNativeScope() {
   nativeView = {
     key, base: `${activeView.base}/native`, workspaceId, runtimeId, model,
     available: Boolean(runtime && runtime.available !== false && modelAvailable) && !missing,
-    supportsRollover: Boolean(workspaceId && (runtimeId === "codex" || runtime?.family === "oh-my-pi" || preset?.cli === "oh-my-pi" || runtimeId?.startsWith("omp-model-"))),
+    supportsRollover: Boolean(workspaceId),
     presetId: preset?.id, effort: preset?.effort || null, cardRoute,
     identityId: activeView.identity?.id || null, mindName: mindDisplayName(), controller: new AbortController(),
   };
@@ -587,6 +702,7 @@ function changeNativeScope() {
   renderAttachmentWarning();
   nativeView.historyTask = loadNativeHistory(nativeView);
   loadActiveTasks();
+  void loadQuicksaveStatus();
   refreshRunningCore();
   if (!currentConversation().needsTranscript) pollNative(nativeView);
 }
@@ -719,7 +835,8 @@ function activeTaskRow(task) {
   const meta = document.createElement("span");
   meta.className = "active-task-meta";
   meta.textContent = [
-    task.workspaceName || "No workspace",
+    task.workspaceName || task.runtimeId || "No workspace",
+    task.live ? "Live · " + String(task.turnId).slice(0, 8) : "",
     formatHistoryStamp(task.updated || task.created),
     task.origin === "mercury" ? "Mercury" : "",
   ].filter(Boolean).join(" · ");
@@ -733,17 +850,28 @@ function activeTaskRow(task) {
   }
   button.append(title, meta, badges);
   button.title = [task.question, task.workspaceId || "No workspace"].filter(Boolean).join("\n");
-  button.addEventListener("click", () => openActiveTask(task));
+  if (!task.conversationId || (task.live && !task.workspaceId && task.core === "card-chat")) {
+    // External chat sessions can have no navigable IDE conversation.
+    button.addEventListener("click", () => {
+      show("active-tasks-status", [
+        task.question || task.title || "External chat",
+        task.runtimeId, task.turnId, task.live ? "Live session" : "No live session",
+        task.created && "Started " + formatHistoryStamp(task.created),
+      ].filter(Boolean).join(" · "));
+    });
+  } else {
+    button.addEventListener("click", () => openActiveTask(task));
+  }
   item.append(button);
   // A pending decision with no live session was left behind by a restart: no
   // runtime can answer it, so the reader can only dismiss it, which cancels the
   // decision through the same route the host resolves an orphan with.
-  if (task.decisionId && !task.live) {
+  if ((task.live || task.decisionId) && task.turnId) {
     const dismiss = document.createElement("button");
     dismiss.type = "button";
     dismiss.className = "active-task-dismiss";
-    dismiss.textContent = "Dismiss";
-    dismiss.title = "Cancel this unanswered decision";
+    dismiss.textContent = task.live ? "Stop" : "Dismiss";
+    dismiss.title = task.live ? "Stop this running turn" : "Cancel this unanswered decision";
     dismiss.addEventListener("click", async () => {
       try {
         await request(`${activeView.base}/native/${encodeURIComponent(task.turnId)}/cancel`, { body: {} });
@@ -777,7 +905,7 @@ async function loadActiveTasks({ announce = false } = {}) {
   try {
     const feed = await request(`${activeView.base}/active-tasks`);
     if (generation !== activeTaskState.generation) return;
-    const tasks = (Array.isArray(feed?.tasks) ? feed.tasks : []).filter((task) => task?.conversationId);
+    const tasks = (Array.isArray(feed?.tasks) ? feed.tasks : []).filter((task) => task?.conversationId || task?.turnId);
     activeTaskState.tasks = tasks;
     activeTaskState.count = Number.isFinite(feed?.count) ? feed.count : tasks.length;
     activeTaskState.loaded = true;
@@ -1131,6 +1259,7 @@ function refreshNativeControls(state) {
   }
   renderRipcord(nativeView, state);
   refreshRunningCore();
+  syncVersionControls(running);
   element("native-resume-checkpoint").hidden = !retryCheckpointId(nativeView, state);
   element("native-new").disabled = running && !state.needsTranscript;
   element("native-stop").disabled = state.starting || !running || !state.sessionId || state.status === "cancelling" || state.stopping;
@@ -1976,9 +2105,8 @@ element("runtime-register").addEventListener("submit", (event) => {
   loadNativeRuntimes({ name, command, args });
 });
 function renderYolo(enabled) {
-  const button = element("native-yolo");
-  button.setAttribute("aria-pressed", String(enabled));
-  button.textContent = `Auto-approve: ${enabled ? "on" : "off"}`;
+  element("native-yolo").setAttribute("aria-pressed", String(enabled));
+  element("native-yolo-label").textContent = `Auto-approve: ${enabled ? "on" : "off"}`;
 }
 
 window.setYolo = async (enabled) => {
@@ -1992,10 +2120,11 @@ element("native-yolo").addEventListener("click", () => {
 });
 
 const sandboxButton = element("native-sandbox");
+const sandboxLabel = element("native-sandbox-label");
 function renderAgentSettings(settings) {
   renderYolo(settings.yolo);
   sandboxButton.setAttribute("aria-pressed", String(settings.sandbox));
-  sandboxButton.textContent = settings.sandbox ? "IDE sandbox: on" : "IDE sandbox: off";
+  sandboxLabel.textContent = settings.sandbox ? "IDE sandbox: on" : "IDE sandbox: off";
   sandboxButton.disabled = false;
 }
 
@@ -2005,14 +2134,14 @@ sandboxButton.addEventListener("click", async () => {
   try {
     renderAgentSettings(await request("/api/agent-settings", { body: { sandbox } }));
   } catch (error) {
-    sandboxButton.textContent = "IDE sandbox: unknown";
+    sandboxLabel.textContent = "IDE sandbox: unknown";
     show("native-error", error.message);
     request("/api/agent-settings").then(renderAgentSettings).catch(() => {});
   }
 });
 
 request("/api/agent-settings").then(renderAgentSettings).catch(() => {
-  sandboxButton.textContent = "IDE sandbox: unknown";
+  sandboxLabel.textContent = "IDE sandbox: unknown";
 });
 
 const activityExpandKey = "control-room.activity-expand";

@@ -184,7 +184,7 @@ summary { cursor: pointer; }
 /* The Settings surface fills the view so its category nav column stays put
    while .settings-main scrolls the visible category. */
 #settings-view { overflow: hidden; padding: 0; }
-#mind-settings { display: flex; flex: 1; flex-direction: column; max-width: none; min-height: 0; }
+#mind-settings { position: relative; display: flex; flex: 1; flex-direction: column; max-width: none; min-height: 0; }
 #mind-settings > #settings-heading { margin: .9rem 1.3rem .35rem; }
 #mind-settings > #mind-setup-warning { margin: 0 1.3rem .35rem; }
 #mind-settings > #mind-setup-warning:empty { display: none; }
@@ -226,7 +226,7 @@ body[data-has-mind="false"] #mind-setup-heading { margin-bottom: 1.25rem; }
 .native-toolbar select, #native-conversations, .ai-scope-select { padding: .22rem .35rem; font-size: 12px; }
 .native-actions { margin: 0; padding: .45rem; border-bottom: 1px solid var(--border-color); }
 .native-actions button { padding: .2rem .4rem; font-size: 12px; }
-#native-runtime-error:not(:empty), #native-history-error:not(:empty), #native-error:not(:empty) { padding: 0 .6rem; }
+#native-runtime-error:not(:empty), #native-history-error:not(:empty), #native-error:not(:empty), #native-version-status:not(:empty) { padding: 0 .6rem; }
 #chat-history { min-height: 0; }
 .chat-message h3 { font-size: .84rem; margin-bottom: .25rem; }
 .chat-time { display: block; color: var(--muted); font-size: .72rem; font-variant-numeric: tabular-nums; margin: -.15rem 0 .3rem; }
@@ -403,6 +403,27 @@ body { line-height: 1.55; }
 .active-tasks-count { min-width: 1.15rem; padding: 0 .25rem; border: 1px solid var(--border); border-radius: .6rem; background: var(--field); color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; text-align: center; }
 .active-tasks-open.has-tasks { border-color: var(--accent); }
 .active-tasks-open.has-tasks .active-tasks-count { background: var(--accent); border-color: var(--accent); color: #fff; }
+/* Memory versions: one grouped icon-button pair, and the quickload dialog. */
+.native-actions .attach-btn { padding: 0; }
+.native-version-group { display: inline-flex; align-items: center; gap: .3rem; margin-left: .5rem; padding-left: .5rem; border-left: 1px solid var(--border-color); }
+
+/* IDE polish: grouped toolbar controls, safety-toggle state, icon-button affordances. */
+.native-toolbar-group { display: inline-flex; align-items: center; gap: .3rem; margin-left: .5rem; padding-left: .5rem; border-left: 1px solid var(--border-color); }
+.safety-toggle { display: inline-flex; align-items: center; gap: .3rem; }
+.safety-toggle img { width: .95rem; height: .95rem; filter: brightness(0) invert(.7); }
+.safety-toggle:disabled img { opacity: .45; }
+.safety-toggle[aria-pressed="true"] { border-color: var(--accent); }
+.safety-toggle[aria-pressed="true"] .toggle-label { color: var(--accent); }
+.active-tasks-open img { width: .95rem; height: .95rem; filter: brightness(0) invert(.7); }
+.icon-button { display: inline-flex; align-items: center; justify-content: center; width: 1.6rem; height: 1.6rem; padding: 0; border: 1px solid transparent; border-radius: .4rem; background: transparent; color: var(--muted); font-size: 1.05rem; line-height: 1; cursor: pointer; }
+.icon-button:hover, .icon-button:focus-visible { border-color: var(--border); color: var(--text); }
+#settings-close { position: absolute; top: .6rem; right: .85rem; z-index: 1; }
+#native-quicksave img, #native-quickload img { filter: brightness(0) invert(.7); }
+#native-quicksave:disabled img, #native-quickload:disabled img { opacity: .45; }
+#quickload-dialog { width: min(34rem, calc(100% - 2rem)); padding: 1.25rem; color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: .6rem; }
+#quickload-dialog::backdrop { background: rgba(0, 0, 0, .65); }
+.autosave-section { margin-top: .9rem; padding-top: .7rem; border-top: 1px solid var(--border-color); }
+.autosave-section h3 { margin: 0 0 .35rem; font-size: .95rem; }
 #active-tasks-panel { width: min(42rem, calc(100% - 2rem)); max-height: 85vh; padding: 1.25rem; color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: .6rem; }
 #active-tasks-panel::backdrop { background: rgba(0, 0, 0, .65); }
 .active-tasks-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }

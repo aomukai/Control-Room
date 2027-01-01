@@ -178,6 +178,7 @@ class WebActivity:
         self.waiting = False
         self.sources = {}
         self.event_socket = None
+        self.native_session = None
         self.lookups = 0
         self.active_lookups = 0
 
@@ -205,7 +206,8 @@ class WebActivity:
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
                 sender.setblocking(False)
-                sender.sendto(json.dumps([name, label[:80]]).encode(), self.event_socket)
+                limit = 1500 if name == "publicCommentary" else 80
+                sender.sendto(json.dumps([name, label[:limit]], ensure_ascii=False).encode(), self.event_socket)
         except OSError:
             pass  # The requesting client may have gone away or have no activity display.
 
@@ -939,7 +941,8 @@ class SimpleChat:
     def activity(self, scope, key):
         with self._live_lock:
             item = self._live.get((scope, key))
-        return {"events": item.snapshot() if item else [], "waitingForMemory": bool(item and item.waiting),
+        return {"nativeSessionId": item.native_session if item else None,
+                "active": item is not None, "events": item.snapshot() if item else [], "waitingForMemory": bool(item and item.waiting),
                 "activityStats": item.stats() if item else None}
 
     def turn(self, scope, data):
@@ -1029,23 +1032,46 @@ class SimpleChat:
             self.library._record_access(scope, row["id"], "recall", attribution)
         return rows
 
-    def _codex_reply(self, db, scope, storage, preset, prompt, ids):
+    def _codex_reply(self, db, scope, storage, preset, prompt, ids, activity=None, *, remember=False):
         key = (scope, storage, preset["id"])
         row = db.execute("SELECT conversation FROM simple_chat_codex_threads "
                          "WHERE scope=? AND storage=? AND preset=?", key).fetchone()
+        # Retire a failed chain's full Codex context while preserving the
+        # outer conversation UID and its scoped memory receipts.
+        if row:
+            with self.conversations.db(scope) as history:
+                last = history.execute("SELECT continuation FROM turns WHERE chat=? "
+                                       "ORDER BY rowid DESC LIMIT 1", (row[0],)).fetchone()
+            if last and last[0] == "failed":
+                row = None
         start = self.codex.start(
             scope, "", "", row[0] if row else None, prompt, [],
             profile="conversation", identity=self.library.identity(scope),
             core_preset=preset, model=preset.get("model"), effort=preset.get("effort"),
-            recall_ids=ids, _card_chat=True)
+            recall_ids=ids, _card_chat=True, _card_remember=remember)
         session = start["sessionId"]
+        if activity is not None:
+            activity.native_session = session
         deadline = time.monotonic() + 600
         cursor = 0
         while True:
             result = self.codex.events(scope, session, cursor)
+            if activity is not None:
+                for event in result.get("events", []):
+                    if event.get("type") == "publicCommentary" and event.get("text"):
+                        activity.tool_started("publicCommentary", event["text"])
             cursor = result["cursor"]
             status = result["status"]
-            if status == "completed":
+            chain = result.get("continuation") or {}
+            if status == "completed" and chain.get("state") == "started":
+                session = chain["sessionId"]
+                cursor = 0
+                if activity is not None:
+                    activity.native_session = session
+                continue
+            if status == "completed" and chain.get("state") not in ("waiting", "starting"):
+                if chain:
+                    raise InputError("Codex could not resume its checkpoint. Work stopped before a final reply.")
                 break
             if status in ("cancelled", "failed"):
                 raise InputError("Codex Native chat " + status + ". Check the native turn log.")
@@ -1056,9 +1082,15 @@ class SimpleChat:
             time.sleep(0.2)
         with self.conversations.db(scope) as history:
             turn = history.execute("SELECT answer FROM turns WHERE chat=? AND id=? AND state='complete'",
-                                   (start["conversationId"], start["turnId"])).fetchone()
+                                   (start["conversationId"], session)).fetchone()
         if not turn or not (turn[0] or "").strip():
             raise InputError("Codex Native returned no saved answer.")
+        from rollover import checkpoint
+        if checkpoint(turn[0]):
+            decision = self.conversations.decision(scope, session)
+            if decision and decision["state"] == "pending":
+                return decision["question"], start["conversationId"]
+            raise InputError("Codex stopped at a checkpoint without a final reply.")
         return turn[0], start["conversationId"]
 
     def _turn(self, scope, data, activity):
@@ -1197,7 +1229,7 @@ class SimpleChat:
             turn_id = turn_id if isinstance(turn_id, str) and turn_id else uuid4().hex
             route_headers = None if codex_card else self._route_headers(preset, base_url, api_key, scope, thread, turn_id)
             event_dir = os.environ.get("CONTROL_ROOM_CHAT_ACTIVITY_DIR")
-            if route_headers and event_dir and hasattr(socket, "AF_UNIX"):
+            if (route_headers or codex_card) and event_dir and hasattr(socket, "AF_UNIX"):
                 # The request ID is a UUID validated in _guarded_turn.
                 activity.event_socket = str(Path(event_dir) / turn_id)
             native = remember and self.conversations is not None and bool(self.library.personal_ai())
@@ -1262,7 +1294,7 @@ class SimpleChat:
                 prompt = question + ("\n\n" + file_block if file_block else "")
                 for mime, encoded in images:
                     prompt += f"\n![attachment](data:{mime};base64,{encoded})"
-                answer, conversation = self._codex_reply(db, scope, storage, preset, prompt, ids)
+                answer, conversation = self._codex_reply(db, scope, storage, preset, prompt, ids, activity, remember=native)
             elif plan_card:
                 identity = self.library.identity(scope)
                 from recall_tools import RecallTools

@@ -35,7 +35,7 @@ async function fixture() {
       return { ready: ctx.ready ?? false, continuation: ctx.continuation ?? null };
     }, pollNative() {},
   });
-  vm.runInContext(part('const rolloverPrefs', 'function changeNativeScope') +
+  vm.runInContext(part('function renderRolloverPreference', 'function changeNativeScope') +
     part('function turnRunning', 'async function steerNativeTurn') +
     part('function applyNativeEvent', 'function showLatestAnswer') +
     part('async function startNativeTurn', 'element("native-stop").addEventListener'), ctx);
@@ -265,11 +265,12 @@ test('a failed continuation leaves the completed transcript, error and draft', a
   assert.equal(f.state.draft, 'unsent');
 });
 
-test('toggle is binding-specific, persisted and disabled outside workspace OMP', async () => {
+test('automatic rollover cannot be switched off by a stale preference', async () => {
   const f = await fixture(); const box = f.element('native-rollover');
-  box.checked = false; box.change({ target: box });
+  assert.equal(box.disabled, true);
+  f.ctx.localStorage.setItem('control-room.rollover.card', '0');
   f.ctx.renderRolloverPreference({ ...f.view, key: 'manual' }); assert.equal(box.checked, true);
-  f.ctx.renderRolloverPreference(f.view); assert.equal(box.checked, false);
+  f.ctx.renderRolloverPreference(f.view); assert.equal(box.checked, true);
   f.ctx.renderRolloverPreference({ ...f.view, supportsRollover: false }); assert.equal(box.disabled, true);
   f.ctx.renderRolloverPreference({ key: 'workbench', supportsRollover: false });
   assert.equal(f.element('native-rollover-label').hidden, true);
@@ -313,6 +314,7 @@ test('a restored IDE follows delayed and same-batch handoffs with independent cu
     counters.push(state.contextUsed);
     return replies.shift();
   };
+  ctx.syncVersionControls = () => {};
   await ctx.pollNative(view);
   await flush();
   assert.deepEqual(calls, ['/native/t1/events?after=0', '/native/t1/rollover',

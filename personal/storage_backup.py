@@ -1,6 +1,6 @@
 """Version 2 portable mind snapshots. Call only inside Library.operation."""
 from contextlib import closing, ExitStack
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import gzip
 import json
 import os
@@ -34,6 +34,25 @@ ROUTINE = ("manual", "scheduled")
 # archive the operator already holds (MV-3).
 ARCHIVE_NAME = re.compile(r"mycelium-(\d{8}T\d{6}Z)-[a-f0-9]{6,32}\.tar\.gz")
 MARKER_NAME = re.compile(r"\.control-room-backup-[a-f0-9]{32}")
+
+# Task 1 versioning kinds: the quicksave slot keeps one fixed name per mind,
+# checkpoints keep operator-chosen names, and automatic snapshots rotate under
+# their own retention. None of these kinds participate in ROUTINE retention.
+QUICKSAVE = "quicksave"
+AUTO = "auto"
+CHECKPOINT = "checkpoint"
+# A slot archive carries a fixed name instead of the timestamped shape, so
+# every destination classification accepts both forms (_archive_file below).
+# Slot names may not wear the mycelium- prefix: that shape belongs to the
+# stamped routine archives, so an impostor (e.g. a non-hex tail) stays foreign
+# and classifies as incompatible rather than being absorbed by SLOT_NAME.
+SLOT_NAME = re.compile(r"(?!mycelium-)[A-Za-z0-9][A-Za-z0-9._-]{0,80}\.tar\.gz")
+
+
+def _archive_file(name):
+    """Whether an entry name is one of this destination's archive shapes."""
+    return bool(ARCHIVE_NAME.fullmatch(name) or SLOT_NAME.fullmatch(name))
+
 CHAT = ("chats", "turns", "chat_kinds", "native_details", "chat_identities", "turn_provenance",
         "outbox", "memory_events", "lifecycle_events", "pending_decisions", "processing_jobs",
         "memory_derivations")
@@ -102,11 +121,11 @@ def _strays(path):
     folder is rejected only when it truly is not an archive-only destination."""
     stray = []
     for entry in sorted(path.iterdir()):
-        if entry.is_file() and (MARKER_NAME.fullmatch(entry.name) or ARCHIVE_NAME.fullmatch(entry.name)):
+        if entry.is_file() and (MARKER_NAME.fullmatch(entry.name) or _archive_file(entry.name)):
             continue
         if entry.is_dir() and not entry.is_symlink() and ID.fullmatch(entry.name):
             for item in sorted(entry.iterdir()):
-                if item.is_file() and (MARKER_NAME.fullmatch(item.name) or ARCHIVE_NAME.fullmatch(item.name)):
+                if item.is_file() and (MARKER_NAME.fullmatch(item.name) or _archive_file(item.name)):
                     continue
                 stray.append(f"{entry.name}/{item.name}")
             continue
@@ -127,7 +146,7 @@ def _destination_contents(root):
         if entry.is_dir() and ID.fullmatch(entry.name):
             names, stray = [], []
             for item in sorted(entry.iterdir()):
-                if item.is_file() and ARCHIVE_NAME.fullmatch(item.name):
+                if item.is_file() and _archive_file(item.name):
                     names.append(item.name)
                 elif not (item.is_file() and MARKER_NAME.fullmatch(item.name)):
                     stray.append(item.name)
@@ -326,7 +345,17 @@ def store_proof(lib, scope, db):
         if lib.associations:
             lib.associations.setup(model)
         model.db.execute(PROVENANCE_SCHEMA)
-        require(required <= schema(db) <= schema(model.db), "Unsupported Mycelium schema.")
+        actual = schema(db)
+        # Older engram writers put the closing parenthesis on its own line.
+        # Match only that spelling, leaving all other DDL checks intact.
+        for entry in schema(model.db):
+            kind, name, sql = entry
+            if (kind, name) == ("table", "engrams") and sql.endswith(")"):
+                legacy = (kind, name, sql[:-1].rstrip() + "\n)")
+                if legacy in actual:
+                    actual.remove(legacy)
+                    actual.add(entry)
+        require(required <= actual <= schema(model.db), "Unsupported Mycelium schema.")
     return verify(lib, scope, db)
 
 
@@ -395,7 +424,7 @@ def validate(lib, scope, archive, work, digest, mind=None):
                           for name in ("meta.json", "manifest.json")]
         require(set(meta) == {"id", "identity", "name", "format", "version", "created", "bytes",
                               "counts", "completeness", "appVersion", "sha256", "proof", "kind"}
-                and meta["kind"] in (*ROUTINE, "pre-restore")
+                and meta["kind"] in (*ROUTINE, "pre-restore", QUICKSAVE, AUTO, CHECKPOINT)
                 and datetime.fromisoformat(meta["created"]).tzinfo is not None
                 and set(manifest) == {"id", "identity", "kind", "version", "created", "store"}
                 and manifest["created"] == meta["created"])
@@ -424,16 +453,25 @@ def counts(proof):
     return {key: proof["store"]["counts"][key] for key in ("memories", "links")}
 
 
-def publish(lib, scope, kind, *, before=None):
-    require(kind in (*ROUTINE, "pre-restore"))
+def publish(lib, scope, kind, *, before=None, slot=None):
+    require(kind in (*ROUTINE, "pre-restore", QUICKSAVE, AUTO, CHECKPOINT))
+    if slot is not None:
+        require(isinstance(slot, str) and SLOT_NAME.fullmatch(slot), "Invalid snapshot slot name.")
+        require(kind in (QUICKSAVE, CHECKPOINT), "A fixed slot carries a quicksave or checkpoint.")
     lib.require_volume(scope)
     identity = lib._identity_row(scope)
     require(identity, "No permanent identity.")
     folder = destination(lib, scope, create=True)
     require(folder.stat().st_mode & 0o222 and os.access(folder, os.W_OK), "Read-only backup destination.")
     now = datetime.now(timezone.utc)
-    final = folder / f"mycelium-{now.strftime('%Y%m%dT%H%M%SZ')}-{uuid4().hex}.tar.gz"
-    partial = final.with_suffix(".gz.partial")
+    if slot is not None:
+        # The slot replaces its predecessor atomically; a stale partial from an
+        # interrupted publish must never collide with the O_EXCL open below.
+        final = folder / slot
+        partial = folder / f".{slot}.{uuid4().hex}.partial"
+    else:
+        final = folder / f"mycelium-{now.strftime('%Y%m%dT%H%M%SZ')}-{uuid4().hex}.tar.gz"
+        partial = final.with_suffix(".gz.partial")
     member = f"{scope}.sqlite3"
     with ExitStack() as stack:
         files = {member: lib.store_path(scope), **paths(lib, scope)}
@@ -483,13 +521,24 @@ def publish(lib, scope, kind, *, before=None):
         lib._backup_checkpoint("partial")
         destination(lib, scope)
         digest = file_digest(checked_database(partial))
-        with TemporaryDirectory(dir=lib.root, prefix=".verify-") as check:
-            require(validate(lib, scope, partial, Path(check), digest, identity) == meta)
-        lib.require_volume(scope)
-        destination(lib, scope)
-        require((file_digest(plan) if plan.exists() else None) == expected.get(PLAN))
-        require(not os.path.lexists(final) and file_digest(checked_database(partial)) == digest)
-        partial.rename(final)
+        try:
+            with TemporaryDirectory(dir=lib.root, prefix=".verify-") as check:
+                require(validate(lib, scope, partial, Path(check), digest, identity) == meta)
+            lib.require_volume(scope)
+            destination(lib, scope)
+            require((file_digest(plan) if plan.exists() else None) == expected.get(PLAN))
+            require(file_digest(checked_database(partial)) == digest)
+            if slot is None:
+                require(not os.path.lexists(final))
+                partial.rename(final)
+            else:
+                # Atomic replacement: the verified snapshot becomes the slot only
+                # after every check passed, so a failure keeps the last good save.
+                os.replace(partial, final)
+        except BaseException:
+            # An interrupted publish never leaves its staging file behind.
+            partial.unlink(missing_ok=True)
+            raise
         lib._backup_checkpoint("published")
         destination(lib, scope)
         lib._fsync_directory(folder)
@@ -499,7 +548,11 @@ def publish(lib, scope, kind, *, before=None):
                    bytes=final.stat().st_size, verified=datetime.now(timezone.utc).isoformat(), sha256=digest)
         with closing(lib._catalog_db()) as db, db:
             db.execute("PRAGMA synchronous=FULL")
-            db.execute("INSERT INTO backup_index VALUES (?,?,?,?,?,?,?)", tuple(row.values()))
+            # A slot upserts its own row; a timestamped path never conflicts.
+            db.execute("""INSERT INTO backup_index VALUES (?,?,?,?,?,?,?)
+                ON CONFLICT(mind, path) DO UPDATE SET
+                    kind=excluded.kind, created=excluded.created, bytes=excluded.bytes,
+                    verified=excluded.verified, sha256=excluded.sha256""", tuple(row.values()))
             if kind in ROUTINE:
                 db.execute("UPDATE backup_attempt SET state='published' WHERE mind=?", (scope,))
             lib._backup_checkpoint("indexed")
@@ -537,7 +590,7 @@ def archive_state(lib, scope, row):
         return "unavailable"
     if info.st_size != row["bytes"]:
         return "unavailable"
-    if not ARCHIVE_NAME.fullmatch(path.name):
+    if not _archive_file(path.name):
         return "incompatible"
     try:
         if file_digest(path) != row["sha256"]:
@@ -549,11 +602,11 @@ def archive_state(lib, scope, row):
 
 def indexed(lib, scope, archive):
     path = checked_database(Path(archive))
-    require(path.parent == destination(lib, scope) and ARCHIVE_NAME.fullmatch(path.name),
+    require(path.parent == destination(lib, scope) and _archive_file(path.name),
             "Unrecognized archive location.")
     row = next((r for r in lib.backup_index(scope) if r["path"] == str(path)), None)
-    require(row and row["kind"] in (*ROUTINE, "pre-restore") and row["verified"]
-            and path.stat().st_size == row["bytes"], "Unavailable backup.")
+    require(row and row["kind"] in (*ROUTINE, "pre-restore", QUICKSAVE, AUTO, CHECKPOINT)
+            and row["verified"] and path.stat().st_size == row["bytes"], "Unavailable backup.")
     return row
 
 
@@ -619,6 +672,60 @@ def prune(lib, scope):
     return removed
 
 
+def prune_autosaves(lib, scope, policy=None):
+    """Rotate a mind's automatic snapshots under its autosave retention policy.
+
+    Only `auto` rows are candidates: the quicksave slot and named checkpoints
+    are protected from this rotation and never counted against it. An unreadable
+    or corrupt archive is skipped and kept, so damage stays visible instead of
+    being pruned blind; every deletion re-verifies its index row and digest
+    first (the guard `prune` applies). A bytes-only breach never deletes the
+    last remaining autosave."""
+    lib.require_volume(scope)
+    policy = dict(policy) if policy is not None else lib.autosave_policy()
+    count_cap = int(policy["retentionCount"])
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=int(policy["retentionAgeHours"]))
+    cap = policy.get("retentionBytes")
+    cap = int(cap) if cap is not None else None
+    verified = []
+    for row in reversed(lib.backup_index(scope)):
+        if row["kind"] != AUTO:
+            continue
+        try:
+            preview(lib, scope, row["path"])
+        except (ValueError, OSError, sqlite3.Error):
+            continue  # Corrupt or unreadable: skip and keep.
+        verified.append(row)
+    kept = []
+    for row in verified:
+        try:
+            created = datetime.fromisoformat(row["created"])
+        except (TypeError, ValueError):
+            created = None
+        if created is not None and created < cutoff:
+            continue
+        if len(kept) < count_cap:
+            kept.append(row)
+    total = sum(row["bytes"] for row in kept)
+    while cap is not None and total > cap and len(kept) > 1:
+        total -= kept.pop()["bytes"]
+    chosen = {row["path"] for row in kept}
+    removed = []
+    for row in reversed(verified):
+        if row["path"] in chosen:
+            continue
+        require(indexed(lib, scope, row["path"]) == row
+                and file_digest(Path(row["path"])) == row["sha256"])
+        path = Path(row["path"])
+        destination(lib, scope)
+        path.unlink()
+        lib._fsync_directory(path.parent)
+        with closing(lib._catalog_db()) as db, db:
+            db.execute("DELETE FROM backup_index WHERE mind=? AND path=?", (scope, str(path)))
+        removed.append(str(path))
+    return removed
+
+
 def status(lib, *, registered=None):
     policy = lib.backup_policy()
     minds = []
@@ -661,6 +768,7 @@ def status(lib, *, registered=None):
             row["available"] = row["state"] == "verified"
             row["reason"] = None if row["available"] else row["state"]
             rows.append(row)
+        quicksave = next((dict(row) for row in rows if row["kind"] == QUICKSAVE), None)
         error_message = policy["error"]
         try:
             if policy["available"] and any(Path(r["path"]).parent.parent == Path(policy["root"]) for r in rows):
@@ -669,6 +777,6 @@ def status(lib, *, registered=None):
             error_message = str(error)
         good = [r for r in rows if r["kind"] in ROUTINE and r["available"]]
         minds.append(dict(mind, lastAttempt=attempts.get(scope), destinationError=error_message,
-                          destination=str(Path(policy["root"]) / scope), archives=rows,
+                          destination=str(Path(policy["root"]) / scope), archives=rows, quicksave=quicksave,
                           verified=len(good), lastBackup=good[-1]["created"] if good else None))
-    return dict(policy=policy, minds=minds, manualOnly=True)
+    return dict(policy=policy, autosaves=lib.autosave_policy(), minds=minds, manualOnly=True)

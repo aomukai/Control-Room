@@ -45,12 +45,6 @@
             </span>
             <span class="btn-text">Workbench</span>
           </button>
-          <button type="button" class="sidebar-btn" id="btn-explorer-compendium" aria-controls="storage-panel-memories" aria-pressed="false" aria-keyshortcuts="Alt+3" title="Memories" aria-label="Memories">
-            <span class="btn-icon">
-              <img src="/original/assets/icons/heroicons_outline/rectangle-stack.svg" alt="">
-            </span>
-            <span class="btn-text">Memory</span>
-          </button>
           <button type="button" class="sidebar-btn" id="btn-sidebar-search" title="Search files" aria-label="Search files">
             <span class="btn-icon">
               <img src="/original/assets/icons/heroicons_outline/magnifying-glass.svg" alt="">
@@ -65,7 +59,7 @@
           </button>
         </nav>
         <div class="sidebar-footer">
-          <button type="button" class="sidebar-btn" id="btn-open-settings" data-mode="settings-view" aria-controls="settings-view" aria-pressed="false" title="Settings" aria-label="Settings">
+          <button type="button" class="sidebar-btn" id="btn-open-settings" data-mode="settings-view" aria-controls="settings-view" aria-pressed="false" aria-keyshortcuts="Alt+3" title="Settings" aria-label="Settings">
             <span class="btn-icon">
               <img src="/original/assets/icons/heroicons_outline/cog-6-tooth.svg" alt="">
             </span>
@@ -273,6 +267,7 @@
             </section>
             <section id="settings-view" class="view-panel" aria-labelledby="settings-heading" hidden>
               <div id="mind-settings" aria-label="Settings">
+                <button type="button" id="settings-close" class="icon-button" title="Close settings" aria-label="Close settings">×</button>
                 <h2 id="settings-heading">Settings</h2>
                 <p class="error" id="mind-setup-warning" role="alert"></p>
                 <!-- settings-region -->
@@ -575,6 +570,27 @@
                         <p class="status" id="backup-status" role="status"></p>
                         <p class="error" id="backup-error" role="alert"></p>
                         <ul id="backup-minds" class="runtime-list"></ul>
+                        <section class="autosave-section" aria-labelledby="autosave-heading">
+                          <h3 id="autosave-heading">Automatic snapshots</h3>
+                          <p class="status" id="autosave-policy" role="status"></p>
+                          <form id="autosave-form" class="sidebar-form">
+                            <label class="settings-checkbox"><input type="checkbox" id="autosave-enabled">Take automatic snapshots between backups</label>
+                            <label for="autosave-interval">Interval in hours</label>
+                            <input id="autosave-interval" type="number" min="1" max="8760" required step="1">
+                            <label for="autosave-count">Keep the newest snapshots</label>
+                            <input id="autosave-count" type="number" min="1" max="100">
+                            <label for="autosave-age">Discard snapshots older than (hours)</label>
+                            <input id="autosave-age" type="number" min="1" max="8760">
+                            <label for="autosave-bytes">Disk limit in bytes (leave empty for no limit)</label>
+                            <input id="autosave-bytes" type="number" min="1">
+                            <div class="actions">
+                              <button type="submit" id="autosave-save">Save autosave policy</button>
+                              <button type="button" id="autosave-now">Run autosaves now</button>
+                            </div>
+                          </form>
+                          <p class="status" id="autosave-status" role="status"></p>
+                          <p class="error" id="autosave-error" role="alert"></p>
+                        </section>
                       </div>
                       <div class="storage-panel" id="storage-panel-runtime" role="tabpanel" aria-labelledby="storage-tab-runtime" hidden>
                         <p class="status" id="runtime-summary" role="status"></p>
@@ -685,7 +701,7 @@
                   </div>
                   <div class="chat-header-agent native-toolbar">
                     <label class="ide-field ide-core">Core: <select id="ide-card" hidden></select><span id="ide-core-readout" class="ide-core-readout" hidden></span></label>
-                    <button type="button" id="active-tasks-open" class="active-tasks-open" aria-haspopup="dialog" aria-expanded="false" aria-label="Active tasks: 0 tasks" title="Running tasks, pending approvals, pending decisions and resumable checkpoints across every workspace">Active tasks <span id="active-tasks-count" class="active-tasks-count" aria-hidden="true">0</span></button>
+                    <button type="button" id="active-tasks-open" class="active-tasks-open" aria-haspopup="dialog" aria-expanded="false" aria-label="Active tasks: 0 tasks" title="Running tasks, pending approvals, pending decisions and resumable checkpoints across every workspace"><img src="/original/icons/heroicons_outline/bolt.svg" alt=""><span id="active-tasks-count" class="active-tasks-count" aria-hidden="true">0</span></button>
                   </div>
                 </header>
                 <div class="native-panel" id="native-panel" hidden>
@@ -696,16 +712,29 @@
                     </select>
                     </label>
                     <button type="button" id="native-new">New conversation</button>
-                    <button type="button" id="native-resume-checkpoint" hidden title="Verify the latest checkpoint and resume in a fresh context">Resume checkpoint</button>
+                    <span class="native-toolbar-group" role="group" aria-label="Checkpoint">
+                      <button type="button" id="native-resume-checkpoint" hidden title="Verify the latest checkpoint and resume in a fresh context">Resume checkpoint</button>
+                      <button type="button" id="native-ripcord" hidden disabled title="Request a checkpoint now. Auto-resume only after verification.">Pull ripcord</button>
+                    </span>
                     <button type="button" id="native-stop" disabled>Stop</button>
                     <button type="button" id="native-restart" hidden disabled title="Save a checkpoint, restart the Control Room service and resume this conversation">Restart &amp; resume</button>
-                    <button type="button" id="native-ripcord" hidden disabled title="Request a checkpoint now. Auto-resume only after verification.">Pull ripcord</button>
+                    <span class="native-version-group" role="group" aria-label="Memory versions">
+                      <button type="button" id="native-quicksave" class="attach-btn" disabled title="Save a verified snapshot of this mind memory store" aria-label="Quicksave memory store">
+                        <img src="/original/assets/icons/heroicons_outline/archive-box-arrow-down.svg" alt="">
+                      </button>
+                      <button type="button" id="native-quickload" class="attach-btn" disabled title="Restore the quicksave" aria-label="Restore the quicksave">
+                        <img src="/original/assets/icons/heroicons_outline/arrow-up-tray.svg" alt="">
+                      </button>
+                    </span>
                     <label id="native-rollover-label" hidden title="Resume after a verified checkpoint, even in a background tab. Keep this IDE session open. Cancel auto-resume to pause at the checkpoint.">
                       <input type="checkbox" id="native-rollover"> Adaptive rollover <span id="native-rollover-support"></span>
                     </label>
-                    <button type="button" id="native-sandbox" disabled aria-pressed="true" title="Change sandboxing for new writable IDE turns across all workspaces">IDE sandbox: …</button>
-                    <button type="button" id="native-yolo" aria-pressed="false" title="Approve every agent request automatically">Auto-approve: off</button>
+                    <span class="native-toolbar-group safety-group" role="group" aria-label="Safety">
+                      <button type="button" id="native-sandbox" class="safety-toggle" disabled aria-pressed="true" title="Change sandboxing for new writable IDE turns across all workspaces"><img src="/original/icons/heroicons_outline/shield-check.svg" alt=""><span id="native-sandbox-label" class="toggle-label">IDE sandbox: …</span></button>
+                      <button type="button" id="native-yolo" class="safety-toggle" aria-pressed="false" title="Approve every agent request automatically"><img src="/original/icons/heroicons_outline/check-circle.svg" alt=""><span id="native-yolo-label" class="toggle-label">Auto-approve: off</span></button>
+                    </span>
                   </div>
+                  <p class="status" id="native-version-status" role="status"></p>
                   <p class="error" id="native-runtime-error" role="alert"></p>
                   <p class="error" id="native-history-error" role="alert"></p>
                   <p class="error" id="native-error" role="alert"></p>
@@ -758,7 +787,7 @@
                     <textarea id="native-question" aria-describedby="native-capture" placeholder="Write a message…" name="question" rows="3"></textarea>
                     <div class="attachment-chips" id="native-chips" aria-live="polite"></div>
                     <p class="status" id="native-attachment-warning" role="status" hidden></p>
-                    <div class="chat-input-actions">
+                    <div class="chat-input-actions" role="group" aria-label="Conversation">
                       <button type="button" class="attach-btn" id="native-attach" title="Attach files" aria-label="Attach files">
                         <img src="/original/assets/icons/heroicons_outline/paper-clip.svg" alt="">
                       </button>
@@ -782,6 +811,18 @@
                 <p class="status" id="active-tasks-status" role="status"></p>
                 <p class="error" id="active-tasks-error" role="alert"></p>
                 <ul id="active-tasks-list" class="active-tasks-list"></ul>
+              </dialog>
+              <dialog id="quickload-dialog" aria-labelledby="quickload-dialog-title">
+                <form id="quickload-form">
+                  <h2 id="quickload-dialog-title">Restore quicksave</h2>
+                  <p class="status" id="quickload-dialog-detail"></p>
+                  <p id="quickload-dialog-warning">Restoring replaces the live memory store with this save. Anything recorded since then leaves the live store - the quicksave itself is not consumed and can be loaded again.</p>
+                  <p class="error" id="quickload-dialog-error" role="alert"></p>
+                  <div class="dialog-actions">
+                    <button type="button" id="quickload-cancel">Cancel</button>
+                    <button type="submit" class="primary" id="quickload-confirm">Restore now</button>
+                  </div>
+                </form>
               </dialog>
             </section>
           </div>

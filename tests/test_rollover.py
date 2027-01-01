@@ -34,10 +34,11 @@ class CheckpointTest(unittest.TestCase):
 
 
 class AdaptiveTest(unittest.TestCase):
-    def turn(self, counts, *, enabled=True, steering=True, omp=True, workbench=False, ack=None):
+    def turn(self, counts, *, enabled=True, steering=True, omp=True, workbench=False, ack=None, ignore_cancel=False):
         cls = OmpWorkbenchRuntime if workbench else ACPRuntime
         runtime = cls.__new__(cls)
         runtime._lock = RLock()
+        runtime._closing = False
         runtime._data_root = Path('/nonexistent/control-room-rollover-test')
         runtime._runtime_id = 'card'
         runtime._runtime_name = 'Oh My Pi'
@@ -80,44 +81,77 @@ class AdaptiveTest(unittest.TestCase):
             return rpc
 
         server.request.side_effect = request
-        server.receive.side_effect = queue.popleft
+        if ignore_cancel:
+            queue.pop()  # No prompt response or cancellation acknowledgement.
+        server.receive.side_effect = lambda: queue.popleft() if queue else None
         with patch('acp_runtime.prepare_tunnel'), patch('acp_runtime._zvec_grep_mcp', return_value=None):
             runtime._run(session, 'omp', 'task', [])
         self.assertEqual(session.status, 'completed')
-        server.send.assert_not_called()
+        if session.forced_rollover:
+            server.close.assert_called_once()
+            runtime._finish_capture.assert_called_once_with(session, "completed")
+            server.send.assert_called_once_with({"method": "session/cancel", "params": {"sessionId": "sid"}})
+            self.assertEqual(checkpoint(MARKER + "\n" + session.ripcord_payload), session.ripcord_payload)
+        else:
+            server.send.assert_not_called()
         runtime._conversations.record_steer.assert_not_called()
         self.assertFalse(any(e['type'] == 'steer' for e in session.events))
         offers = [e for e in session.events if e['type'] == 'rollover']
-        self.assertEqual(session.rollover_offered, bool(offers))
+        self.assertEqual(session.rollover_offered, any(e["stage"] == "offered" for e in offers))
         return prompts, [(e['stage'], e['used'], e['size']) for e in offers]
 
     def test_decisions(self):
         prompts, events = self.turn([24, 25, 25, 49, 50, 34, 75, 99])
-        self.assertEqual(events, [('offered', n, 100) for n in (25, 50, 75)])
+        self.assertEqual(events, [('offered', n, 100) for n in (25, 50)] + [("accepted", 75, 100)])
         self.assertIn('continue to 50%', prompts[0])
         self.assertIn('continue to 75%', prompts[1])
-        self.assertIn('No more ordinary actions', prompts[2])
+        self.assertEqual(len(prompts), 2)
         for prompt in prompts:
             self.assertIn("ripcord", prompt)
             self.assertIsNone(checkpoint(prompt))
-        self.assertEqual(len(self.turn([80, 25, 51])[0]), 1)
+        self.assertEqual(len(self.turn([80, 25, 51])[0]), 0)
 
     def test_ineligible(self):
-        for options in ({'enabled': False}, {'steering': False}, {'workbench': True}):
+        for options in ({'enabled': False}, {'workbench': True}):
             self.assertEqual(self.turn([90], **options), ([], []))
         self.assertEqual(self.turn([None, True, '90', -1, 24]), ([], []))
 
     def test_other_steering_agent_gets_tiers(self):
-        # The ladder is offered for any ACP agent that advertises steering and
-        # reports usage, not only for Oh My Pi.
-        prompts, offers = self.turn([90], omp=False)
-        self.assertEqual(len(prompts), 1)
-        self.assertEqual(offers, [('offered', 90, 100)])
-        self.assertIn('No more ordinary actions', prompts[0])
+        for steering in (True, False):
+            self.assertEqual(self.turn([90], omp=False, steering=steering),
+                             ([], [('accepted', 90, 100)]))
+
+    def test_unresponsive_agent_is_closed_after_interrupt_deadline(self):
+        with patch("acp_runtime.CANCEL_TIMEOUT", 0):
+            self.assertEqual(self.turn([76], steering=False, ignore_cancel=True),
+                             ([], [('accepted', 76, 100)]))
+
+    def test_codex_forces_once_during_tool_and_respects_cancel(self):
+        runtime = ACPRuntime.__new__(ACPRuntime)
+        runtime._lock = RLock()
+        runtime._closing = False
+        s = _Session('turn', 'mind', 'workspace', '/project', 'chat', 'sid')
+        s.rollover_enabled = s.started_turn = True
+        s.turn_id = 'tid'
+        s.status = 'running'
+        s.capture_tools['job'] = ('commandExecution', 'running')
+        s.rollover_objective = 'Test objective'
+        server = Mock()
+        for tid in ('other', 'tid', 'tid'):
+            runtime._dispatch(s, server, {'method': 'thread/tokenUsage/updated', 'params': {
+                'threadId': 'sid', 'turnId': tid,
+                'tokenUsage': {'last': {'totalTokens': 75}, 'modelContextWindow': 100}}})
+            self.assertEqual(s.forced_rollover, tid == 'tid')
+        self.assertIn('Test objective', s.ripcord_payload)
+        self.assertIn('Tools in flight: 1', s.ripcord_payload)
+        self.assertEqual(sum(e['type'] == 'rollover' for e in s.events), 1)
+        self.assertEqual(runtime._rollover_status(s, 'cancelled'), 'completed')
+        s.status = 'cancelling'
+        self.assertEqual(runtime._rollover_status(s, 'completed'), 'cancelled')
 
     def test_no_ack_no_eligibility(self):
         for ack in ({'error': {}}, {'result': {}}, {'result': {'outcome': 'failed'}}):
-            prompts, events = self.turn([75, 75], ack=ack)
+            prompts, events = self.turn([50, 50], ack=ack)
             self.assertEqual(len(prompts), 1)
             self.assertEqual(events, [])
 
@@ -363,6 +397,26 @@ class HostContinuationTest(unittest.TestCase):
         predecessor.rollover_enabled = True
         predecessor.status = status
         runtime._finish_capture(predecessor, status)
+
+    def test_forced_checkpoint_arms_fresh_turn_without_model_reply(self):
+        runtime, _, parent = self.build(None)
+        parent.status = 'running'
+        parent.rollover_enabled = True
+        parent.rollover_saved = False
+        parent.rollover_objective = 'Implement the access journal'
+        parent.thread_id = 'old-thread'
+        runtime._force_rollover(parent, 76, 100)
+        runtime._sealed_checkpoint.return_value = parent.ripcord_payload
+        runtime._capture_delegations = Mock()
+        runtime._delegation_records = Mock(return_value=[])
+        runtime._finish_capture(parent, runtime._rollover_status(parent, 'cancelled'))
+        self.assertTrue(parent.rollover_saved)
+        self.assertEqual(parent.continuation, 'waiting')
+        parent.status = 'completed'
+        child = runtime._sessions[runtime._start_continuation(parent)]
+        self.assertIsNone(child.thread_id)
+        self.assertEqual(child.conversation, parent.conversation)
+        self.assertIn(parent.rollover_objective, child.editor_context)
 
     def test_saved_but_unarmed_checkpoint_records_why(self):
         runtime, _, predecessor = self.build(None)

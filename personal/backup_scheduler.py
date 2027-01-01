@@ -23,9 +23,14 @@ def _empty_status():
 
 
 class BackupScheduler:
-    def __init__(self, library, root, *, autostart=False):
+    def __init__(self, library, root, *, autostart=False, run=None, policy=None,
+                 cursor_name="backup_scheduler.json"):
+        """A leased scheduler loop. `run` replaces the archived sweep and
+        `policy` its interval source; the defaults keep backup behaviour."""
         self._library = library
         self._owner = library._owner
+        self._run = run if run is not None else (lambda: library.backup_all(kind="scheduled"))
+        self._policy_fn = policy if policy is not None else library.backup_policy
         if Path(root) != library.root or not self._owner.scheduler.acquire(blocking=False):
             raise ValueError("A scheduler requires exclusive ownership of this installation.")
         try:
@@ -34,7 +39,7 @@ class BackupScheduler:
             self._owner.schedule_wake = self._wake
             self._closed = self._pending = self._running = False
             self._worker = None
-            self._path = checked_database(library.root / "backup_scheduler.json")
+            self._path = checked_database(library.root / cursor_name)
             self._status = self._load_cursor()
             self._due(_now())
             self._save()
@@ -153,7 +158,7 @@ class BackupScheduler:
             return result
 
     def _due(self, now):
-        hours = self._library.backup_policy()["intervalHours"]
+        hours = self._policy_fn()["intervalHours"]
         status = self._status
         if hours != status["interval"] or (hours and not status["nextDue"]):
             origin = self._parse(status["lastRun"]) or now
@@ -205,7 +210,7 @@ class BackupScheduler:
             self._save()
             self._running = True
         try:
-            results = self._library.backup_all(kind="scheduled")
+            results = self._run()
             failed = [r.get("error") or "No verified snapshot" for r in results
                       if r.get("error") or not r.get("verified")]
             if results:

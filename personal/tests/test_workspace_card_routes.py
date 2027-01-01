@@ -132,6 +132,29 @@ class WorkspaceCards(TestCase):
                 self.assertEqual(session.resume["effort"], effort)
                 self.assertEqual(agent._execution_metadata(session.provider, session.model, effort)["effort"], effort)
 
+    def test_pi_endpoint_binding(self):
+        (self.path / 'node').touch()
+        for name, script in [('pi-acp', 'pkg/pi-acp/dist/index.js'),
+                             ('pi', 'pkg/pi-coding-agent/dist/bundle/cli.js')]:
+            target = self.path / script
+            target.parent.mkdir(parents=True)
+            target.touch()
+            (self.path / name).symlink_to(target)
+        self.agents.custom.rows['vanilla-pi'] = {'id': 'vanilla-pi', 'name': 'Pi', 'args': [], 'command': str(self.path / 'pi-acp')}
+        card = self.cards.create({'name': 'Reader', 'endpoint': self.endpoint['id'],
+                                  'model': 'reader', 'cli': 'vanilla-pi', 'contextWindow': 131072})
+        self.cards.configure(card['id'], {'cli': 'oh-my-pi'})
+        self.assertEqual(self.cards.get(card['id'])['harness'], 'oh-my-pi')
+        card = self.cards.configure(card['id'], {'cli': 'vanilla-pi'})
+        agent, session = self.start(card, ACPRuntime)
+        self.assertTrue(agent._runtime_id.startswith('vanilla-pi-'))
+        self.assertEqual(session.provider, 'configured')
+        source = next(path for path, target in agent.config['settings'] if target.endswith('models.json'))
+        provider = json.loads(source.read_text())['providers'][card['endpoint']]
+        self.assertEqual(provider['baseUrl'], 'https://example.invalid/v1')
+        self.assertEqual(provider['models'][0]['contextWindow'], 131072)
+        self.assertEqual(provider['models'][0]['id'], 'reader')
+
     def test_card_effort_starts_on_the_card_runtime(self):
         # A card-resolved OMP runtime reads its endpoint, model and effort from
         # the generated profile; an explicit per-card effort must not be mistaken

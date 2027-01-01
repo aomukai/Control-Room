@@ -792,6 +792,77 @@
     }
   }
 
+  // --- Automatic snapshots ---------------------------------------------------
+
+  function renderAutosave(data) {
+    const policy = data.policy || {};
+    const schedule = data.schedule || null;
+    const checkbox = element("autosave-enabled");
+    if (document.activeElement !== checkbox) checkbox.checked = Boolean(policy.enabled);
+    fill("autosave-interval", policy.intervalHours);
+    fill("autosave-count", policy.retentionCount);
+    fill("autosave-age", policy.retentionAgeHours);
+    fill("autosave-bytes", policy.retentionBytes);
+    const notes = [policy.enabled
+      ? `Snapshots run every ${policy.intervalHours} h and are pruned beyond the newest ${policy.retentionCount}, older than ${policy.retentionAgeHours} h${policy.retentionBytes ? `, or a total above ${amount(policy.retentionBytes)}` : ""}. Quicksaves and named checkpoints keep their own slots regardless.`
+      : "Automatic snapshots are off. Quicksaves and named checkpoints keep their own slots regardless."];
+    if (schedule?.state === "running") notes.push("A sweep is running.");
+    else if (policy.enabled && schedule?.nextDue) notes.push(`Next sweep: ${stamp(schedule.nextDue)}.`);
+    if (schedule?.lastError) notes.push(`Last error: ${schedule.lastError}`);
+    status("autosave-policy", notes.join(" "), Boolean(schedule?.lastError));
+    element("autosave-now").disabled = readOnly || !policy.enabled;
+  }
+
+  async function loadAutosave() {
+    try {
+      renderAutosave(await request("/api/storage/autosave"));
+    } catch (error) {
+      status("autosave-policy", error.message, true);
+    }
+  }
+
+  async function saveAutosavePolicy() {
+    clear("autosave-error");
+    try {
+      const body = { enabled: element("autosave-enabled").checked };
+      const interval = Number.parseInt(element("autosave-interval").value, 10);
+      const count = Number.parseInt(element("autosave-count").value, 10);
+      const age = Number.parseInt(element("autosave-age").value, 10);
+      if (Number.isFinite(interval)) body.intervalHours = interval;
+      if (Number.isFinite(count)) body.retentionCount = count;
+      if (Number.isFinite(age)) body.retentionAgeHours = age;
+      const cap = element("autosave-bytes").value.trim();
+      if (cap) {
+        const bytes = Number.parseInt(cap, 10);
+        if (Number.isFinite(bytes)) body.retentionBytes = bytes;
+      } else {
+        body.retentionBytes = null;
+      }
+      await request("/api/storage/autosave", { body });
+      status("autosave-status", "Autosave policy saved.");
+      await loadAutosave();
+    } catch (error) {
+      clear("autosave-status");
+      status("autosave-error", error.message, true);
+    }
+  }
+
+  async function runAutosaves(button) {
+    button.disabled = true;
+    clear("autosave-error");
+    status("autosave-status", "Running automatic snapshots…");
+    try {
+      await request("/api/storage/autosave", { body: { action: "run" } });
+      status("autosave-status", "Autosave sweep finished.");
+      await loadAutosave();
+    } catch (error) {
+      clear("autosave-status");
+      status("autosave-error", error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
   // --- Runtime files ---------------------------------------------------------
 
   function renderRuntime(items, note = "") {
@@ -885,12 +956,13 @@
       readOnly = data.readOnly === true;
       service = data.service || null;
       backupRoot = (data.backups && data.backups.policy && data.backups.policy.root) || "";
-      for (const id of ["storage-root-form", "backup-policy-form", "storage-manage-minds"]) {
+      for (const id of ["storage-root-form", "backup-policy-form", "autosave-form", "storage-manage-minds"]) {
         element(id).hidden = readOnly || (setup && id === "storage-manage-minds");
       }
       renderRoots(data);
       renderMinds(data.minds || []);
       renderBackups(data.backups || {}, data.schedule || null);
+      void loadAutosave();
       refreshMigrate();
       clear("storage-error");
       if (element("backup-error").dataset.load) clear("backup-error");
@@ -900,7 +972,7 @@
       for (const id of ["storage-minds", "backup-minds"]) element(id).replaceChildren();
       for (const id of ["storage-roots", "storage-summary", "backup-policy", "storage-journal",
                         "storage-location-status", "storage-root-status"]) clear(id);
-      for (const id of ["storage-root-form", "backup-policy-form", "storage-manage-minds"]) element(id).hidden = true;
+      for (const id of ["storage-root-form", "backup-policy-form", "autosave-form", "storage-manage-minds"]) element(id).hidden = true;
       element("backup-error").dataset.load = "1";
       for (const id of ["storage-error", "backup-error"]) status(id, error.message, true);
     }
@@ -1016,6 +1088,11 @@
     void savePolicy();
   });
   element("backup-now").addEventListener("click", (event) => void backupAll(event.currentTarget));
+  element("autosave-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    void saveAutosavePolicy();
+  });
+  element("autosave-now").addEventListener("click", (event) => void runAutosaves(event.currentTarget));
 
   element("runtime-reload").addEventListener("click", () => void loadRuntime());
   element("runtime-delete").addEventListener("click", (event) => void cleanupRuntime(event.currentTarget));

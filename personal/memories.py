@@ -52,6 +52,14 @@ STORE_FORMAT = "control-room.mycelium.store"
 BACKUP_INTERVAL_HOURS = 24 * 7
 BACKUP_RETENTION = 3
 BACKUP_KINDS = ("scheduled", "manual", "pre-restore", "migration-archive")
+QUICKSAVE_SLOT = "quicksave.tar.gz"
+AUTO_INTERVAL_HOURS = 24
+AUTO_RETENTION_COUNT = 7
+AUTO_RETENTION_AGE_HOURS = 720
+CHECKPOINT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}")
+# Sentinel separating "leave unchanged" from an explicit null in settings updates.
+_UNSET = object()
+
 # The writers of a mind's store, exhaustively (contract §6.2). A migration
 # quiesces them through the per-mind gate; this list is what the dry-run plan
 # reports to the operator.
@@ -175,10 +183,14 @@ def ensure_catalog(db):
         singleton INTEGER PRIMARY KEY CHECK(singleton=1),
         mycelium_root TEXT, backup_root TEXT, backup_interval_hours INTEGER,
         backup_retention INTEGER, volume_dev INTEGER, volume_ino INTEGER, updated TEXT,
-        backup_dev INTEGER, backup_ino INTEGER
+        backup_dev INTEGER, backup_ino INTEGER,
+        auto_enabled INTEGER, auto_interval_hours INTEGER, auto_retention_count INTEGER,
+        auto_retention_age_hours INTEGER, auto_retention_bytes INTEGER
     )""")
     stored = {row[1] for row in db.execute("PRAGMA table_info(storage_settings)")}
-    for column in ("volume_dev", "volume_ino", "backup_dev", "backup_ino"):
+    for column in ("volume_dev", "volume_ino", "backup_dev", "backup_ino",
+                   "auto_enabled", "auto_interval_hours", "auto_retention_count",
+                   "auto_retention_age_hours", "auto_retention_bytes"):
         if column not in stored:
             db.execute(f"ALTER TABLE storage_settings ADD COLUMN {column} INTEGER")
     db.execute("""CREATE TABLE IF NOT EXISTS backup_directories (
@@ -411,6 +423,23 @@ class Library:
                 raise TypeError(f"attribution {key} must be a string or None")
         return self.access_journal().record(
             instance_id, cell_id, access_origin, **attribution)
+
+    def _record_lookup(self, instance_id, request_id, *, access_ids, telemetry,
+                       attribution=None):
+        """Journal one lookup's selection facts; included_count stays None
+        here — whether results enter a context is the caller's stage."""
+        return self.access_journal().record_lookup(
+            instance_id, request_id, access_ids=access_ids,
+            returned=telemetry["results"], candidate_count=telemetry["candidate_count"],
+            retrieval_version=telemetry["version"], attribution=attribution)
+
+    def _record_outbound(self, instance_id, access_id, outbound_request_id, stage,
+                         outcome, *, destination_id=None, grant_revision=None,
+                         policy_decision=None, attribution=None):
+        return self.access_journal().record_outbound(
+            instance_id, access_id, outbound_request_id, stage, outcome,
+            destination_id=destination_id, grant_revision=grant_revision,
+            policy_decision=policy_decision, attribution=attribution)
 
     @staticmethod
     def fingerprint(path):
@@ -741,11 +770,15 @@ class Library:
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_settings'"
             ).fetchone():
                 row = db.execute("""SELECT mycelium_root, backup_root, backup_interval_hours,
-                    backup_retention, volume_dev, volume_ino, backup_dev, backup_ino, updated
+                    backup_retention, volume_dev, volume_ino, backup_dev, backup_ino, updated,
+                    auto_enabled, auto_interval_hours, auto_retention_count,
+                    auto_retention_age_hours, auto_retention_bytes
                     FROM storage_settings WHERE singleton=1""").fetchone()
         settings = dict.fromkeys(
             ("myceliumRoot", "backupRoot", "backupIntervalHours", "backupRetention",
-             "volumeDev", "volumeIno", "backupDev", "backupIno", "updated"))
+             "volumeDev", "volumeIno", "backupDev", "backupIno", "updated",
+             "autoEnabled", "autoIntervalHours", "autoRetentionCount",
+             "autoRetentionAgeHours", "autoRetentionBytes"))
         if row:
             settings.update(dict(zip(settings, row)))
         return settings
@@ -1155,6 +1188,156 @@ class Library:
         if confirm is not True:
             raise InputError("Production restore is disabled. Confirm an offline rehearsal explicitly.")
         return restore(self, scope, archive, digest)
+
+    # --- versioning: quicksave, checkpoints and autosave ----------------------
+
+    def _versioned_scope(self, scope=None):
+        """Resolve the mind a versioning operation targets; None means active."""
+        if scope is None:
+            active = self.personal_ai()
+            if not active:
+                raise InputError("Start a mind before saving a version.")
+            scope = active["id"]
+        elif not isinstance(scope, str) or scope not in self.registered_ids():
+            raise InputError("Choose a registered mind.")
+        return scope
+
+    def autosave_policy(self):
+        """The automatic-snapshot policy; defaults apply until it is set."""
+        settings = self.storage_settings()
+        enabled = settings.get("autoEnabled")
+        interval = settings.get("autoIntervalHours")
+        count = settings.get("autoRetentionCount")
+        age = settings.get("autoRetentionAgeHours")
+        cap = settings.get("autoRetentionBytes")
+        return {
+            "enabled": bool(enabled) if enabled is not None else False,
+            "intervalHours": AUTO_INTERVAL_HOURS if interval is None else int(interval),
+            "retentionCount": AUTO_RETENTION_COUNT if count is None else int(count),
+            "retentionAgeHours": AUTO_RETENTION_AGE_HOURS if age is None else int(age),
+            "retentionBytes": None if cap is None else int(cap),
+        }
+
+    @coordinated
+    def set_autosave_policy(self, *, enabled=None, interval_hours=None, retention_count=None,
+                            retention_age_hours=None, retention_bytes=_UNSET):
+        """Update the automatic-snapshot policy; untouched fields keep their value."""
+        policy = self.autosave_policy()
+        if enabled is not None:
+            if not isinstance(enabled, bool):
+                raise InputError("Automatic snapshots are either on or off.")
+            policy["enabled"] = enabled
+        if interval_hours is not None:
+            if isinstance(interval_hours, bool) or not isinstance(interval_hours, int) \
+                    or not 1 <= interval_hours <= 8760:
+                raise InputError("Choose an autosave interval between 1 and 8760 hours.")
+            policy["intervalHours"] = interval_hours
+        if retention_count is not None:
+            if isinstance(retention_count, bool) or not isinstance(retention_count, int) \
+                    or not 1 <= retention_count <= 100:
+                raise InputError("Choose an autosave retention between 1 and 100 snapshots.")
+            policy["retentionCount"] = retention_count
+        if retention_age_hours is not None:
+            if isinstance(retention_age_hours, bool) or not isinstance(retention_age_hours, int) \
+                    or not 1 <= retention_age_hours <= 8760:
+                raise InputError("Choose an autosave age limit between 1 and 8760 hours.")
+            policy["retentionAgeHours"] = retention_age_hours
+        if retention_bytes is not _UNSET:
+            if retention_bytes is not None and (isinstance(retention_bytes, bool)
+                                               or not isinstance(retention_bytes, int)
+                                               or retention_bytes < 1):
+                raise InputError("Choose a disk limit of at least one byte, or no limit.")
+            policy["retentionBytes"] = retention_bytes
+        self._write_autosave_settings(policy)
+        wake = getattr(self._owner, "schedule_wake", None)
+        if wake:
+            wake.set()
+        return self.autosave_policy()
+
+    def _write_autosave_settings(self, policy):
+        """Persist only the automatic-snapshot columns; the backup policy's own
+        `updated` stamp tracks destination edits and stays untouched."""
+        with closing(self._catalog_db()) as db, db:
+            db.execute("""INSERT INTO storage_settings
+                (singleton, auto_enabled, auto_interval_hours, auto_retention_count,
+                 auto_retention_age_hours, auto_retention_bytes)
+                VALUES (1,?,?,?,?,?)
+                ON CONFLICT(singleton) DO UPDATE SET
+                    auto_enabled=excluded.auto_enabled,
+                    auto_interval_hours=excluded.auto_interval_hours,
+                    auto_retention_count=excluded.auto_retention_count,
+                    auto_retention_age_hours=excluded.auto_retention_age_hours,
+                    auto_retention_bytes=excluded.auto_retention_bytes""",
+                (int(policy["enabled"]), policy["intervalHours"], policy["retentionCount"],
+                 policy["retentionAgeHours"], policy["retentionBytes"]))
+
+    @coordinated
+    def quicksave_mind(self, scope=None):
+        """Replace the mind's fixed quicksave slot with a verified snapshot."""
+        from storage_backup import QUICKSAVE, publish
+        return publish(self, self._versioned_scope(scope), QUICKSAVE, slot=QUICKSAVE_SLOT)
+
+    @coordinated
+    def quickload_mind(self, scope=None, *, confirm=False):
+        """Restore the active mind's store from its quicksave slot.
+
+        Non-consuming: the archive stays in place and can be loaded again; the
+        restore is journal-fenced and never crosses minds."""
+        if confirm is not True:
+            raise InputError("Confirm the quickload before replacing the store.")
+        scope = self._versioned_scope(scope)
+        active = self.personal_ai()
+        if active is None or active["id"] != scope:
+            raise InputError("A quickload restores the active mind's memory store.")
+        row = next((row for row in self.backup_index(scope) if row["kind"] == "quicksave"), None)
+        if row is None:
+            raise InputError("This mind has no quicksave yet.")
+        from storage_restore import restore
+        return restore(self, scope, row["path"], digest=row["sha256"])
+
+    @reading
+    def quicksave_status(self, scope=None):
+        """Availability of the mind's quicksave slot for the IDE and Settings."""
+        from storage_backup import QUICKSAVE, archive_state
+        scope = self._versioned_scope(scope)
+        row = next((row for row in self.backup_index(scope) if row["kind"] == QUICKSAVE), None)
+        if row is None:
+            return {"mind": scope, "exists": False, "path": None, "created": None,
+                    "bytes": None, "state": None, "available": False, "reason": None}
+        row["state"] = archive_state(self, scope, row)
+        row["available"] = row["state"] == "verified"
+        return dict(row, exists=True, reason=None if row["available"] else row["state"])
+
+    @coordinated
+    def checkpoint_mind(self, scope=None, name=None):
+        """Save a named checkpoint into its own fixed slot."""
+        from storage_backup import CHECKPOINT, publish
+        cleaned = name.strip() if isinstance(name, str) else ""
+        if not CHECKPOINT_NAME.fullmatch(cleaned):
+            raise InputError("Name the checkpoint with letters, numbers, spaces, "
+                             "underscore, dot or hyphen (up to 64 characters).")
+        slug = re.sub(r"[^A-Za-z0-9]+", "-", cleaned).strip("-").lower() or "checkpoint"
+        return publish(self, self._versioned_scope(scope), CHECKPOINT, slot=f"checkpoint-{slug}.tar.gz")
+
+    @coordinated
+    def autosave_all(self):
+        """Snapshot every mind and rotate its automatic history; one mind's
+        failure never blocks the others."""
+        from storage_backup import AUTO, prune_autosaves, publish
+        results = []
+        for row in self.storage_minds():
+            scope = row["id"]
+            try:
+                results.append(publish(self, scope, AUTO))
+                prune_autosaves(self, scope)
+            except (InputError, OSError, sqlite3.Error) as error:
+                results.append({"mind": scope, "path": None, "error": str(error)})
+        return results
+
+    def autosave_schedule(self):
+        """The interval the autosave scheduler polls; zero means never due."""
+        policy = self.autosave_policy()
+        return {"intervalHours": policy["intervalHours"] if policy["enabled"] else 0}
 
     # --- migration (contract §6) ---------------------------------------------
 
@@ -2133,6 +2316,8 @@ class Library:
 
     def memories(self, instance_id, query="", *, limit=RECENT_LIMIT, attribution=None):
         attached = instance_id in self.attachments
+        event_request_id = uuid4().hex
+        telemetry = None
         with self.open(instance_id) as store:
             with store.db:
                 store.db.execute("BEGIN")
@@ -2141,7 +2326,9 @@ class Library:
                         "SELECT 1 FROM pragma_table_list WHERE name='descriptors' AND type='table'"
                     ).fetchone():
                         return []
-                    first_cells = self.retrieval.find(store, query, limit=limit, links=True)["memories"]
+                    find_result = self.retrieval.find(store, query, limit=limit, links=True)
+                    first_cells = find_result["memories"]
+                    telemetry = find_result
                 elif attached:
                     ids = store.db.execute(
                         """SELECT id FROM memories ORDER BY
@@ -2155,10 +2342,25 @@ class Library:
                         (limit,),
                     )
                     first_cells = [store.recall(row["id"]) for row in ids]
+
+                def _journal_returned(entries):
+                    access_ids = []
+                    for entry in entries:
+                        access_id = self._record_access(
+                            instance_id, entry["id"], "recall", attribution)
+                        access_ids.append(access_id)
+                        self._record_outbound(
+                            instance_id, access_id, event_request_id,
+                            "reader-returned", "returned", attribution=attribution)
+                    if telemetry is not None:
+                        self._record_lookup(
+                            instance_id, event_request_id, access_ids=access_ids,
+                            telemetry=telemetry, attribution=attribution)
+                    return access_ids
+
                 if attached:
                     entries = [self.snapshot_entry(cell) for cell in first_cells]
-                    for entry in entries:
-                        self._record_access(instance_id, entry["id"], "recall", attribution)
+                    _journal_returned(entries)
                     return entries
                 entries = [self.entry(store, cell) for cell in first_cells]
                 provenance = self.provenance(store, [entry["id"] for entry in entries])
@@ -2166,8 +2368,7 @@ class Library:
                     snapshot = provenance.get(entry["id"])
                     if snapshot is not None:
                         entry["provenance"] = {key: value for key, value in snapshot.items() if key in EXCERPT_PROVENANCE}
-                for entry in entries:
-                    self._record_access(instance_id, entry["id"], "recall", attribution)
+                _journal_returned(entries)
                 return entries
 
     @staticmethod
