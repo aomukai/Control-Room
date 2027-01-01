@@ -19,7 +19,10 @@ import os
 import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import threading
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 from access_journal import AccessJournal, ACCESS_WINDOW_HOURS
 from recall_tools import RecallTools
@@ -199,6 +202,85 @@ class AccessJournalContractTest(unittest.TestCase):
                 journal.record("mind-a", ["cell-1", "cell-2"], "recall")
             with self.assertRaises(TypeError):
                 journal.record("mind-a", "cell-1", "recall", turn_id=["turn-1"])
+
+    def test_concurrent_writers_do_not_lose_records(self):
+        """Four journal instances writing in parallel keep every record.
+
+        Each writer owns its own AccessJournal (hence its own lock-file
+        descriptor), so only the advisory flock in ``_locked`` serialises
+        their read-modify-write cycles; a barrier maximises contention.
+        """
+        with TemporaryDirectory() as directory:
+            writers, per_writer = 4, 25
+            barrier = threading.Barrier(writers)
+
+            def write_batch(writer):
+                journal = AccessJournal(directory)
+                barrier.wait()
+                for index in range(per_writer):
+                    journal.record("mind-a", f"cell-{writer}-{index}", "recall")
+
+            threads = [threading.Thread(target=write_batch, args=(writer,))
+                       for writer in range(writers)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            events = AccessJournal(directory).events(store="mind-a")
+            self.assertEqual(len(events), writers * per_writer)
+            self.assertEqual(len({event["access_id"] for event in events}),
+                             writers * per_writer)
+            self.assertEqual(
+                {event["cell_id"] for event in events},
+                {f"cell-{w}-{i}" for w in range(writers) for i in range(per_writer)})
+
+    def test_existing_data_root_is_tightened_to_0700(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / "journal"
+            root.mkdir(mode=0o755)
+            os.chmod(root, 0o755)  # mkdir umask may already tighten; force loose.
+            self.assertEqual(root.stat().st_mode & 0o777, 0o755)
+            AccessJournal(root)
+            self.assertEqual(root.stat().st_mode & 0o777, 0o700)
+
+    def _append_event(self, root, access_id, timestamp):
+        with (Path(root) / "access.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({
+                "access_id": access_id, "timestamp": timestamp.isoformat(),
+                "store_id": "mind-a", "cell_id": access_id, "access_origin": "recall",
+                "turn_id": None, "workspace": None, "task_or_session_id": None,
+                "core_card_revision": None}) + "\n")
+
+    def test_periodic_prune_runs_from_events_after_interval(self):
+        """``events()`` prunes on its own once the interval elapsed.
+
+        Startup prunes at construction; this drives the periodic path through
+        ``events()`` alone — no direct ``prune()`` call — past
+        ``PRUNE_INTERVAL_HOURS`` (24h), keeping a 25-hour-old entry and
+        dropping one already older than 72h.
+        """
+        with TemporaryDirectory() as directory:
+            now = {"value": datetime(2027, 1, 2, 12, 0, tzinfo=timezone.utc)}
+            journal = AccessJournal(directory, clock=lambda: now["value"])
+            journal.record("mind-a", "recent-cell", "recall")
+            self._append_event(directory, "old-id", now["value"] - timedelta(hours=73))
+            # Within the interval the throttled prune has not run yet.
+            self.assertEqual(len(journal.events()), 2)
+            now["value"] += timedelta(hours=25)
+            events = journal.events()
+            self.assertEqual([event["cell_id"] for event in events], ["recent-cell"])
+
+    def test_periodic_prune_runs_from_record_after_interval(self):
+        with TemporaryDirectory() as directory:
+            now = {"value": datetime(2027, 1, 2, 12, 0, tzinfo=timezone.utc)}
+            journal = AccessJournal(directory, clock=lambda: now["value"])
+            journal.record("mind-a", "recent-cell", "recall")
+            self._append_event(directory, "old-id", now["value"] - timedelta(hours=73))
+            now["value"] += timedelta(hours=25)
+            journal.record("mind-a", "new-cell", "recall")
+            self.assertEqual(
+                sorted(event["cell_id"] for event in journal.events()),
+                ["new-cell", "recent-cell"])
 
 
 class AccessJournalIntegrationTest(unittest.TestCase):
@@ -452,6 +534,72 @@ class AccessJournalIntegrationTest(unittest.TestCase):
                     "turn_id": "turn-native-1", "workspace": "ws-native",
                     "task_or_session_id": "session-native-1",
                     "core_card_revision": "card-native@2027-01-01T00:00:00+00:00"})
+
+    def test_bare_recall_and_inspect_record_null_attribution(self):
+        """The bare GET routes pass no attribution, so all fields are null.
+
+        ``GET /api/mycelia/<id>/memories`` and ``.../memories/<id>`` (host.py)
+        call ``Library.memories``/``inspect`` without an ``attribution``
+        argument and carry no turn, workspace, conversation or card in the
+        request, so ``_record_access`` defaults every field to None. The
+        fields are still present in each journal record.
+        """
+        self.assertTrue(self.lib.memories(self.scope, ""))
+        events = self.raw_events()
+        self.assertTrue(events)
+        for event in events:
+            self.assertEqual(event["access_origin"], "recall")
+            for field in FULL_ATTRIBUTION:
+                self.assertIsNone(event[field], field)
+        before = len(self.raw_events())
+        self.lib.inspect(self.scope, self.entry["id"])
+        events = self.raw_events()[before:]
+        self.assertTrue(events)
+        for event in events:
+            self.assertEqual(event["access_origin"], "inspect")
+            for field in FULL_ATTRIBUTION:
+                self.assertIsNone(event[field], field)
+
+    def test_host_automatic_recall_carries_available_attribution_turn_id_null(self):
+        """Host automatic recall carries workspace, conversation and card.
+
+        ``turn_id`` is assigned inside ``agents.start``, which the host calls
+        only after this recall, so it is genuinely unknown here and must stay
+        null rather than fabricated. Every value the request does carry is
+        passed through.
+        """
+        from host import Handler, NATIVE_ROUTE
+        from memories import Library
+        with TemporaryDirectory() as directory:
+            memories = Mock(return_value=[])
+            library = SimpleNamespace(
+                require_personal=lambda mycelium_id: None,
+                card_revision=Library.card_revision, memories=memories)
+            handler = Handler.__new__(Handler)
+            handler.command = "POST"
+            handler.body = lambda *args, **kwargs: {
+                "workspaceId": "ws-host", "question": "hello",
+                "conversationId": "conv-host"}
+            handler.json = Mock()
+            handler.server = SimpleNamespace(
+                library=library,
+                workspaces=SimpleNamespace(root=lambda workspace_id: Path(directory)),
+                agents=SimpleNamespace(start=Mock(return_value={"sessionId": "session-1"})))
+            handler.native_configuration = (
+                lambda scope, data, preset=None: ("codex", {
+                    "identity": None,
+                    "core_preset": {"id": "card-host", "sealedAt": None}}))
+            handler.native(NATIVE_ROUTE.fullmatch(f"/api/mycelia/{'a' * 32}/native/start"), None)
+            memories.assert_called_once()
+            args, kwargs = memories.call_args
+            self.assertEqual(args, ("a" * 32, "hello"))
+            self.assertEqual(kwargs["limit"], 4)
+            self.assertEqual(kwargs["attribution"], {
+                "turn_id": None,
+                "workspace": "ws-host",
+                "task_or_session_id": "conv-host",
+                "core_card_revision": "card-host@unsealed"})
+            self.assertEqual(handler.json.call_args.args[0], 201)
 
 
 if __name__ == "__main__":

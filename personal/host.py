@@ -1189,7 +1189,8 @@ class Handler(BaseHTTPRequestHandler):
             _preset = config.get("core_preset") or {}
             memories = [] if config["identity"] else self.server.library.memories(
                 mycelium_id, _split_inline_images(question)[0], limit=4,
-                attribution={"workspace": workspace_id,
+                attribution={"turn_id": None,  # assigned by agents.start below; not yet known here
+                             "workspace": workspace_id,
                              "task_or_session_id": conversation_id,
                              "core_card_revision": self.server.library.card_revision(
                                  _preset["id"], _preset.get("sealedAt")) if _preset.get("id") else None})
