@@ -1033,19 +1033,11 @@ class SimpleChat:
         return rows
 
     def _codex_reply(self, db, scope, storage, preset, prompt, ids, activity=None, *, remember=False):
-        key = (scope, storage, preset["id"])
-        row = db.execute("SELECT conversation FROM simple_chat_codex_threads "
-                         "WHERE scope=? AND storage=? AND preset=?", key).fetchone()
-        # Retire a failed chain's full Codex context while preserving the
-        # outer conversation UID and its scoped memory receipts.
-        if row:
-            with self.conversations.db(scope) as history:
-                last = history.execute("SELECT continuation FROM turns WHERE chat=? "
-                                       "ORDER BY rowid DESC LIMIT 1", (row[0],)).fetchone()
-            if last and last[0] == "failed":
-                row = None
+        # The outer UID owns continuity through Mycelium. A native thread
+        # belongs only to this request and its verified rollover chain.
+        # Leave legacy mappings intact for historical inspection.
         start = self.codex.start(
-            scope, "", "", row[0] if row else None, prompt, [],
+            scope, "", "", None, prompt, [],
             profile="conversation", identity=self.library.identity(scope),
             core_preset=preset, model=preset.get("model"), effort=preset.get("effort"),
             recall_ids=ids, _card_chat=True, _card_remember=remember)
@@ -1085,7 +1077,9 @@ class SimpleChat:
                                    (start["conversationId"], session)).fetchone()
         if not turn or not (turn[0] or "").strip():
             raise InputError("Codex Native returned no saved answer.")
-        from rollover import checkpoint
+        from rollover import MARKER, checkpoint
+        if MARKER in turn[0] and not checkpoint(turn[0]):
+            raise InputError("Codex stopped without a usable checkpoint.")
         if checkpoint(turn[0]):
             decision = self.conversations.decision(scope, session)
             if decision and decision["state"] == "pending":
@@ -1404,9 +1398,6 @@ class SimpleChat:
                              (scope, storage)).fetchone()[0]
             if ask != (all_turns[-1]["seq"] if all_turns else 0):
                 raise InputError("This conversation changed while replying. Reopen it and try again.")
-            if codex_card:
-                db.execute("INSERT OR REPLACE INTO simple_chat_codex_threads VALUES(?,?,?,?)",
-                           (scope, storage, preset_id, conversation))
             if plan_card and binding is None:
                 db.execute("INSERT INTO simple_chat_plan_bindings VALUES(?,?,?,?)", (scope, storage, account, model))
             if folded_to is not None:

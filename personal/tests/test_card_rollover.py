@@ -34,9 +34,27 @@ class CardRollover(unittest.TestCase):
         return SimpleChat._codex_reply(self.chat, self.db, 'scope', 'storage', {'id':'card'},
                                       'question', [], self.activity, remember=True)
 
+    def test_each_chat_ignores_legacy_mapping_and_uses_only_current_receipts(self):
+        self.chat.codex.events.return_value = dict(status='completed', cursor=1)
+        self.history.execute.return_value.fetchone.return_value = ('done',)
+        for index in range(2):
+            ids = [str(index)]
+            SimpleChat._codex_reply(self.chat, self.db, 'scope', 'storage', {'id':'card'},
+                                    str(index), ids, remember=True)
+            args, kwargs = self.chat.codex.start.call_args
+            self.assertEqual(args[3:], (None, str(index), []))
+            self.assertEqual(kwargs['recall_ids'], ids)
+        self.db.execute.assert_not_called()
+
+    def test_incomplete_checkpoint_is_private(self):
+        self.chat.codex.events.return_value = dict(status='completed', cursor=1)
+        self.history.execute.return_value.fetchone.return_value = ('[MYCELIUM_CHECKPOINT]\npartial',)
+        with self.assertRaises(InputError):
+            self.reply()
+
     @patch('simple_chat.time.sleep')
     def test_failed_context_then_follow_new_chain(self, sleep):
-        self.history.execute.return_value.fetchone.side_effect = [('failed',), ('final',)]
+        self.history.execute.return_value.fetchone.side_effect = [('final',)]
         self.chat.codex.events.side_effect = [
             dict(status='completed', cursor=4, continuation=dict(state='waiting')),
             dict(status='completed', cursor=5, continuation=dict(state='started', sessionId='two')),
@@ -49,7 +67,7 @@ class CardRollover(unittest.TestCase):
         self.assertEqual(self.history.execute.call_args.args[1], ('chat', 'two'))
 
     def test_held_checkpoint_only_shows_question(self):
-        self.history.execute.return_value.fetchone.side_effect = [(None,), ('working\n[MYCELIUM_CHECKPOINT]\n'+BODY,)]
+        self.history.execute.return_value.fetchone.side_effect = [('working\n[MYCELIUM_CHECKPOINT]\n'+BODY,)]
         self.chat.codex.events.return_value = dict(status='completed', cursor=1)
         self.chat.conversations.decision.return_value = dict(state='pending', question='Which file?')
         self.assertEqual(self.reply(), ('Which file?', 'chat'))
