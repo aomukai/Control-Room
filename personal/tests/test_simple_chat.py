@@ -1150,6 +1150,45 @@ class CrossCardConversationUidTest(unittest.TestCase):
             db.commit()
         return chat_id
 
+    def test_native_chat_only_receives_latest_sealed_exchange(self):
+        from unittest.mock import Mock
+        from uuid import uuid4
+
+        root, service, provider, card, other, conversations = self._service()
+        service.presets.by_id[card].update(provider="configured", cli="codex", runtimeId="codex")
+        seen = []
+
+        def start(scope, workspace, path, prior, question, memories, **options):
+            self.assertIsNone(prior)
+            self.assertEqual(memories, [])
+            chat, turn = uuid4().hex, uuid4().hex
+            seen.append((question, options["recall_ids"], chat))
+            conversations.begin_native(scope, chat, turn, question)
+            conversations.finish_native(scope, chat, turn, "complete", "reply", capture=False)
+            return dict(sessionId=turn, conversationId=chat)
+
+        from contextlib import nullcontext
+        service.library.identity_guard = lambda scope: nullcontext(service.library.identity(scope))
+        service.codex = Mock(start=start)
+        service.codex.events.return_value = dict(status="completed", cursor=1)
+        uid = None
+        for index, selected in enumerate([card, card, other, card]):
+            request = dict(presetId=selected, conversationId=uid, question=f"message {index}")
+            if uid:
+                request["conversationUid"] = uid
+            result = service.turn(SCOPE, request)
+            uid = result["conversationId"]
+            chat = self._seal(root, SCOPE, uid)
+            with conversations.db(SCOPE) as db:
+                db.execute("UPDATE outbox SET receipt=?||role WHERE turn=("
+                           "SELECT id FROM turns WHERE chat=? ORDER BY rowid DESC LIMIT 1)",
+                           (str(index), chat))
+        self.assertEqual([(q, ids) for q, ids, _ in seen], [
+            ("message 0", []), ("message 1", ["0user", "0assistant"]),
+            ("message 3", ["2user", "2assistant"])])
+        self.assertEqual(len({chat for _, _, chat in seen}), 3)
+        self.assertEqual(len(provider.requests), 1)
+
     def test_uid_continuation_switches_effort_and_records_each_request(self):
         from unittest.mock import patch
 
