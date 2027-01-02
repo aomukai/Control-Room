@@ -529,6 +529,8 @@ class ACPRuntime(Runtime):
         self._database = root / f"acp-{config['id']}.sqlite3"
         self.workbench = None
 
+    uses_codex_threads = False
+
     @property
     def supports_conversation(self):
         """A conversation needs a sandbox boundary for its execution grant.

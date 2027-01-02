@@ -607,6 +607,7 @@ class Runtime:
     # ``conversation``. An ACP-backed runtime overrides this False, and the
     # registry refuses an explicit conversation profile on it.
     supports_conversation = True
+    uses_codex_threads = True
     # Whether this runtime can open a conversation's granted workspace (the
     # execution grant bound into its sandbox). A runtime that cannot bind a
     # workspace still hosts a scopeless conversation, but refuses one that
@@ -1327,6 +1328,22 @@ class Runtime:
                     # A pause outlives the process: a browser reply after a
                     # restart rebuilds the paused turn from its durable decision.
                     previous = self._recovered_predecessor(mycelium_id, conversation_id, decision_id)
+            if thread_id and previous is None and self.uses_codex_threads:
+                # A direct conversation without an execution grant has no task.
+                # Its transcript and Mycelium receipts survive, its model state does not.
+                if profile == CONVERSATION_PROFILE and not execution_path:
+                    thread_id = None
+                elif self._conversations is not None:
+                    # Older hosts retained failed checkpoints in the resume slot.
+                    # Check the durable record before launching the app-server.
+                    with self._conversations.db(mycelium_id) as history:
+                        last_turn = history.execute(
+                            "SELECT continuation,state FROM turns WHERE chat=? ORDER BY rowid DESC LIMIT 1",
+                            (conversation_id,)).fetchone()
+                    # A terminal task has released its context. Pending decisions
+                    # and sealed successors took the predecessor path above.
+                    if last_turn and (last_turn[0] == "failed" or last_turn[1] != "running"):
+                        thread_id = None
             checkpoint_rebound = False
             if previous is not None:
                 if (resume_from is not None and grant and grant.get("mode") == "write"
@@ -2893,6 +2910,15 @@ class Runtime:
                     return
                 session.emit("usage", context_used=used, context_size=size)
                 level = rollover.tier(used, size)
+                if level == rollover.SAFETY_TIER and self.uses_codex_threads:
+                    # Retire the resume pointer before capture, even if capture
+                    # fails or the host exits. Keep the live ID for events and
+                    # checkpoint verification. Never clear a newer binding.
+                    with self._conversation_db() as db:
+                        self._initialize_db(db)
+                        db.execute("UPDATE conversations SET thread_id=NULL "
+                                   "WHERE id=? AND mycelium=? AND thread_id=?",
+                                   (session.conversation, session.mycelium, session.thread_id))
                 if (session.rollover_enabled and not session.ripcord_payload and level > session.rollover_tier and session.status == "running"
                         and not session.closing and session.turn_id):
                     if level == rollover.SAFETY_TIER:

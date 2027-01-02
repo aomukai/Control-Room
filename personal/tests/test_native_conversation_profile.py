@@ -702,3 +702,39 @@ class AcpConversationRefusalTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TaskContextTest(RuntimeConversations):
+    def bind(self, chat):
+        with self.runtime._conversation_db() as db:
+            db.execute("UPDATE conversations SET thread_id='existing' WHERE id=?", (chat,))
+
+    def test_failed_prior_continuation_cannot_resume(self):
+        self.bind(self.chat)
+        self.store.seed(self.chat, 'd' * 32)
+        with self.store.db(self.scope) as db:
+            db.execute("UPDATE turns SET continuation='failed' WHERE chat=?", (self.chat,))
+        result = self.runtime.start(self.scope, 'ws', self.workspace_path, self.chat, 'recover', [])
+        self.assertIsNone(self.runtime._sessions[result['sessionId']].thread_id)
+
+    def test_direct_chat_does_not_inherit_a_thread(self):
+        chat = self.conversation('d' * 32)
+        self.bind(chat)
+        result = self.runtime.start(self.scope, None, None, chat, 'hello', [], profile='conversation')
+        self.assertIsNone(self.runtime._sessions[result['sessionId']].thread_id)
+
+    def test_retire_only_exhausted_thread_before_checkpoint_capture(self):
+        self.bind(self.chat)
+        other = self.conversation('d' * 32)
+        self.bind(other)
+        turn = self.session('a' * 32, thread_id='existing', started_turn=True,
+                            status='running')
+        turn.turn_id = 'native'
+        for tokens, expected in [(50000, 'existing'), (210664, None)]:
+            self.runtime._dispatch(turn, None, dict(method='thread/tokenUsage/updated', params=dict(
+                threadId='existing', turnId='native',
+                tokenUsage=dict(last=dict(totalTokens=tokens), modelContextWindow=258400))))
+            self.assertEqual(self.row(self.chat)[3], expected)
+            self.assertEqual(self.row(other)[3], 'existing')
+        self.assertTrue(turn.forced_rollover)
+        self.assertEqual(turn.thread_id, 'existing')
