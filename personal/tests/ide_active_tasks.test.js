@@ -108,7 +108,7 @@ test('an unanswered decision offers Dismiss, which cancels it and re-reads the f
   const rows = ctx.element('active-tasks-list').children;
   const dismiss = rows[0].children[1];
   assert.equal(dismiss.textContent, 'Dismiss');
-  assert.equal(rows[1].children.length, 1);  // a live turn has no dismiss control
+  assert.equal(rows[1].children[1].textContent, 'Stop');
   ctx.request = async (url) => {
     ctx.calls.push(`request:${url}`);
     return url.endsWith('/cancel') ? {} : { count: 0, tasks: [] };
@@ -290,4 +290,22 @@ test('an open task refreshes its live binding without changing workspace, core o
   assert.equal(selected.queued, ctx.state.queued);
   assert.deepEqual(workspace.events, []);
   assert.deepEqual(cards.events, []);
+});
+
+test('stopping a live Mercury task targets its turn and keeps a second task visible', async () => {
+  const ctx = fixture();
+  const tasks = ['one', 'two'].map(id => ({
+    id, conversationId: 'chat-' + id, turnId: 'turn-' + id, title: id,
+    workspaceId: 'w1', origin: 'mercury', states: ['running'], live: true,
+  }));
+  ctx.feed = { count: 2, tasks };
+  await ctx.loadActiveTasks();
+  ctx.request = async url => {
+    ctx.calls.push(url);
+    return url.endsWith('/cancel') ? {} : { count: 1, tasks: tasks.slice(1) };
+  };
+  await ctx.element('active-tasks-list').children[0].children[1].click();
+  assert.ok(ctx.calls.includes('/api/mycelia/mind/native/turn-one/cancel'));
+  assert.equal(ctx.element('active-tasks-count').text, '1');
+  assert.equal(ctx.element('active-tasks-list').children[0].children[0].dataset.taskId, 'two');
 });
