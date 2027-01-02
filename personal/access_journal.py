@@ -19,6 +19,9 @@ from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
 import fcntl
 import json
+import logging
+import shutil
+import tempfile
 import os
 from pathlib import Path
 from uuid import uuid4
@@ -123,27 +126,56 @@ class AccessJournal:
         self._prune_locked(self._now())
 
     def _read(self):
-        """Read every event line from the JSONL file, tolerating a missing file."""
+        """Under access.lock, isolate damaged lines without losing the original."""
         if not self.path.is_file():
             return []
         events = []
-        with self.path.open("r", encoding="utf-8") as stream:
+        invalid = 0
+        with self.path.open("rb") as stream:
             for line in stream:
-                line = line.strip()
-                if line:
-                    events.append(json.loads(line))
+                if not line.strip():
+                    continue
+                try:
+                    event = json.loads(line.decode("utf-8"))
+                    if not isinstance(event, dict) or not isinstance(event.get("timestamp"), str):
+                        raise ValueError("Missing event timestamp")
+                    datetime.fromisoformat(event["timestamp"])
+                except ValueError:
+                    invalid += 1
+                    continue
+                events.append(event)
+            if invalid:
+                # Never silently discard evidence. Save the exact bytes before
+                # replacing the live file, even on a read between prune cycles.
+                stream.seek(0)
+                with tempfile.NamedTemporaryFile(dir=self.root, prefix="access.damaged-",
+                                                 delete=False) as backup:
+                    shutil.copyfileobj(stream, backup)
+                    backup.flush()
+                    os.fsync(backup.fileno())
+                logging.getLogger(__name__).warning(
+                    "Isolated %d invalid access journal line(s). Original saved in %s",
+                    invalid, Path(backup.name).name)
+                self._write(events)
         return events
 
     def _write(self, events):
-        """Write events back as JSON Lines with private file permissions."""
+        """A crash or failed write must not truncate the previous journal."""
         if not events:
-            if self.path.is_file():
-                self.path.unlink()
+            self.path.unlink(missing_ok=True)
             return
-        with self.path.open("w", encoding="utf-8") as stream:
-            for event in events:
-                stream.write(json.dumps(event, ensure_ascii=False) + "\n")
-        os.chmod(self.path, 0o600)
+        stream = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.root,
+                                             prefix=".access-", delete=False)
+        tmp = Path(stream.name)
+        try:
+            with stream:
+                for event in events:
+                    stream.write(json.dumps(event, ensure_ascii=False) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, self.path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def record(self, store_id, cell_id, access_origin, *, turn_id=None, workspace=None,
                task_or_session_id=None, core_card_revision=None):

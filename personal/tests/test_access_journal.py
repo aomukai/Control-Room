@@ -662,5 +662,69 @@ class LookupAndOutboundEventTest(unittest.TestCase):
                                       retrieval_version=1, attribution={"query": "secret"})
 
 
+
+class RecallJournalRecovery(unittest.TestCase):
+    def test_interrupted_publication_preserves_existing_records(self):
+        from unittest.mock import patch
+        with TemporaryDirectory() as tmp:
+            journal = AccessJournal(tmp)
+            journal.record("store", "first", "recall")
+            before = journal.path.read_bytes()
+            with patch("access_journal.os.replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    journal.record("store", "next", "recall")
+            self.assertEqual(journal.path.read_bytes(), before)
+            self.assertFalse(list(Path(tmp).glob(".access-*")))
+
+    def test_damage_between_prunes_keeps_valid_events_and_private_original(self):
+        with TemporaryDirectory() as tmp:
+            journal = AccessJournal(tmp)
+            journal.record("store", "first", "recall")
+            original = journal.path.read_bytes()
+            damaged = original + b'"access_id": "secret"}\n\xff\nnull\n'
+            journal.path.write_bytes(damaged)
+            with self.assertLogs("access_journal") as logs:
+                journal.record("store", "last", "recall")
+            self.assertNotIn("secret", str(logs.output))
+            backup, = Path(tmp).glob("access.damaged-*")
+            self.assertEqual(backup.read_bytes(), damaged)
+            self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+            self.assertEqual([r["cell_id"] for r in AccessJournal(tmp).events()], ["first", "last"])
+
+    @unittest.skipUnless((SOURCE / "mycelium/store.py").is_file(), "requires Mycelium")
+    def test_turn_rpc_with_damaged_journal_remains_scoped(self):
+        from memories import Library
+        from recall_tools import TurnRecallServer
+        from urllib.request import ProxyHandler, Request, build_opener
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            library = Library(root / "local", SOURCE)
+            scope = library.start_personal_ai("Local")["id"]
+            library.capture(scope, "Nightingale", operation_id="op-a")
+            other = Library(root / "other", SOURCE)
+            foreign = other.start_personal_ai("Other")["id"]
+            other.capture(foreign, "Unrelated", operation_id="op-b")
+            foreign_ids = {item["id"] for item in other.memories(foreign)}
+            path = library.root / "access.jsonl"
+            path.write_bytes(b'"access_id": "broken"}\n')
+            server = TurnRecallServer(RecallTools(library, scope, lambda ids, via:
+                                                  library.validate_recall_ids(scope, ids)))
+            try:
+                for query in ("", "Nightingale"):
+                    payload = dict(jsonrpc="2.0", id=1, method="tools/call",
+                                   params=dict(name="recall", arguments=dict(query=query)))
+                    request = Request(server.url, json.dumps(payload).encode(), {"Content-Type": "application/json"})
+                    with build_opener(ProxyHandler({})).open(request, timeout=5) as response:
+                        result = json.load(response)["result"]
+                    self.assertFalse(result.get("isError"))
+                    rows = json.loads(result["content"][0]["text"])["memories"]
+                    if not query:
+                        self.assertTrue(rows)
+                    self.assertFalse(foreign_ids.intersection(row["id"] for row in rows))
+                self.assertTrue(all(row["store_id"] == scope for row in read_raw_journal(library.root)))
+            finally:
+                server.close()
+
+
 if __name__ == "__main__":
     unittest.main()

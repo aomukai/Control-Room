@@ -4,6 +4,7 @@ from contextlib import nullcontext
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 import secrets
 import sqlite3
 import threading
@@ -244,6 +245,10 @@ class _MCPHandler(BaseHTTPRequestHandler):
                     message = ("Ripcord is unavailable for this turn." if server.ripcord is None
                                else f"Handoff rejected: {error}")
                 else:
+                    # Exception messages and arguments may contain private text.
+                    if not skill_call:
+                        logging.getLogger(__name__).warning(
+                            "Turn memory lookup failed (%s)", type(error).__name__)
                     message = ("The requested skill was unavailable." if skill_call else
                                "The requested memory lookup was unavailable.")
                 result = {"content": [{"type": "text", "text": message}],
